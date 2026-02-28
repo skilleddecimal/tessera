@@ -24,6 +24,12 @@ Thumbs.db
 # Debug files
 debug-*.ts
 nul
+test-*.ts
+
+# PPTX inspection directories
+pptx-check/
+pptx-inspect/
+pptx-showcase/
 
 # Models/cache
 models/
