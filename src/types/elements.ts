@@ -119,6 +119,15 @@ export type ShapeType =
 
 // ---------- Props per Element Type ----------
 
+export interface ShadowConfig {
+  type: 'outer' | 'inner';
+  blur: number;           // blur radius in points
+  offset: number;         // offset in points
+  opacity: number;        // 0-1
+  color: string;          // hex without #
+  angle: number;          // degrees (270 = below)
+}
+
 export interface ShapeProps {
   shape: ShapeType;
   fill?: string;          // hex color
@@ -126,6 +135,7 @@ export interface ShapeProps {
   rectRadius?: number;    // inches, for ROUNDED_RECTANGLE
   line?: { color: string; width: number; dashType?: string };
   rotation?: number;      // degrees
+  shadow?: ShadowConfig;  // shadow configuration
 }
 
 export interface TextProps {
@@ -155,7 +165,7 @@ export interface CardProps {
   accentColor?: string;   // left accent bar color
   titleColor?: string;
   bodyColor?: string;
-  shadow?: boolean;
+  shadow?: boolean | ShadowConfig;
   rectRadius?: number;
 }
 

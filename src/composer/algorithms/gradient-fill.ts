@@ -1,12 +1,12 @@
 /**
- * Gradient Fill Simulation
+ * Gradient Simulation Engine
  *
- * Creates gradient effects using layered semi-transparent rectangles.
- * pptxgenjs doesn't support native gradient fills, so we simulate them
- * with 8-12 overlapping shapes with interpolated colors.
+ * pptxgenjs has no native gradient fills. This module fakes them with 8-12
+ * stacked semi-transparent shapes whose colors step from A→B.
  */
 
 import type { SlideElement } from '../../types/index.js';
+import { interpolateColor } from '../../utils/color.js';
 
 // ID counter for unique element IDs
 let idCounter = 0;
@@ -20,7 +20,7 @@ export type GradientDirection =
   | 'vertical'      // top to bottom
   | 'diagonal-down' // top-left to bottom-right
   | 'diagonal-up'   // bottom-left to top-right
-  | 'radial';       // center outward (approximated)
+  | 'radial';       // center outward
 
 /**
  * Gradient stop definition
@@ -40,191 +40,176 @@ export interface GradientConfig {
 }
 
 /**
- * Parse hex color to RGB components
- */
-function hexToRgb(hex: string): { r: number; g: number; b: number } {
-  const clean = hex.replace('#', '');
-  const bigint = parseInt(clean, 16);
-  return {
-    r: (bigint >> 16) & 255,
-    g: (bigint >> 8) & 255,
-    b: bigint & 255,
-  };
-}
-
-/**
- * Convert RGB to hex string
- */
-function rgbToHex(r: number, g: number, b: number): string {
-  return [r, g, b]
-    .map(x => Math.round(x).toString(16).padStart(2, '0'))
-    .join('')
-    .toUpperCase();
-}
-
-/**
- * Interpolate between two colors
- * @param colorA - Start color (hex without #)
- * @param colorB - End color (hex without #)
- * @param t - Interpolation factor (0-1)
- * @returns Interpolated color (hex without #)
- */
-export function interpolateColor(colorA: string, colorB: string, t: number): string {
-  const a = hexToRgb(colorA);
-  const b = hexToRgb(colorB);
-
-  return rgbToHex(
-    a.r + (b.r - a.r) * t,
-    a.g + (b.g - a.g) * t,
-    a.b + (b.b - a.b) * t
-  );
-}
-
-/**
- * Get color at a specific position along gradient stops
- */
-function getColorAtPosition(stops: GradientStop[], position: number): string {
-  // Find surrounding stops
-  let startStop = stops[0];
-  let endStop = stops[stops.length - 1];
-
-  for (let i = 0; i < stops.length - 1; i++) {
-    if (position >= stops[i].position && position <= stops[i + 1].position) {
-      startStop = stops[i];
-      endStop = stops[i + 1];
-      break;
-    }
-  }
-
-  // Calculate interpolation factor
-  const range = endStop.position - startStop.position;
-  const t = range === 0 ? 0 : (position - startStop.position) / range;
-
-  return interpolateColor(startStop.color, endStop.color, t);
-}
-
-/**
- * Build a stack of gradient slices for a shape
- * Creates multiple overlapping rectangles with interpolated colors
+ * Build an array of thin RECTANGLE elements that visually simulate a gradient.
  *
- * @param x - X position of shape
- * @param y - Y position of shape
- * @param w - Width of shape
- * @param h - Height of shape
- * @param config - Gradient configuration
- * @param baseId - Base ID prefix for elements
- * @returns Array of SlideElements forming the gradient
+ * @param x       Left edge (inches)
+ * @param y       Top edge (inches)
+ * @param w       Total width (inches)
+ * @param h       Total height (inches)
+ * @param colorA  Start hex color (no #)
+ * @param colorB  End hex color (no #)
+ * @param direction  horizontal | vertical | radial | diagonal-down | diagonal-up
+ * @param slices  Number of bands (10 is invisible to the eye)
+ * @returns Array of SlideElements — add them ALL to the slide in order
  */
 export function buildGradientStack(
   x: number,
   y: number,
   w: number,
   h: number,
-  config: GradientConfig,
+  colorA: string,
+  colorB: string,
+  direction: GradientDirection = 'vertical',
+  slices: number = 10,
   baseId: string = 'grad'
 ): SlideElement[] {
-  const slices = config.slices || 10;
-  const elements: SlideElement[] = [];
-  const { direction, stops } = config;
-
-  // Ensure we have at least 2 stops
-  if (stops.length < 2) {
-    // Single color, just return one rectangle
-    return [{
-      id: id(baseId),
-      type: 'shape',
-      x, y, w, h,
-      props: {
-        shape: 'ROUNDED_RECTANGLE',
-        fill: stops[0]?.color || 'CCCCCC',
-        rectRadius: 0.08,
-      },
-      fill: stops[0]?.color || 'CCCCCC',
-      shapeType: 'ROUNDED_RECTANGLE',
-      cornerRadius: 0.08,
-      semantic: { role: 'decorative', weight: 'structural' },
-    }];
+  if (direction === 'radial') {
+    return buildRadialGradient(x, y, w, h, colorA, colorB, slices, baseId);
   }
 
+  if (direction === 'diagonal-down' || direction === 'diagonal-up') {
+    return buildDiagonalGradient(x, y, w, h, colorA, colorB, direction, slices, baseId);
+  }
+
+  const elements: SlideElement[] = [];
+  const isHorizontal = direction === 'horizontal';
+
   for (let i = 0; i < slices; i++) {
-    const t = i / (slices - 1); // 0 to 1
-    const position = t * 100; // 0 to 100
-    const color = getColorAtPosition(stops, position);
+    const t = i / (slices - 1);
+    const color = interpolateColor(colorA, colorB, t);
 
-    let sliceX = x;
-    let sliceY = y;
-    let sliceW = w;
-    let sliceH = h;
-
-    switch (direction) {
-      case 'horizontal':
-        // Each slice is a vertical strip
-        sliceW = w / slices;
-        sliceX = x + (w * t) - (sliceW / 2);
-        // Clamp to bounds
-        sliceX = Math.max(x, Math.min(sliceX, x + w - sliceW));
-        break;
-
-      case 'vertical':
-        // Each slice is a horizontal strip
-        sliceH = h / slices;
-        sliceY = y + (h * t) - (sliceH / 2);
-        sliceY = Math.max(y, Math.min(sliceY, y + h - sliceH));
-        break;
-
-      case 'diagonal-down':
-        // Diagonal strips (approximated with overlapping rectangles)
-        sliceW = w * 0.7;
-        sliceH = h * 0.7;
-        sliceX = x + (w - sliceW) * t;
-        sliceY = y + (h - sliceH) * t;
-        break;
-
-      case 'diagonal-up':
-        sliceW = w * 0.7;
-        sliceH = h * 0.7;
-        sliceX = x + (w - sliceW) * t;
-        sliceY = y + h - sliceH - (h - sliceH) * t;
-        break;
-
-      case 'radial':
-        // Concentric rectangles from outside in
-        const scale = 1 - (t * 0.8); // 1.0 down to 0.2
-        sliceW = w * scale;
-        sliceH = h * scale;
-        sliceX = x + (w - sliceW) / 2;
-        sliceY = y + (h - sliceH) / 2;
-        break;
-    }
-
-    // Calculate opacity for smooth blending
-    // Outer slices more transparent, inner slices more opaque
-    let opacity = 1;
-    if (direction === 'radial') {
-      opacity = 0.3 + (t * 0.7); // Inner rings more opaque
+    if (isHorizontal) {
+      const sliceW = w / slices;
+      elements.push({
+        id: id(`${baseId}_${i}`),
+        type: 'shape',
+        x: x + i * sliceW,
+        y,
+        w: sliceW + 0.01, // tiny overlap to prevent hairline gaps
+        h,
+        props: {
+          shape: 'RECTANGLE',
+          fill: color,
+        },
+        fill: color,
+        shapeType: 'RECTANGLE',
+        semantic: { role: 'decorative', weight: 'decorative' },
+        hierarchy: { depth: 0, visual_priority: 0.1, reading_order: 0 },
+      });
     } else {
-      opacity = 0.8 + (Math.sin(t * Math.PI) * 0.2); // Slightly boost middle
+      const sliceH = h / slices;
+      elements.push({
+        id: id(`${baseId}_${i}`),
+        type: 'shape',
+        x,
+        y: y + i * sliceH,
+        w,
+        h: sliceH + 0.01,
+        props: {
+          shape: 'RECTANGLE',
+          fill: color,
+        },
+        fill: color,
+        shapeType: 'RECTANGLE',
+        semantic: { role: 'decorative', weight: 'decorative' },
+        hierarchy: { depth: 0, visual_priority: 0.1, reading_order: 0 },
+      });
     }
+  }
+
+  return elements;
+}
+
+/**
+ * Radial gradient — concentric ovals stepping from outer (colorA) to inner (colorB).
+ */
+function buildRadialGradient(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  colorOuter: string,
+  colorInner: string,
+  rings: number,
+  baseId: string
+): SlideElement[] {
+  const elements: SlideElement[] = [];
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+
+  for (let i = 0; i < rings; i++) {
+    const t = i / (rings - 1);
+    const scale = 1 - t * 0.85; // outer ring = 100%, inner = 15%
+    const ringW = w * scale;
+    const ringH = h * scale;
+    const color = interpolateColor(colorOuter, colorInner, t);
 
     elements.push({
-      id: id(`${baseId}_${i}`),
+      id: id(`${baseId}_ring_${i}`),
+      type: 'shape',
+      x: cx - ringW / 2,
+      y: cy - ringH / 2,
+      w: ringW,
+      h: ringH,
+      props: {
+        shape: 'OVAL',
+        fill: color,
+      },
+      fill: color,
+      shapeType: 'OVAL',
+      semantic: { role: 'decorative', weight: 'decorative' },
+    });
+  }
+
+  return elements;
+}
+
+/**
+ * Diagonal gradient using overlapping rectangles
+ */
+function buildDiagonalGradient(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  colorA: string,
+  colorB: string,
+  direction: 'diagonal-down' | 'diagonal-up',
+  slices: number,
+  baseId: string
+): SlideElement[] {
+  const elements: SlideElement[] = [];
+
+  for (let i = 0; i < slices; i++) {
+    const t = i / (slices - 1);
+    const color = interpolateColor(colorA, colorB, t);
+
+    const sliceW = w * 0.7;
+    const sliceH = h * 0.7;
+    const sliceX = x + (w - sliceW) * t;
+    const sliceY = direction === 'diagonal-down'
+      ? y + (h - sliceH) * t
+      : y + h - sliceH - (h - sliceH) * t;
+
+    // Opacity creates smooth blending
+    const opacity = 0.8 + (Math.sin(t * Math.PI) * 0.2);
+
+    elements.push({
+      id: id(`${baseId}_diag_${i}`),
       type: 'shape',
       x: sliceX,
       y: sliceY,
       w: sliceW,
       h: sliceH,
       props: {
-        shape: 'ROUNDED_RECTANGLE',
+        shape: 'RECTANGLE',
         fill: color,
         opacity,
-        rectRadius: direction === 'radial' ? 0.04 : 0,
       },
       fill: color,
       opacity,
-      shapeType: 'ROUNDED_RECTANGLE',
-      cornerRadius: direction === 'radial' ? 0.04 : 0,
-      semantic: { role: 'decorative', weight: 'structural' },
-      hierarchy: { depth: 0, visual_priority: 0.1, reading_order: 0 },
+      shapeType: 'RECTANGLE',
+      semantic: { role: 'decorative', weight: 'decorative' },
     });
   }
 
@@ -244,44 +229,28 @@ export function buildSimpleGradient(
   direction: GradientDirection = 'vertical',
   baseId: string = 'grad'
 ): SlideElement[] {
-  return buildGradientStack(x, y, w, h, {
-    stops: [
-      { color: colorA, position: 0 },
-      { color: colorB, position: 100 },
-    ],
-    direction,
-    slices: 10,
-  }, baseId);
+  return buildGradientStack(x, y, w, h, colorA, colorB, direction, 10, baseId);
 }
 
 /**
- * Create a three-color gradient (useful for glow effects)
+ * Gradient accent bar — a small horizontal bar that fades left→right.
+ * Use instead of a solid accent line under titles.
  */
-export function buildTripleGradient(
+export function gradientAccentBar(
   x: number,
   y: number,
   w: number,
-  h: number,
   colorA: string,
   colorB: string,
-  colorC: string,
-  direction: GradientDirection = 'vertical',
-  baseId: string = 'grad'
+  barHeight: number = 0.06,
+  baseId: string = 'accentbar'
 ): SlideElement[] {
-  return buildGradientStack(x, y, w, h, {
-    stops: [
-      { color: colorA, position: 0 },
-      { color: colorB, position: 50 },
-      { color: colorC, position: 100 },
-    ],
-    direction,
-    slices: 12,
-  }, baseId);
+  return buildGradientStack(x, y, w, barHeight, colorA, colorB, 'horizontal', 8, baseId);
 }
 
 /**
- * Create a gradient card background
- * Combines gradient fill with rounded corners simulation
+ * Gradient card background with rounded corners.
+ * Returns gradient slices PLUS a base shape.
  */
 export function buildGradientCard(
   x: number,
@@ -290,13 +259,13 @@ export function buildGradientCard(
   h: number,
   colorA: string,
   colorB: string,
-  direction: GradientDirection = 'diagonal-down',
+  direction: GradientDirection = 'horizontal',
   cornerRadius: number = 0.12,
   baseId: string = 'card'
 ): SlideElement[] {
   const elements: SlideElement[] = [];
 
-  // Background shape with rounded corners (solid color as base)
+  // Base card shape for rounded corners
   elements.push({
     id: id(`${baseId}_base`),
     type: 'shape',
@@ -312,27 +281,26 @@ export function buildGradientCard(
     semantic: { role: 'container', weight: 'structural' },
   });
 
-  // Overlay gradient slices (slightly inset to not overflow rounded corners)
+  // Gradient slices (slightly inset)
   const inset = 0.02;
   const gradientElements = buildGradientStack(
     x + inset,
     y + inset,
     w - (inset * 2),
     h - (inset * 2),
-    {
-      stops: [
-        { color: colorA, position: 0 },
-        { color: colorB, position: 100 },
-      ],
-      direction,
-      slices: 8,
-    },
+    colorA,
+    colorB,
+    direction,
+    8,
     `${baseId}_grad`
   );
 
-  // Reduce opacity of gradient overlays
+  // Reduce opacity of gradient overlays for smooth blend
   gradientElements.forEach(el => {
     el.opacity = (el.opacity || 1) * 0.6;
+    if (el.props) {
+      (el.props as any).opacity = el.opacity;
+    }
   });
 
   elements.push(...gradientElements);
@@ -341,32 +309,95 @@ export function buildGradientCard(
 }
 
 /**
- * Create a glossy/sheen effect overlay
- * Adds a subtle highlight across the top portion of a shape
+ * Decorative gradient circle — place behind content at low opacity
+ * for the "radial wash" background effect.
  */
-export function buildGlossOverlay(
+export function gradientGlowCircle(
+  cx: number,
+  cy: number,
+  diameter: number,
+  color: string,
+  opacity: number = 0.05,
+  baseId: string = 'glow'
+): SlideElement[] {
+  return [{
+    id: id(`${baseId}_circle`),
+    type: 'shape',
+    x: cx - diameter / 2,
+    y: cy - diameter / 2,
+    w: diameter,
+    h: diameter,
+    props: {
+      shape: 'OVAL',
+      fill: color,
+      opacity,
+    },
+    fill: color,
+    opacity,
+    shapeType: 'OVAL',
+    semantic: { role: 'decorative', weight: 'decorative' },
+  }];
+}
+
+/**
+ * Create a three-color gradient (useful for complex backgrounds)
+ */
+export function buildTripleGradient(
   x: number,
   y: number,
   w: number,
   h: number,
-  baseId: string = 'gloss'
+  colorA: string,
+  colorB: string,
+  colorC: string,
+  direction: GradientDirection = 'vertical',
+  baseId: string = 'grad'
 ): SlideElement[] {
-  // Top highlight (white, low opacity)
-  return [{
-    id: id(`${baseId}_highlight`),
-    type: 'shape',
-    x,
-    y,
-    w,
-    h: h * 0.4, // Top 40%
-    props: {
-      shape: 'RECTANGLE',
-      fill: 'FFFFFF',
-      opacity: 0.15,
-    },
-    fill: 'FFFFFF',
-    opacity: 0.15,
-    shapeType: 'RECTANGLE',
-    semantic: { role: 'decorative', weight: 'decorative' },
-  }];
+  const elements: SlideElement[] = [];
+  const slices = 12;
+
+  for (let i = 0; i < slices; i++) {
+    const t = i / (slices - 1);
+    // Interpolate through three colors
+    const color = t < 0.5
+      ? interpolateColor(colorA, colorB, t * 2)
+      : interpolateColor(colorB, colorC, (t - 0.5) * 2);
+
+    const isHorizontal = direction === 'horizontal';
+
+    if (isHorizontal) {
+      const sliceW = w / slices;
+      elements.push({
+        id: id(`${baseId}_${i}`),
+        type: 'shape',
+        x: x + i * sliceW,
+        y,
+        w: sliceW + 0.01,
+        h,
+        props: { shape: 'RECTANGLE', fill: color },
+        fill: color,
+        shapeType: 'RECTANGLE',
+        semantic: { role: 'decorative', weight: 'decorative' },
+      });
+    } else {
+      const sliceH = h / slices;
+      elements.push({
+        id: id(`${baseId}_${i}`),
+        type: 'shape',
+        x,
+        y: y + i * sliceH,
+        w,
+        h: sliceH + 0.01,
+        props: { shape: 'RECTANGLE', fill: color },
+        fill: color,
+        shapeType: 'RECTANGLE',
+        semantic: { role: 'decorative', weight: 'decorative' },
+      });
+    }
+  }
+
+  return elements;
 }
+
+// Re-export interpolateColor for convenience
+export { interpolateColor } from '../../utils/color.js';

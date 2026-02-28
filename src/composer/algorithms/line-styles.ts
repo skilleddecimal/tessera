@@ -503,3 +503,234 @@ function rgbToHex(r: number, g: number, b: number): string {
     .join('')
     .toUpperCase();
 }
+
+/**
+ * Connector style type
+ */
+export type ConnectorStyle =
+  | 'minimal'
+  | 'glow'
+  | 'gradient'
+  | 'tapered'
+  | 'pipe'
+  | 'dashed_modern';
+
+/**
+ * Connector options
+ */
+export interface ConnectorOpts {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  style: ConnectorStyle;
+  color?: string;
+  colorEnd?: string;
+  accentColor?: string;
+  lineWidth?: number;
+  arrowEnd?: boolean;
+  arrowStart?: boolean;
+  arrowStyle?: 'triangle' | 'stealth' | 'oval' | 'diamond';
+  arrowSize?: 'sm' | 'md' | 'lg';
+}
+
+/**
+ * Build a styled connector between two points.
+ */
+export function buildConnector(opts: ConnectorOpts): SlideElement[] {
+  switch (opts.style) {
+    case 'minimal':
+      return minimalConnector(opts);
+    case 'glow':
+      return glowConnector(opts);
+    case 'gradient':
+      return gradientConnector(opts);
+    case 'tapered':
+      return taperedConnector(opts);
+    case 'pipe':
+      return pipeConnector(opts);
+    case 'dashed_modern':
+      return dashedModernConnector(opts);
+    default:
+      return minimalConnector(opts);
+  }
+}
+
+// Minimal connector - clean thin line with optional arrow
+function minimalConnector(opts: ConnectorOpts): SlideElement[] {
+  return [makeConnectorLine(opts, {
+    color: opts.color || 'CBD5E1',
+    width: opts.lineWidth || 1,
+  })];
+}
+
+// Glow connector - actual line + wider semi-transparent glow behind
+function glowConnector(opts: ConnectorOpts): SlideElement[] {
+  const baseWidth = opts.lineWidth || 1.5;
+  const color = opts.color || '7C3AED';
+  const accent = opts.accentColor || color;
+
+  return [
+    // Glow layer: wider, semi-transparent
+    makeConnectorLine(opts, {
+      color: accent,
+      width: baseWidth * 3,
+      opacity: 0.15,
+    }),
+    // Core line on top
+    makeConnectorLine(opts, {
+      color,
+      width: baseWidth,
+    }),
+  ];
+}
+
+// Gradient connector - color-stepped segments
+function gradientConnector(opts: ConnectorOpts): SlideElement[] {
+  const segments = 8;
+  const colorA = opts.color || '7C3AED';
+  const colorB = opts.colorEnd || 'EC4899';
+  const width = opts.lineWidth || 1.5;
+  const elements: SlideElement[] = [];
+
+  const dx = (opts.x2 - opts.x1) / segments;
+  const dy = (opts.y2 - opts.y1) / segments;
+
+  for (let i = 0; i < segments; i++) {
+    const t = i / (segments - 1);
+    const rgb1 = hexToRgb(colorA);
+    const rgb2 = hexToRgb(colorB);
+    const segColor = rgbToHex(
+      rgb1.r + (rgb2.r - rgb1.r) * t,
+      rgb1.g + (rgb2.g - rgb1.g) * t,
+      rgb1.b + (rgb2.b - rgb1.b) * t
+    );
+    const sx = opts.x1 + dx * i;
+    const sy = opts.y1 + dy * i;
+
+    elements.push({
+      id: id(`conn_grad_${i}`),
+      type: 'shape',
+      x: sx,
+      y: sy,
+      w: Math.abs(dx) + 0.01 || 0.01,
+      h: Math.abs(dy) + 0.01 || 0.01,
+      props: {
+        shape: 'LINE',
+        line: { color: segColor, width },
+      },
+      shapeType: 'LINE',
+      stroke: segColor,
+      strokeWidth: width / 72,
+      semantic: { role: 'connector', weight: 'structural' },
+    });
+  }
+
+  return elements;
+}
+
+// Tapered connector - rectangles of decreasing width
+function taperedConnector(opts: ConnectorOpts): SlideElement[] {
+  const steps = 5;
+  const maxWidth = opts.lineWidth || 3;
+  const color = opts.color || '7C3AED';
+  const elements: SlideElement[] = [];
+
+  const isHorizontal = Math.abs(opts.x2 - opts.x1) > Math.abs(opts.y2 - opts.y1);
+  const totalLen = isHorizontal ? opts.x2 - opts.x1 : opts.y2 - opts.y1;
+  const segLen = totalLen / steps;
+
+  for (let i = 0; i < steps; i++) {
+    const t = i / (steps - 1);
+    const thickness = (maxWidth * (1 - t * 0.7)) / 72;
+
+    if (isHorizontal) {
+      elements.push({
+        id: id(`conn_taper_${i}`),
+        type: 'shape',
+        x: opts.x1 + segLen * i,
+        y: opts.y1 - thickness / 2,
+        w: segLen + 0.01,
+        h: thickness,
+        props: { shape: 'RECTANGLE', fill: color },
+        fill: color,
+        shapeType: 'RECTANGLE',
+        semantic: { role: 'connector', weight: 'structural' },
+      });
+    } else {
+      elements.push({
+        id: id(`conn_taper_${i}`),
+        type: 'shape',
+        x: opts.x1 - thickness / 2,
+        y: opts.y1 + segLen * i,
+        w: thickness,
+        h: segLen + 0.01,
+        props: { shape: 'RECTANGLE', fill: color },
+        fill: color,
+        shapeType: 'RECTANGLE',
+        semantic: { role: 'connector', weight: 'structural' },
+      });
+    }
+  }
+
+  return elements;
+}
+
+// Pipe connector - two parallel lines
+function pipeConnector(opts: ConnectorOpts): SlideElement[] {
+  const offset = 0.03;
+  const color = opts.color || 'CBD5E1';
+  const width = opts.lineWidth || 0.75;
+
+  const isHorizontal = Math.abs(opts.x2 - opts.x1) > Math.abs(opts.y2 - opts.y1);
+
+  if (isHorizontal) {
+    return [
+      makeConnectorLine({ ...opts, y1: opts.y1 - offset, y2: opts.y2 - offset }, { color, width }),
+      makeConnectorLine({ ...opts, y1: opts.y1 + offset, y2: opts.y2 + offset }, { color, width }),
+    ];
+  } else {
+    return [
+      makeConnectorLine({ ...opts, x1: opts.x1 - offset, x2: opts.x2 - offset }, { color, width }),
+      makeConnectorLine({ ...opts, x1: opts.x1 + offset, x2: opts.x2 + offset }, { color, width }),
+    ];
+  }
+}
+
+// Dashed modern - lgDash with wider weight
+function dashedModernConnector(opts: ConnectorOpts): SlideElement[] {
+  return [makeConnectorLine(opts, {
+    color: opts.color || '7C3AED',
+    width: opts.lineWidth || 2.5,
+    dashType: 'lgDash',
+  })];
+}
+
+// Helper to make a single connector line
+function makeConnectorLine(
+  opts: ConnectorOpts,
+  style: { color: string; width: number; dashType?: string; opacity?: number }
+): SlideElement {
+  return {
+    id: id('conn_line'),
+    type: 'shape',
+    x: opts.x1,
+    y: opts.y1,
+    w: opts.x2 - opts.x1 || 0.01,
+    h: opts.y2 - opts.y1 || 0.01,
+    props: {
+      shape: 'LINE',
+      line: {
+        color: style.color,
+        width: style.width,
+        dashType: style.dashType || 'solid',
+      },
+      opacity: style.opacity,
+    },
+    shapeType: 'LINE',
+    stroke: style.color,
+    strokeWidth: style.width / 72,
+    opacity: style.opacity,
+    semantic: { role: 'connector', weight: 'structural' },
+  };
+}

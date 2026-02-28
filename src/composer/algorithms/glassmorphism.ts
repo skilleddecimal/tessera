@@ -8,11 +8,36 @@
  */
 
 import type { SlideElement } from '../../types/index.js';
+import { isDark } from '../../utils/color.js';
+import { applyShadowElevation, type ShadowElevation } from './shadow-layers.js';
 
 // ID counter for unique element IDs
 let idCounter = 0;
 const id = (prefix: string = 'el') => `${prefix}_${String(++idCounter).padStart(3, '0')}`;
 import { interpolateColor } from './gradient-fill.js';
+
+/**
+ * Card options for building cards
+ */
+export interface CardOptions {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  variant?: 'solid' | 'glass' | 'gradient';
+  radius?: number;
+  borderColor?: string;
+  borderWidth?: number;
+  shadowLevel?: ShadowElevation;
+}
+
+/**
+ * Palette interface for card building
+ */
+export interface CardPalette {
+  background: string;
+  accent: string;
+}
 
 /**
  * Glass effect configuration
@@ -422,4 +447,137 @@ export function buildNeumorphCard(
   });
 
   return elements;
+}
+
+/**
+ * Build a solid card — white/light fill with subtle gray border.
+ * Standard card for light backgrounds.
+ */
+export function solidCard(
+  opts: CardOptions,
+  slideBgColor: string
+): SlideElement[] {
+  const r = opts.radius ?? 0.12;
+
+  return [{
+    id: id('solid_card'),
+    type: 'shape',
+    x: opts.x,
+    y: opts.y,
+    w: opts.w,
+    h: opts.h,
+    props: {
+      shape: 'ROUNDED_RECTANGLE',
+      fill: 'FFFFFF',
+      rectRadius: r,
+      line: {
+        color: opts.borderColor ?? 'E2E8F0',
+        width: (opts.borderWidth ?? 0.5) * 72, // Convert to points
+      },
+    },
+    fill: 'FFFFFF',
+    shapeType: 'ROUNDED_RECTANGLE',
+    cornerRadius: r,
+    semantic: { role: 'container', weight: 'structural' },
+  }];
+}
+
+/**
+ * Build a glass card with bleed-through blocker — proper glassmorphism.
+ * Use on dark backgrounds.
+ */
+export function glassCard(
+  opts: CardOptions,
+  slideBgColor: string
+): SlideElement[] {
+  const r = opts.radius ?? 0.12;
+  const elements: SlideElement[] = [];
+
+  // Layer 1: Bleed-through blocker — solid bg color prevents transparency artifacts
+  elements.push({
+    id: id('glass_blocker'),
+    type: 'shape',
+    x: opts.x,
+    y: opts.y,
+    w: opts.w,
+    h: opts.h,
+    props: {
+      shape: 'ROUNDED_RECTANGLE',
+      fill: slideBgColor,
+      rectRadius: r,
+    },
+    fill: slideBgColor,
+    shapeType: 'ROUNDED_RECTANGLE',
+    cornerRadius: r,
+    semantic: { role: 'container', weight: 'structural' },
+  });
+
+  // Layer 2: Frosted glass surface — white at 85% transparency
+  elements.push({
+    id: id('glass_surface'),
+    type: 'shape',
+    x: opts.x,
+    y: opts.y,
+    w: opts.w,
+    h: opts.h,
+    props: {
+      shape: 'ROUNDED_RECTANGLE',
+      fill: 'FFFFFF',
+      opacity: 0.15,
+      rectRadius: r,
+      line: {
+        color: opts.borderColor ?? 'FFFFFF',
+        width: (opts.borderWidth ?? 0.5) * 72,
+      },
+    },
+    fill: 'FFFFFF',
+    opacity: 0.15,
+    shapeType: 'ROUNDED_RECTANGLE',
+    cornerRadius: r,
+    semantic: { role: 'container', weight: 'structural' },
+  });
+
+  return elements;
+}
+
+/**
+ * Auto-detect card variant based on background darkness.
+ * Dark bg → glass card. Light bg → solid card.
+ */
+export function buildCard(
+  opts: CardOptions,
+  palette: CardPalette
+): SlideElement[] {
+  const variant = opts.variant ?? (isDark(palette.background) ? 'glass' : 'solid');
+  const bg = palette.background;
+  const shadowLevel = opts.shadowLevel ?? 1;
+
+  let cardElements: SlideElement[];
+  if (variant === 'glass') {
+    cardElements = glassCard(opts, bg);
+  } else {
+    cardElements = solidCard(opts, bg);
+  }
+
+  // Apply shadow elevation to the topmost card element
+  if (shadowLevel) {
+    const topCard = cardElements.pop()!;
+    const shadowed = applyShadowElevation(topCard, shadowLevel, bg, palette.accent);
+    return [...cardElements, ...shadowed];
+  }
+
+  return cardElements;
+}
+
+/**
+ * Stat card — a card with a large number and label ready for content
+ */
+export function statCard(
+  opts: CardOptions & { value?: string; label?: string },
+  palette: CardPalette
+): SlideElement[] {
+  return buildCard(
+    { ...opts, shadowLevel: opts.shadowLevel ?? 2 },
+    palette
+  );
 }

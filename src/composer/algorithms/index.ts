@@ -81,7 +81,8 @@ export {
   buildSimpleGradient,
   buildTripleGradient,
   buildGradientCard,
-  buildGlossOverlay,
+  gradientAccentBar,
+  gradientGlowCircle,
   type GradientDirection,
   type GradientStop,
   type GradientConfig,
@@ -90,10 +91,14 @@ export {
 export {
   buildShadowLayers,
   buildGlow,
-  buildDirectionalShadow,
   buildContactShadow,
+  applyShadowElevation,
+  autoShadow,
+  heroCardShadow,
   SHADOW_LAYERS,
+  ELEVATION_PRESETS,
   type ShadowLayer,
+  type ShadowElevation,
   type ShadowPresetName,
 } from './shadow-layers.js';
 
@@ -147,6 +152,14 @@ export {
   buildStepNumber,
   buildCheckMark,
   buildDotPattern,
+  accentDot,
+  titleAccentBar,
+  squircleIconBg,
+  sectionDivider,
+  getCardBorderProps,
+  applyTypographyRefinements,
+  TYPOGRAPHY,
+  type AccentPalette,
 } from './micro-polish.js';
 
 export {

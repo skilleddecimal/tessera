@@ -6,14 +6,317 @@
  * - Progress indicators
  * - Status dots
  * - Decorative accents
- * - Subtle animations hints
+ * - Typography presets
+ * - Accent elements (dots, bars, dividers)
  */
 
 import type { SlideElement } from '../../types/index.js';
 
+/**
+ * Palette interface for accent elements
+ */
+export interface AccentPalette {
+  accent: string;
+  textPrimary?: string;
+  textMuted?: string;
+}
+
 // ID counter for unique element IDs
 let idCounter = 0;
 const id = (prefix: string = 'el') => `${prefix}_${String(++idCounter).padStart(3, '0')}`;
+
+// ============================================================================
+// TYPOGRAPHY PRESETS
+// ============================================================================
+
+/**
+ * Typography presets for consistent, polished text styling.
+ * Apply these to text elements for a professional look.
+ */
+export const TYPOGRAPHY = {
+  /** Slide title: 40pt bold, charSpacing 1.5 for a designed feel */
+  slideTitle: {
+    type: 'text' as const,
+    fontSize: 40,
+    fontFace: 'Calibri',
+    bold: true,
+    charSpacing: 1.5,
+    align: 'left' as const,
+    valign: 'top' as const,
+  },
+
+  /** Section label: uppercase, charSpacing 4 (like "COLLECTION" labels) */
+  sectionLabel: {
+    type: 'text' as const,
+    fontSize: 11,
+    fontFace: 'Calibri',
+    bold: true,
+    charSpacing: 4,
+    align: 'left' as const,
+  },
+
+  /** Subtitle: italic, accent color or muted */
+  subtitle: {
+    type: 'text' as const,
+    fontSize: 16,
+    fontFace: 'Calibri',
+    italic: true,
+    align: 'left' as const,
+  },
+
+  /** Body text: 14pt, lineSpacing 1.4 to fix cramped default */
+  body: {
+    type: 'text' as const,
+    fontSize: 14,
+    fontFace: 'Calibri',
+    lineSpacingMultiple: 1.4,
+    align: 'left' as const,
+  },
+
+  /** Large stat number: bold, tight charSpacing -2 (Bloomberg style) */
+  statNumber: {
+    type: 'text' as const,
+    fontSize: 44,
+    fontFace: 'Calibri',
+    bold: true,
+    charSpacing: -2,
+    align: 'center' as const,
+    valign: 'middle' as const,
+  },
+
+  /** Stat label: 13pt muted */
+  statLabel: {
+    type: 'text' as const,
+    fontSize: 13,
+    fontFace: 'Calibri',
+    align: 'center' as const,
+  },
+
+  /** CTA button text */
+  ctaButton: {
+    type: 'text' as const,
+    fontSize: 16,
+    fontFace: 'Calibri',
+    bold: true,
+    align: 'center' as const,
+    valign: 'middle' as const,
+  },
+} as const;
+
+/**
+ * Apply typography refinements to an existing element based on its semantic role.
+ * Call this on elements that have a semantic.role property.
+ */
+export function applyTypographyRefinements(el: SlideElement): void {
+  const role = el.semantic?.role;
+  if (!role || el.type !== 'text') return;
+
+  const props = el.props as any;
+  if (!props) return;
+
+  switch (role) {
+    case 'slide_title':
+    case 'card_title':
+    case 'item_title':
+      props.charSpacing = props.charSpacing ?? 1.5;
+      el.fontSize = el.fontSize ?? 40;
+      props.fontSize = props.fontSize ?? 40;
+      props.bold = true;
+      break;
+
+    case 'hero_stat':
+    case 'stat_value':
+    case 'supporting_stat':
+      props.charSpacing = props.charSpacing ?? -2;
+      props.bold = true;
+      break;
+
+    case 'subtitle':
+      props.italic = props.italic ?? true;
+      break;
+
+    case 'body_text':
+    case 'card_body':
+    case 'item_description':
+      props.lineSpacingMultiple = props.lineSpacingMultiple ?? 1.4;
+      el.fontSize = el.fontSize ?? 14;
+      props.fontSize = props.fontSize ?? 14;
+      break;
+
+    case 'stat_label':
+      el.fontSize = el.fontSize ?? 13;
+      props.fontSize = props.fontSize ?? 13;
+      break;
+  }
+}
+
+// ============================================================================
+// ACCENT ELEMENTS
+// ============================================================================
+
+/**
+ * Accent dot — tiny colored circle for visual anchor next to text.
+ *
+ * @example
+ * // ● Faster Insights
+ * elements.push(accentDot(1.0, 2.5, palette.accent));
+ */
+export function accentDot(
+  x: number,
+  y: number,
+  color: string,
+  size: number = 0.06,
+  baseId: string = 'accent_dot'
+): SlideElement {
+  return {
+    id: id(baseId),
+    type: 'shape',
+    x,
+    y,
+    w: size,
+    h: size,
+    props: {
+      shape: 'OVAL',
+      fill: color,
+    },
+    fill: color,
+    shapeType: 'OVAL',
+    semantic: { role: 'decorative', weight: 'decorative' },
+  };
+}
+
+/**
+ * Title accent bar — small colored rectangle at the LEFT edge of title text.
+ * This is the "accent bar" motif used by Notion, Linear, and Stripe.
+ *
+ * @param x - X position of the title text
+ * @param titleY - Y position of the title text
+ * @param titleHeight - Height of the title text
+ * @param color - Accent color
+ * @param barWidth - Width of the accent bar (default: 0.06)
+ * @param barHeight - Height of the accent bar (default: 0.3)
+ */
+export function titleAccentBar(
+  x: number,
+  titleY: number,
+  titleHeight: number,
+  color: string,
+  barWidth: number = 0.06,
+  barHeight: number = 0.3,
+  baseId: string = 'title_bar'
+): SlideElement {
+  return {
+    id: id(baseId),
+    type: 'shape',
+    x: x - barWidth - 0.12, // Offset left of title text
+    y: titleY + (titleHeight - barHeight) / 2, // Vertically centered
+    w: barWidth,
+    h: barHeight,
+    props: {
+      shape: 'RECTANGLE',
+      fill: color,
+    },
+    fill: color,
+    shapeType: 'RECTANGLE',
+    semantic: { role: 'accent_bar', weight: 'decorative' },
+  };
+}
+
+/**
+ * Squircle icon background — rounded rectangle (iOS app icon style).
+ * Use instead of circles for a more modern look.
+ *
+ * @param x - X position
+ * @param y - Y position
+ * @param fillColor - Background color
+ * @param size - Width and height (default: 0.5)
+ * @param opacity - Opacity 0-1 (default: 1)
+ */
+export function squircleIconBg(
+  x: number,
+  y: number,
+  fillColor: string,
+  size: number = 0.5,
+  opacity: number = 1,
+  baseId: string = 'squircle'
+): SlideElement {
+  return {
+    id: id(baseId),
+    type: 'shape',
+    x,
+    y,
+    w: size,
+    h: size,
+    props: {
+      shape: 'ROUNDED_RECTANGLE',
+      fill: fillColor,
+      opacity,
+      rectRadius: 0.12,
+    },
+    fill: fillColor,
+    opacity,
+    shapeType: 'ROUNDED_RECTANGLE',
+    cornerRadius: 0.12,
+    semantic: { role: 'icon_container', weight: 'structural' },
+  };
+}
+
+/**
+ * Section divider — very subtle horizontal line between content zones.
+ * Helps the eye parse grids and sections.
+ *
+ * @param x - X position
+ * @param y - Y position
+ * @param width - Line width
+ * @param color - Line color (default: E2E8F0 slate-200)
+ */
+export function sectionDivider(
+  x: number,
+  y: number,
+  width: number,
+  color: string = 'E2E8F0',
+  baseId: string = 'divider'
+): SlideElement {
+  return {
+    id: id(baseId),
+    type: 'shape',
+    x,
+    y,
+    w: width,
+    h: 0.005,
+    props: {
+      shape: 'RECTANGLE',
+      fill: color,
+      opacity: 0.6,
+    },
+    fill: color,
+    opacity: 0.6,
+    shapeType: 'RECTANGLE',
+    semantic: { role: 'divider', weight: 'decorative' },
+  };
+}
+
+/**
+ * Card border helper — returns border properties for cards.
+ * For glassmorphism on dark bg, use borderColor: "FFFFFF"
+ * For solid cards on light bg, use borderColor: "E2E8F0"
+ */
+export function getCardBorderProps(
+  isDarkBg: boolean = false,
+  radius: number = 0.12
+): { line: { color: string; width: number }; rectRadius: number } {
+  return {
+    line: {
+      color: isDarkBg ? 'FFFFFF' : 'E2E8F0',
+      width: 0.5,
+    },
+    rectRadius: radius,
+  };
+}
+
+// ============================================================================
+// BADGES & INDICATORS
+// ============================================================================
 
 /**
  * Build a pill-shaped badge

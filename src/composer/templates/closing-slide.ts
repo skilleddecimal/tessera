@@ -99,7 +99,9 @@ export function composeClosingSlide(
 
   // ELEMENT 3: CTA Button background
   // CTA text must be max 6 words - truncate if longer
-  let ctaText = slide.cta || slide.body || 'Get Started';
+  let ctaText = (typeof slide.cta === 'string' ? slide.cta : null)
+    || (typeof slide.body === 'string' ? slide.body : null)
+    || 'Get Started';
   const ctaWords = ctaText.split(/\s+/);
   if (ctaWords.length > 6) {
     // Use first 3-4 words as button, rest as additional subtitle above

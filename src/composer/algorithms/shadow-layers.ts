@@ -1,10 +1,14 @@
 /**
- * Multi-Layer Shadow System
+ * Shadow System - Multi-layer shadows via backing rectangles
  *
- * Creates realistic depth with multiple shadow layers:
- * - Ambient shadow (soft, wide blur)
- * - Direct shadow (harder, offset)
- * - Contact shadow (tight, at base)
+ * pptxgenjs only supports one shadow per shape. We fake layered shadows
+ * (Apple/Google-style) by placing invisible backing rects behind the content
+ * element, each carrying its own shadow pass.
+ *
+ * THREE ELEVATION LEVELS:
+ *   E1 - Cards, tags           (tight crisp + wide diffuse)
+ *   E2 - Hero cards, stat blocks (tight + medium + ambient)
+ *   E3 - CTA buttons, floating  (tight + wide + colored glow)
  */
 
 import type { SlideElement } from '../../types/index.js';
@@ -17,13 +21,18 @@ const id = (prefix: string = 'el') => `${prefix}_${String(++idCounter).padStart(
  * Shadow layer configuration
  */
 export interface ShadowLayer {
-  blur: number;     // blur radius in inches
-  offsetX: number;  // horizontal offset
-  offsetY: number;  // vertical offset
+  blur: number;     // blur radius in points
+  offsetX: number;  // horizontal offset in inches
+  offsetY: number;  // vertical offset in inches
   opacity: number;  // 0-1
-  spread?: number;  // size increase (can be negative)
-  color?: string;   // hex color (default: 000000)
+  spread?: number;  // size increase in inches
+  color?: string;   // hex color without # (default: 000000)
 }
+
+/**
+ * Shadow elevation type
+ */
+export type ShadowElevation = 1 | 2 | 3;
 
 /**
  * Predefined shadow presets for different elevation levels
@@ -34,62 +43,141 @@ export const SHADOW_LAYERS = {
 
   /** Subtle elevation (cards resting on surface) */
   E1: [
-    { blur: 0.02, offsetX: 0, offsetY: 0.01, opacity: 0.08, spread: 0 },
-    { blur: 0.04, offsetX: 0, offsetY: 0.02, opacity: 0.12, spread: 0.01 },
+    { blur: 4, offsetX: 0, offsetY: 0.01, opacity: 0.06, spread: 0, color: '000000' },
+    { blur: 10, offsetX: 0.02, offsetY: 0.03, opacity: 0.04, spread: 0, color: '000000' },
   ],
 
-  /** Standard elevation (raised cards, buttons) */
+  /** Standard elevation (raised cards, stat blocks) */
   E2: [
-    { blur: 0.03, offsetX: 0, offsetY: 0.01, opacity: 0.06, spread: 0 },
-    { blur: 0.06, offsetX: 0, offsetY: 0.03, opacity: 0.10, spread: 0.01 },
-    { blur: 0.12, offsetX: 0, offsetY: 0.06, opacity: 0.08, spread: 0.02 },
+    { blur: 3, offsetX: 0, offsetY: 0.01, opacity: 0.08, spread: 0, color: '000000' },
+    { blur: 8, offsetX: 0.01, offsetY: 0.04, opacity: 0.05, spread: 0, color: '000000' },
+    { blur: 14, offsetX: 0.02, offsetY: 0.06, opacity: 0.03, spread: 0, color: '000000' },
   ],
 
-  /** High elevation (floating panels, modals) */
+  /** High elevation (floating panels, CTA buttons) */
   E3: [
-    { blur: 0.02, offsetX: 0, offsetY: 0.01, opacity: 0.04, spread: 0 },
-    { blur: 0.08, offsetX: 0, offsetY: 0.04, opacity: 0.08, spread: 0.01 },
-    { blur: 0.16, offsetX: 0, offsetY: 0.08, opacity: 0.10, spread: 0.02 },
-    { blur: 0.24, offsetX: 0, offsetY: 0.12, opacity: 0.06, spread: 0.03 },
+    { blur: 4, offsetX: 0, offsetY: 0.02, opacity: 0.10, spread: 0, color: '000000' },
+    { blur: 12, offsetX: 0.02, offsetY: 0.05, opacity: 0.04, spread: 0, color: '000000' },
+    { blur: 15, offsetX: 0, offsetY: 0.04, opacity: 0.15, spread: 0, color: 'ACCENT' },
   ],
 
   /** Dramatic elevation (hero elements) */
   E4: [
-    { blur: 0.03, offsetX: 0, offsetY: 0.015, opacity: 0.05, spread: 0 },
-    { blur: 0.10, offsetX: 0, offsetY: 0.05, opacity: 0.08, spread: 0.02 },
-    { blur: 0.20, offsetX: 0, offsetY: 0.10, opacity: 0.10, spread: 0.03 },
-    { blur: 0.32, offsetX: 0, offsetY: 0.16, opacity: 0.08, spread: 0.04 },
-    { blur: 0.48, offsetX: 0, offsetY: 0.24, opacity: 0.05, spread: 0.06 },
+    { blur: 6, offsetX: 0, offsetY: 0.02, opacity: 0.12, spread: 0, color: '000000' },
+    { blur: 16, offsetX: 0.02, offsetY: 0.06, opacity: 0.06, spread: 0, color: '000000' },
+    { blur: 24, offsetX: 0.03, offsetY: 0.08, opacity: 0.04, spread: 0, color: '000000' },
   ],
 
   /** Glow effect (positive highlight) */
   GLOW: [
-    { blur: 0.08, offsetX: 0, offsetY: 0, opacity: 0.20, spread: 0.02, color: '4F46E5' },
-    { blur: 0.16, offsetX: 0, offsetY: 0, opacity: 0.15, spread: 0.04, color: '4F46E5' },
-    { blur: 0.24, offsetX: 0, offsetY: 0, opacity: 0.10, spread: 0.06, color: '4F46E5' },
+    { blur: 8, offsetX: 0, offsetY: 0, opacity: 0.20, spread: 0.02, color: '4F46E5' },
+    { blur: 16, offsetX: 0, offsetY: 0, opacity: 0.15, spread: 0.04, color: '4F46E5' },
+    { blur: 24, offsetX: 0, offsetY: 0, opacity: 0.10, spread: 0.06, color: '4F46E5' },
   ],
 
   /** Inset shadow (pressed state) */
   INSET: [
-    { blur: 0.02, offsetX: 0, offsetY: -0.01, opacity: 0.10, spread: -0.01 },
-    { blur: 0.04, offsetX: 0, offsetY: -0.02, opacity: 0.08, spread: -0.02 },
+    { blur: 4, offsetX: 0, offsetY: -0.01, opacity: 0.10, spread: 0, color: '000000' },
   ],
 } as const;
+
+// Elevation presets mapping
+export const ELEVATION_PRESETS: Record<ShadowElevation, readonly ShadowLayer[]> = {
+  1: SHADOW_LAYERS.E1,
+  2: SHADOW_LAYERS.E2,
+  3: SHADOW_LAYERS.E3,
+};
+
+// Legacy alias
+export const SHADOW_PRESETS = SHADOW_LAYERS;
 
 export type ShadowPresetName = keyof typeof SHADOW_LAYERS;
 
 /**
- * Build shadow elements for a shape
- * Creates multiple semi-transparent shapes behind the main element
+ * Apply a shadow elevation to an element.
  *
- * @param x - X position of main shape
- * @param y - Y position of main shape
- * @param w - Width of main shape
- * @param h - Height of main shape
- * @param preset - Shadow preset name or custom layers
- * @param cornerRadius - Corner radius of shape
- * @param baseId - Base ID prefix
- * @returns Array of shadow SlideElements (render these BEFORE the main shape)
+ * Returns the original element PLUS backing rectangles that carry
+ * the additional shadow layers. The backing rects are invisible
+ * (fill matches slide background) — only their shadows are visible.
+ *
+ * @param element      The content element (card, button, etc.)
+ * @param level        1 | 2 | 3
+ * @param slideBgColor Hex of the slide background — backing rects get this fill
+ * @param accentColor  Hex accent for elevation-3 colored glow (optional)
+ * @returns Array: [backing rects..., original element]
+ */
+export function applyShadowElevation(
+  element: SlideElement,
+  level: ShadowElevation,
+  slideBgColor: string,
+  accentColor: string = '7C3AED'
+): SlideElement[] {
+  const layers = ELEVATION_PRESETS[level];
+  const result: SlideElement[] = [];
+
+  if (!layers || layers.length === 0) {
+    return [element];
+  }
+
+  // The FIRST layer's shadow goes on the actual element
+  const primaryShadow = layers[0];
+  const elementWithShadow: SlideElement = {
+    ...element,
+    props: {
+      ...(element.props || {}),
+      shadow: {
+        type: 'outer',
+        blur: primaryShadow.blur,
+        offset: primaryShadow.offsetY * 72, // inches → points
+        opacity: primaryShadow.opacity,
+        color: primaryShadow.color || '000000',
+        angle: 270, // below
+      },
+    },
+  };
+
+  // Additional layers get backing rectangles
+  for (let i = 1; i < layers.length; i++) {
+    const layer = layers[i];
+    const shadowColor = layer.color === 'ACCENT' ? accentColor : (layer.color || '000000');
+
+    const backing: SlideElement = {
+      id: id(`${element.id}_shadow_${i}`),
+      type: 'shape',
+      x: element.x + layer.offsetX,
+      y: element.y + layer.offsetY,
+      w: element.w,
+      h: element.h,
+      props: {
+        shape: (element.props as any)?.shape || 'ROUNDED_RECTANGLE',
+        fill: slideBgColor,
+        rectRadius: element.cornerRadius || 0.12,
+        shadow: {
+          type: 'outer',
+          blur: layer.blur,
+          offset: layer.offsetY * 72,
+          opacity: layer.opacity,
+          color: shadowColor,
+          angle: 270,
+        },
+      },
+      fill: slideBgColor,
+      shapeType: (element.shapeType as any) || 'ROUNDED_RECTANGLE',
+      cornerRadius: element.cornerRadius || 0.12,
+      semantic: { role: 'decorative', weight: 'decorative' },
+    };
+
+    result.push(backing);
+  }
+
+  // Original element (with primary shadow) goes last = on top
+  result.push(elementWithShadow);
+  return result;
+}
+
+/**
+ * Build shadow layer elements for a shape
+ * Creates multiple semi-transparent shapes behind the main element
  */
 export function buildShadowLayers(
   x: number,
@@ -107,10 +195,6 @@ export function buildShadowLayers(
   }
 
   const elements: SlideElement[] = [];
-
-  // Render shadows from outermost (largest blur) to innermost
-  // Sort by blur descending so outer shadows render first
-  // Cast to ShadowLayer[] to handle readonly arrays from presets
   const sortedLayers = ([...layers] as ShadowLayer[]).sort((a, b) => b.blur - a.blur);
 
   sortedLayers.forEach((layer, index) => {
@@ -121,11 +205,7 @@ export function buildShadowLayers(
     const shadowY = y + layer.offsetY - spread;
     const shadowW = w + (spread * 2);
     const shadowH = h + (spread * 2);
-
-    // Adjust corner radius proportionally
-    const shadowRadius = cornerRadius > 0
-      ? cornerRadius + spread
-      : 0;
+    const shadowRadius = cornerRadius > 0 ? cornerRadius + spread : 0;
 
     elements.push({
       id: id(`${baseId}_${index}`),
@@ -154,15 +234,6 @@ export function buildShadowLayers(
 
 /**
  * Build a colored glow around an element
- *
- * @param x - X position
- * @param y - Y position
- * @param w - Width
- * @param h - Height
- * @param color - Glow color (hex without #)
- * @param intensity - Glow intensity (0.5 = subtle, 1 = normal, 2 = strong)
- * @param cornerRadius - Corner radius
- * @param baseId - Base ID prefix
  */
 export function buildGlow(
   x: number,
@@ -175,63 +246,54 @@ export function buildGlow(
   baseId: string = 'glow'
 ): SlideElement[] {
   const layers: ShadowLayer[] = [
-    { blur: 0.06 * intensity, offsetX: 0, offsetY: 0, opacity: 0.25 * intensity, spread: 0.02 * intensity, color },
-    { blur: 0.12 * intensity, offsetX: 0, offsetY: 0, opacity: 0.18 * intensity, spread: 0.04 * intensity, color },
-    { blur: 0.20 * intensity, offsetX: 0, offsetY: 0, opacity: 0.12 * intensity, spread: 0.06 * intensity, color },
+    { blur: 8 * intensity, offsetX: 0, offsetY: 0, opacity: 0.25 * intensity, spread: 0.02 * intensity, color },
+    { blur: 16 * intensity, offsetX: 0, offsetY: 0, opacity: 0.18 * intensity, spread: 0.04 * intensity, color },
+    { blur: 24 * intensity, offsetX: 0, offsetY: 0, opacity: 0.12 * intensity, spread: 0.06 * intensity, color },
   ];
 
   return buildShadowLayers(x, y, w, h, layers, cornerRadius, baseId);
 }
 
 /**
- * Build a directional shadow (light source from specific angle)
- *
- * @param x - X position
- * @param y - Y position
- * @param w - Width
- * @param h - Height
- * @param angle - Light source angle in degrees (0 = top, 90 = right, 180 = bottom, 270 = left)
- * @param elevation - Shadow intensity (1-4)
- * @param cornerRadius - Corner radius
- * @param baseId - Base ID prefix
+ * Auto-apply shadow based on an element's semantic role
  */
-export function buildDirectionalShadow(
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  angle: number = 135, // Default: light from top-left
-  elevation: number = 2,
-  cornerRadius: number = 0,
-  baseId: string = 'shadow'
+export function autoShadow(
+  element: SlideElement,
+  slideBgColor: string,
+  accentColor?: string
 ): SlideElement[] {
-  // Convert angle to radians and calculate offset direction
-  const radians = (angle - 90) * (Math.PI / 180); // Adjust so 0 = top
-  const baseOffset = 0.03 * elevation;
+  const role = element.semantic?.role;
+  const weight = element.semantic?.weight;
 
-  const offsetX = Math.cos(radians) * baseOffset;
-  const offsetY = Math.sin(radians) * baseOffset;
+  let elevation: ShadowElevation | null = null;
 
-  const layers: ShadowLayer[] = [];
-
-  // Create layers based on elevation
-  for (let i = 1; i <= elevation + 1; i++) {
-    const scale = i / (elevation + 1);
-    layers.push({
-      blur: 0.04 * i * elevation,
-      offsetX: offsetX * scale * 2,
-      offsetY: offsetY * scale * 2,
-      opacity: 0.15 / i,
-      spread: 0.01 * i,
-    });
+  if (role === 'cta_button' || role === 'badge' || weight === 'primary') {
+    elevation = 3;
+  } else if (role === 'container' || role === 'content_card' || role === 'kpi_card') {
+    elevation = 2;
+  } else if (element.type === 'card') {
+    elevation = 1;
   }
 
-  return buildShadowLayers(x, y, w, h, layers, cornerRadius, baseId);
+  if (!elevation) {
+    return [element];
+  }
+
+  return applyShadowElevation(element, elevation, slideBgColor, accentColor);
+}
+
+/**
+ * Quick shadow for stat/hero cards — elevation 2.
+ */
+export function heroCardShadow(
+  card: SlideElement,
+  slideBgColor: string
+): SlideElement[] {
+  return applyShadowElevation(card, 2, slideBgColor);
 }
 
 /**
  * Build contact shadow (tight shadow at base of element)
- * Creates grounding effect
  */
 export function buildContactShadow(
   x: number,
@@ -240,7 +302,6 @@ export function buildContactShadow(
   h: number,
   baseId: string = 'contact'
 ): SlideElement[] {
-  // Ellipse at base of element
   const shadowW = w * 0.9;
   const shadowH = 0.04;
   const shadowX = x + (w - shadowW) / 2;
