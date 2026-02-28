@@ -19,6 +19,12 @@ import type {
 import { getBackgroundColor } from './types/slide.js';
 import { getBrandService } from './api/services/brand.js';
 import type { BrandCustomization } from './api/types.js';
+import {
+  getSubtheme,
+  subthemeToPalette,
+  subthemeToBrandTokens,
+  subthemeToFonts,
+} from './design-system/subthemes/index.js';
 
 /**
  * Options for generating a presentation.
@@ -90,6 +96,40 @@ export async function generate(
   if (options?.brandCustomization) {
     const brandService = getBrandService();
     plan.metadata = brandService.applyToMetadata(plan.metadata, options.brandCustomization);
+  }
+
+  // Stage 1.6: Sync subtheme into metadata palette/fonts/tokens
+  // This ensures templates and renderer use subtheme colors instead of legacy palette
+  const subthemeId = plan.metadata.brand_tokens?.subtheme;
+  if (subthemeId) {
+    const subtheme = getSubtheme(subthemeId);
+    if (subtheme) {
+      // Sync palette (subtheme palette → legacy palette format)
+      const synced = subthemeToPalette(subtheme);
+      plan.metadata.palette = { ...plan.metadata.palette, ...synced };
+
+      // Sync brand tokens so renderer/beautifier use subtheme values
+      const syncedTokens = subthemeToBrandTokens(subtheme);
+      plan.metadata.brand_tokens = {
+        ...plan.metadata.brand_tokens,
+        ...syncedTokens,
+        subtheme: subthemeId, // preserve the subtheme ID
+      };
+
+      // Sync fonts
+      const syncedFonts = subthemeToFonts(subtheme);
+      plan.metadata.fonts = { ...plan.metadata.fonts, ...syncedFonts };
+
+      // Sync hero gradient if subtheme defines one
+      if (subtheme.gradients.hero) {
+        plan.metadata.hero_gradient = {
+          type: subtheme.gradients.hero.type === 'horizontal' ? 'horizontal' :
+                subtheme.gradients.hero.type === 'vertical' ? 'vertical' : 'diagonal',
+          from: subtheme.gradients.hero.from,
+          to: subtheme.gradients.hero.to,
+        };
+      }
+    }
   }
 
   // Stage 2: Layout Selection (fill in any missing layouts)

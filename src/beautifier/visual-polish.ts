@@ -17,11 +17,12 @@ import { getSubtheme } from '../design-system/subthemes/index.js';
 import {
   buildSimpleGradient,
   buildGradientCard,
+  buildNativeGradientCard,
+  buildNativeGradient,
   type GradientDirection,
 } from '../composer/algorithms/gradient-fill.js';
 
 import {
-  buildShadowLayers,
   buildGlow,
   type ShadowLayer,
 } from '../composer/algorithms/shadow-layers.js';
@@ -147,18 +148,50 @@ function applyElementPolish(
   const isShape = element.type === 'shape' && hasFill;
 
   // Apply shadows to cards and key shapes
+  // Use native pptxgenjs shadow property instead of backing rectangles.
+  // Backing rects are visible on gradient backgrounds and cause z-order issues.
   if (options.applyShadows && (isCard || isShape)) {
     const shadowConfig = getShadowLevelForElement(element, subtheme);
-    if (shadowConfig) {
-      shadowElements = buildShadowLayers(
-        element.x,
-        element.y,
-        element.w,
-        element.h,
-        shadowConfig,
-        element.cornerRadius || subtheme.cards.radius,
-        `${element.id}_shadow`
-      );
+    if (shadowConfig && shadowConfig.length > 0) {
+      // Apply the strongest shadow as native shadow on the element itself
+      const primary = shadowConfig[0];
+      polishedElement = {
+        ...polishedElement,
+        props: {
+          ...(polishedElement.props || {}),
+          shadow: {
+            type: 'outer',
+            blur: Math.max(3, Math.round(primary.blur * 72)),  // inches to points
+            offset: Math.max(1, Math.round(primary.offsetY * 72)),
+            angle: 270,
+            opacity: primary.opacity,
+            color: primary.color || '000000',
+          },
+        },
+      };
+      // No backing rectangles needed — native shadow handles it
+
+      // For E3 glow effects, add a single soft glow oval (not a backing rect)
+      if (subtheme.shadows.E3?.glow) {
+        const glow = subtheme.shadows.E3.glow;
+        shadowElements = [{
+          id: `${element.id}_glow`,
+          type: 'shape',
+          x: element.x - 0.05,
+          y: element.y - 0.05,
+          w: element.w + 0.1,
+          h: element.h + 0.1,
+          props: {
+            shape: 'OVAL',
+            fill: glow.color,
+            opacity: glow.opacity * 0.5,
+          },
+          fill: glow.color,
+          opacity: glow.opacity * 0.5,
+          shapeType: 'OVAL',
+          semantic: { role: 'decorative', weight: 'decorative' },
+        }];
+      }
     }
   }
 
@@ -210,7 +243,10 @@ function applyElementPolish(
         heroGrad.type === 'horizontal' ? 'horizontal' :
         heroGrad.type === 'vertical' ? 'vertical' : 'diagonal-down';
 
-      const cardGradient = buildGradientCard(
+      // Use native pptxgenjs gradient fill (single shape) instead of
+      // stacked rectangles. This produces seamless gradients that clip
+      // properly to rounded corners and don't create z-order issues.
+      const cardGradient = buildNativeGradientCard(
         element.x,
         element.y,
         element.w,
@@ -388,13 +424,16 @@ export function generateBackgroundElements(
           grad.type === 'horizontal' ? 'horizontal' :
           grad.type === 'vertical' ? 'vertical' : 'diagonal-down';
 
-        const gradientElements = buildSimpleGradient(
+        // Use native gradient (single shape) instead of 10+ stacked rectangles
+        const nativeGrad = buildNativeGradient(
           0, 0, SLIDE.WIDTH, SLIDE.HEIGHT,
           grad.from, grad.to,
           direction,
+          'RECTANGLE',
+          0,
           `slide${slideIndex}_grad`
         );
-        elements.push(...gradientElements);
+        elements.push(nativeGrad);
       }
       break;
   }

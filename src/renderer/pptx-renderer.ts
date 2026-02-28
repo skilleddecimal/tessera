@@ -258,10 +258,24 @@ function renderShape(
       ? Math.round((1 - props.opacity) * 100)
       : undefined;
 
-    options.fill = {
-      color: fillColor,
-      ...(transparency !== undefined && { transparency }),
-    };
+    // Check if this element has gradient data (from subtheme gradient config)
+    const gradientData = (props as any).gradient;
+    if (gradientData && gradientData.stops) {
+      // Use native pptxgenjs gradient fill instead of rectangle stacking
+      options.fill = {
+        type: 'gradient',
+        stops: gradientData.stops.map((s: any) => ({
+          position: s.position,
+          color: s.color,
+        })),
+        direction: gradientData.direction || 'down',
+      };
+    } else {
+      options.fill = {
+        color: fillColor,
+        ...(transparency !== undefined && { transparency }),
+      };
+    }
   }
 
   // Border radius for rounded rectangles
@@ -282,6 +296,18 @@ function renderShape(
   // Rotation
   if (props.rotation) {
     options.rotate = props.rotation;
+  }
+
+  // Native shadow (applied by visual-polish or subtheme system)
+  if (props.shadow) {
+    options.shadow = {
+      type: props.shadow.type || 'outer',
+      blur: props.shadow.blur || 4,
+      offset: props.shadow.offset || 2,
+      angle: props.shadow.angle || 270,
+      opacity: props.shadow.opacity || 0.1,
+      color: props.shadow.color || '000000',
+    };
   }
 
   slide.addShape(shapeType as PptxShapeType, options);
@@ -347,10 +373,37 @@ function renderCard(
     return;
   }
 
-  const radius = props.rectRadius || BORDER_RADIUS[meta.brand_tokens?.border_radius || 'soft'];
-  const shadowStyle = meta.brand_tokens?.shadow_style || 'subtle';
-  const shadowPreset = SHADOW_PRESETS[shadowStyle];
-  const shadow = buildShadowOptions(shadowPreset);
+  // Prefer subtheme card radius, then element-level, then legacy brand token fallback
+  const subthemeId = meta.brand_tokens?.subtheme;
+  let subthemeRef: import('../design-system/subthemes/types.js').Subtheme | undefined;
+  if (subthemeId) {
+    try {
+      const { getSubtheme } = require('../design-system/subthemes/index.js');
+      subthemeRef = getSubtheme(subthemeId);
+    } catch { /* fallback to legacy */ }
+  }
+
+  const radius = props.rectRadius
+    || (subthemeRef?.cards.radius)
+    || BORDER_RADIUS[meta.brand_tokens?.border_radius || 'soft'];
+
+  // Prefer subtheme shadow config over legacy brand-token presets
+  let shadow: ShadowProps | undefined;
+  if (subthemeRef?.shadows.E2) {
+    const s = subthemeRef.shadows.E2;
+    shadow = {
+      type: 'outer',
+      blur: s.blur,
+      offset: s.offset,
+      angle: 270,
+      opacity: s.opacity,
+      color: s.color || '000000',
+    };
+  } else {
+    const shadowStyle = meta.brand_tokens?.shadow_style || 'subtle';
+    const shadowPreset = SHADOW_PRESETS[shadowStyle];
+    shadow = buildShadowOptions(shadowPreset);
+  }
 
   // Background shape with shadow
   slide.addShape('roundRect', {
@@ -632,10 +685,33 @@ async function renderNode(
       break;
   }
 
-  // Get shadow for emphasized nodes
-  const shadowStyle = meta.brand_tokens?.shadow_style || 'subtle';
-  const shadowPreset = props.emphasis ? SHADOW_PRESETS[shadowStyle] : null;
-  const shadow = buildShadowOptions(shadowPreset);
+  // Get shadow - prefer subtheme config, fallback to legacy
+  let shadow: ShadowProps | undefined;
+  if (props.emphasis) {
+    const subthemeId = meta.brand_tokens?.subtheme;
+    let subthemeRef: any;
+    if (subthemeId) {
+      try {
+        const { getSubtheme } = require('../design-system/subthemes/index.js');
+        subthemeRef = getSubtheme(subthemeId);
+      } catch { /* fallback */ }
+    }
+    if (subthemeRef?.shadows.E3) {
+      const s = subthemeRef.shadows.E3;
+      shadow = {
+        type: 'outer',
+        blur: s.blur,
+        offset: s.offset,
+        angle: 270,
+        opacity: s.opacity,
+        color: s.color || '000000',
+      };
+    } else {
+      const shadowStyle = meta.brand_tokens?.shadow_style || 'subtle';
+      const shadowPreset = SHADOW_PRESETS[shadowStyle];
+      shadow = buildShadowOptions(shadowPreset);
+    }
+  }
 
   // Node background with optional shadow
   slide.addShape(shapeType as PptxShapeType, {

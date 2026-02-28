@@ -1,8 +1,17 @@
 /**
  * Gradient Simulation Engine
  *
- * pptxgenjs has no native gradient fills. This module fakes them with 8-12
- * stacked semi-transparent shapes whose colors step from A→B.
+ * LEGACY: The buildGradientStack/buildGradientCard functions fake gradients with
+ * 8-12 stacked semi-transparent rectangles. This causes:
+ * - Visible seams between slices
+ * - Gradient slices don't clip to rounded corners
+ * - Inflated element count and z-order issues
+ *
+ * PREFERRED: Use buildNativeGradient / buildNativeGradientCard (at bottom of file)
+ * which leverage pptxgenjs 4.x native gradient fills:
+ *   fill: { type: 'gradient', stops: [...], direction: '...' }
+ *
+ * The legacy functions are retained for backwards compatibility only.
  */
 
 import type { SlideElement } from '../../types/index.js';
@@ -401,3 +410,127 @@ export function buildTripleGradient(
 
 // Re-export interpolateColor for convenience
 export { interpolateColor } from '../../utils/color.js';
+
+/**
+ * Build a SINGLE shape element with native pptxgenjs gradient fill.
+ *
+ * pptxgenjs 4.x supports `fill: { type: 'gradient', stops: [...], direction: '...' }`
+ * which maps to PowerPoint's native GradientFill. This produces seamless gradients
+ * that clip properly to shape boundaries (including rounded corners) and don't
+ * create z-order or seam issues.
+ *
+ * PREFER THIS over buildGradientStack for all new code.
+ */
+export function buildNativeGradient(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  colorA: string,
+  colorB: string,
+  direction: GradientDirection = 'vertical',
+  shapeType: 'RECTANGLE' | 'ROUNDED_RECTANGLE' | 'OVAL' = 'RECTANGLE',
+  cornerRadius: number = 0,
+  baseId: string = 'ngrad'
+): SlideElement {
+  // Map our direction names to pptxgenjs direction values
+  const directionMap: Record<GradientDirection, string> = {
+    vertical: 'down',
+    horizontal: 'right',
+    'diagonal-down': 'down',  // pptxgenjs doesn't have diagonal; approximate
+    'diagonal-up': 'up',
+    radial: 'down',           // radial falls back to vertical; use buildRadialGradient for true radial
+  };
+
+  const stops = [
+    { position: 0, color: colorA },
+    { position: 100, color: colorB },
+  ];
+
+  return {
+    id: `${baseId}_native`,
+    type: 'shape',
+    x, y, w, h,
+    props: {
+      shape: shapeType,
+      gradient: {
+        stops,
+        direction: directionMap[direction] || 'down',
+      },
+      rectRadius: cornerRadius,
+    },
+    fill: colorA,  // fallback for systems that don't read gradient
+    shapeType,
+    cornerRadius,
+    semantic: { role: 'decorative', weight: 'decorative' },
+    hierarchy: { depth: 0, visual_priority: 0.1, reading_order: 0 },
+  };
+}
+
+/**
+ * Build a native gradient card — single rounded-rect shape with gradient fill.
+ * Replaces buildGradientCard which used 8+ stacked rectangles.
+ */
+export function buildNativeGradientCard(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  colorA: string,
+  colorB: string,
+  direction: GradientDirection = 'horizontal',
+  cornerRadius: number = 0.12,
+  baseId: string = 'ncard'
+): SlideElement[] {
+  return [buildNativeGradient(
+    x, y, w, h,
+    colorA, colorB,
+    direction,
+    'ROUNDED_RECTANGLE',
+    cornerRadius,
+    baseId,
+  )];
+}
+
+/**
+ * Build a native three-stop gradient (single shape)
+ */
+export function buildNativeTripleGradient(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  colorA: string,
+  colorB: string,
+  colorC: string,
+  direction: GradientDirection = 'vertical',
+  baseId: string = 'ntrigrad'
+): SlideElement {
+  const directionMap: Record<GradientDirection, string> = {
+    vertical: 'down',
+    horizontal: 'right',
+    'diagonal-down': 'down',
+    'diagonal-up': 'up',
+    radial: 'down',
+  };
+
+  return {
+    id: `${baseId}_native`,
+    type: 'shape',
+    x, y, w, h,
+    props: {
+      shape: 'RECTANGLE',
+      gradient: {
+        stops: [
+          { position: 0, color: colorA },
+          { position: 50, color: colorB },
+          { position: 100, color: colorC },
+        ],
+        direction: directionMap[direction] || 'down',
+      },
+    },
+    fill: colorA,
+    shapeType: 'RECTANGLE',
+    semantic: { role: 'decorative', weight: 'decorative' },
+  };
+}
