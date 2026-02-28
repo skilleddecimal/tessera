@@ -1,0 +1,175 @@
+// Composition Algorithms - Re-exports
+
+export {
+  equalDistribute,
+  equalDistributeVertical,
+  equalDistributeCentered,
+  type HorizontalItem,
+  type VerticalItem,
+} from './equal-distribute.js';
+
+export {
+  gridLayout,
+  autoGridLayout,
+  calculateOptimalGrid,
+  getCellPosition,
+  type GridCell,
+} from './grid-layout.js';
+
+export {
+  weightedSplit,
+  weightedSplitVertical,
+  threeWaySplit,
+  SPLIT_RATIOS,
+  type SplitZone,
+  type HorizontalSplit,
+  type VerticalSplit,
+} from './weighted-split.js';
+
+export {
+  verticalStack,
+  verticalStackEqual,
+  verticalStackWeighted,
+  stackTotalHeight,
+  fitStack,
+  type StackedItem,
+} from './vertical-stack.js';
+
+export {
+  centerHorizontal,
+  centerVertical,
+  centerBoth,
+  centerOnSlide,
+  alignLeft,
+  alignRight,
+  alignTop,
+  alignBottom,
+  anchorPosition,
+  type CenteredPosition,
+  type AnchorPoint,
+} from './centering.js';
+
+export {
+  radialDistribute,
+  semicircleDistribute,
+  arcDistribute,
+  concentricDistribute,
+  calculateOptimalRadius,
+  toDegrees,
+  toRadians,
+  angleBetween,
+  distanceBetween,
+  type RadialPosition,
+} from './radial-distribute.js';
+
+export {
+  proportionalSize,
+  proportionalSizeLog,
+  proportionalSizeSqrt,
+  normalizeToTotal,
+  toPercentages,
+  clampSizes,
+  pyramidWidths,
+  stepHeights,
+} from './proportional-size.js';
+
+// Visual Polish Algorithms
+
+export {
+  interpolateColor,
+  buildGradientStack,
+  buildSimpleGradient,
+  buildTripleGradient,
+  buildGradientCard,
+  buildGlossOverlay,
+  type GradientDirection,
+  type GradientStop,
+  type GradientConfig,
+} from './gradient-fill.js';
+
+export {
+  buildShadowLayers,
+  buildGlow,
+  buildDirectionalShadow,
+  buildContactShadow,
+  SHADOW_LAYERS,
+  type ShadowLayer,
+  type ShadowPresetName,
+} from './shadow-layers.js';
+
+export {
+  buildGlassCard,
+  buildGradientGlassCard,
+  buildNeumorphCard,
+  GLASS_PRESETS,
+  type GlassConfig,
+} from './glassmorphism.js';
+
+export {
+  buildHorizontalLine,
+  buildVerticalLine,
+  buildDiagonalLine,
+  buildElbowConnector,
+  buildCurvedConnector,
+  buildAccentBar,
+  buildDottedSeparator,
+  buildGradientLine,
+  mapDashPattern,
+  LINE_PRESETS,
+  type LineConfig,
+  type LineCap,
+  type ArrowStyle,
+  type DashPattern,
+} from './line-styles.js';
+
+export {
+  getZLayer,
+  sortByZLayer,
+  groupByZLayer,
+  applyZLayerProperties,
+  buildWithDepth,
+  elevate,
+  createDimOverlay,
+  calculateVisualPriority,
+  Z_LAYER,
+  LAYER_CONFIGS,
+  type ZLayerLevel,
+  type LayerConfig,
+} from './depth-layers.js';
+
+export {
+  buildPillBadge,
+  buildStatusDot,
+  buildProgressBar,
+  buildCircularProgress,
+  buildCornerAccent,
+  buildStarRating,
+  buildStepNumber,
+  buildCheckMark,
+  buildDotPattern,
+} from './micro-polish.js';
+
+export {
+  buildGridPattern,
+  buildDotGrid,
+  buildCornerDecorations,
+  buildGradientMesh,
+  buildBlobDecoration,
+  buildWavePattern,
+  buildDiagonalStripes,
+  buildNoiseTexture,
+  buildVignette,
+} from './background-patterns.js';
+
+export {
+  buildStyledText,
+  buildOverline,
+  buildPullQuote,
+  buildDropCap,
+  buildHighlightedText,
+  buildUnderlinedText,
+  buildAccentedBlock,
+  calculateFitFontSize,
+  TYPOGRAPHY_STYLES,
+  type TypographyStyle,
+} from './typography-polish.js';
