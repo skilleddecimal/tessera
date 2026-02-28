@@ -136,12 +136,14 @@ function applyElementPolish(
                  (element.semantic?.role && cardRoles.includes(element.semantic.role));
 
   // Also treat large shapes with fills as potential gradient candidates
+  // Check both element.fill and element.props?.fill since templates use both patterns
+  const hasFill = element.fill || (element.props as any)?.fill;
   const isLargeShape = element.type === 'shape' &&
-                       element.fill &&
+                       hasFill &&
                        element.w >= 0.8 &&
                        element.h >= 0.5;
 
-  const isShape = element.type === 'shape' && element.fill;
+  const isShape = element.type === 'shape' && hasFill;
 
   // Apply shadows to cards and key shapes
   if (options.applyShadows && (isCard || isShape)) {
@@ -177,9 +179,14 @@ function applyElementPolish(
     );
     gradientElements = [...(gradientElements || []), ...glassElements];
     // Make original element transparent since glass replaces it
+    // Set opacity both at element level AND in props for renderer compatibility
     polishedElement = {
       ...polishedElement,
       opacity: 0,
+      props: {
+        ...(polishedElement.props || {}),
+        opacity: 0,
+      },
     };
   }
 
@@ -213,9 +220,14 @@ function applyElementPolish(
       );
       gradientElements = [...(gradientElements || []), ...cardGradient];
       // Make original element transparent since gradient replaces it
+      // Set opacity both at element level AND in props for renderer compatibility
       polishedElement = {
         ...polishedElement,
         opacity: 0,
+        props: {
+          ...(polishedElement.props || {}),
+          opacity: 0,
+        },
       };
     }
   }
