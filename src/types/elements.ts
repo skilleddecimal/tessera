@@ -128,9 +128,20 @@ export interface ShadowConfig {
   angle: number;          // degrees (270 = below)
 }
 
+export interface GradientStop {
+  color: string;          // hex color without #
+  position: number;       // 0-100
+}
+
+export interface ShapeGradient {
+  stops: GradientStop[];
+  direction: 'up' | 'down' | 'left' | 'right' | 'diagonal-down' | 'diagonal-up';
+}
+
 export interface ShapeProps {
   shape: ShapeType;
   fill?: string;          // hex color
+  gradient?: ShapeGradient; // native gradient fill
   opacity?: number;       // 0–1 (maps to transparency 0–100)
   rectRadius?: number;    // inches, for ROUNDED_RECTANGLE
   line?: { color: string; width: number; dashType?: string };

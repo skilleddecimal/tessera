@@ -434,11 +434,12 @@ export function buildNativeGradient(
   baseId: string = 'ngrad'
 ): SlideElement {
   // Map our direction names to pptxgenjs direction values
-  const directionMap: Record<GradientDirection, string> = {
+  type GradDir = 'up' | 'down' | 'left' | 'right' | 'diagonal-down' | 'diagonal-up';
+  const directionMap: Record<GradientDirection, GradDir> = {
     vertical: 'down',
     horizontal: 'right',
-    'diagonal-down': 'down',  // pptxgenjs doesn't have diagonal; approximate
-    'diagonal-up': 'up',
+    'diagonal-down': 'diagonal-down',
+    'diagonal-up': 'diagonal-up',
     radial: 'down',           // radial falls back to vertical; use buildRadialGradient for true radial
   };
 
@@ -506,11 +507,12 @@ export function buildNativeTripleGradient(
   direction: GradientDirection = 'vertical',
   baseId: string = 'ntrigrad'
 ): SlideElement {
-  const directionMap: Record<GradientDirection, string> = {
+  type GradDir = 'up' | 'down' | 'left' | 'right' | 'diagonal-down' | 'diagonal-up';
+  const directionMap: Record<GradientDirection, GradDir> = {
     vertical: 'down',
     horizontal: 'right',
-    'diagonal-down': 'down',
-    'diagonal-up': 'up',
+    'diagonal-down': 'diagonal-down',
+    'diagonal-up': 'diagonal-up',
     radial: 'down',
   };
 

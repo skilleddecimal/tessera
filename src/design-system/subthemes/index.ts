@@ -107,8 +107,13 @@ export function subthemeToPalette(subtheme: Subtheme) {
 /**
  * Convert subtheme to legacy brand tokens for backwards compatibility
  */
-export function subthemeToBrandTokens(subtheme: Subtheme) {
-  const moodMap: Record<Mood, string> = {
+export function subthemeToBrandTokens(subtheme: Subtheme): {
+  border_radius: 'sharp' | 'soft' | 'rounded';
+  shadow_style: 'none' | 'subtle' | 'medium' | 'heavy';
+  density: 'compact' | 'comfortable' | 'spacious';
+  mood: 'professional_dark' | 'corporate_light' | 'vibrant' | 'minimal';
+} {
+  const moodMap: Record<Mood, 'professional_dark' | 'corporate_light' | 'vibrant' | 'minimal'> = {
     executive: 'professional_dark',
     corporate: 'corporate_light',
     technical: 'professional_dark',
@@ -123,9 +128,12 @@ export function subthemeToBrandTokens(subtheme: Subtheme) {
     0.14: 'rounded',
   };
 
+  const shadowStyle: 'none' | 'subtle' | 'medium' | 'heavy' =
+    subtheme.shadows.E3 ? 'medium' : (subtheme.shadows.E2 ? 'subtle' : 'none');
+
   return {
     border_radius: radiusMap[subtheme.cards.radius] || 'soft',
-    shadow_style: subtheme.shadows.E3 ? 'medium' : (subtheme.shadows.E2 ? 'subtle' : 'none'),
+    shadow_style: shadowStyle,
     density: subtheme.density,
     mood: moodMap[subtheme.mood],
   };
