@@ -125,6 +125,7 @@ function applyElementPolish(
   let polishedElement = { ...element };
   let shadowElements: SlideElement[] | undefined;
   let gradientElements: SlideElement[] | undefined;
+  let glassApplied = false;
 
   // Determine if this is a card/container element
   const cardRoles = [
@@ -178,6 +179,7 @@ function applyElementPolish(
       `${element.id}_glass`
     );
     gradientElements = [...(gradientElements || []), ...glassElements];
+    glassApplied = true;
     // Make original element transparent since glass replaces it
     // Set opacity both at element level AND in props for renderer compatibility
     polishedElement = {
@@ -191,7 +193,8 @@ function applyElementPolish(
   }
 
   // Apply gradient fill to cards and large shapes when hero gradient is defined
-  if (options.applyGradients && (isCard || isLargeShape) && subtheme.gradients.hero) {
+  // Skip if glass was already applied - glass and gradient are mutually exclusive
+  if (options.applyGradients && !glassApplied && (isCard || isLargeShape) && subtheme.gradients.hero) {
     const bgLuminance = getLuminance(slideBackground);
     // Apply gradients when:
     // 1. Background is dark (luminance < 0.4)

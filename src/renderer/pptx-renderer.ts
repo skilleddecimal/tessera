@@ -236,6 +236,11 @@ function renderShape(
   el: SlideElement,
   props: ElementShapeProps
 ): void {
+  // Skip fully transparent elements (used by visual polish to hide replaced elements)
+  if (props.opacity === 0 || el.opacity === 0) {
+    return;
+  }
+
   const shapeType = SHAPE_MAP[props.shape] || 'rect';
 
   // Build options object
@@ -337,6 +342,11 @@ function renderCard(
   props: CardProps,
   meta: PresentationMetadata
 ): void {
+  // Skip fully transparent elements (used by visual polish to hide replaced elements)
+  if (el.opacity === 0) {
+    return;
+  }
+
   const radius = props.rectRadius || BORDER_RADIUS[meta.brand_tokens?.border_radius || 'soft'];
   const shadowStyle = meta.brand_tokens?.shadow_style || 'subtle';
   const shadowPreset = SHADOW_PRESETS[shadowStyle];
