@@ -1,0 +1,17 @@
+# Shape Recognition Dashboard Dependencies
+
+# Web framework
+fastapi>=0.100.0
+uvicorn[standard]>=0.23.0
+
+# PPTX parsing
+python-pptx>=0.6.21
+
+# File handling
+python-multipart>=0.0.6
+
+# Database (SQLite is built-in, but we need type hints)
+# sqlite3 is included in Python standard library
+
+# Optional: Image processing for slide rendering
+# Pillow>=10.0.0
