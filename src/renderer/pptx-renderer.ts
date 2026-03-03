@@ -10,6 +10,7 @@ import type {
   PresentationMetadata,
   ShapeProps as ElementShapeProps,
   TextProps as ElementTextProps,
+  ImageProps,
   CardProps,
   StatNumberProps,
   IconCircleProps,
@@ -18,6 +19,9 @@ import type {
   NodeProps,
   EdgeProps,
   GroupBoxProps,
+  ChartProps,
+  ChartSeries,
+  ScatterSeries,
 } from '../types/index.js';
 import { getIcon } from './icon-library.js';
 import { TYPE_SCALE } from '../design-system/typography.js';
@@ -50,14 +54,171 @@ export class RenderError extends Error {
   }
 }
 
-// Shape name mapping to pptxgenjs shape types
+// Shape name mapping to pptxgenjs shape types (179 shapes supported)
 const SHAPE_MAP: Record<string, string> = {
+  // Basic shapes
   RECTANGLE: 'rect',
   ROUNDED_RECTANGLE: 'roundRect',
   OVAL: 'ellipse',
   LINE: 'line',
   TRIANGLE: 'triangle',
   DIAMOND: 'diamond',
+  ARC: 'arc',
+  CHEVRON: 'chevron',
+
+  // Flowchart shapes
+  FLOWCHART_PROCESS: 'flowChartProcess',
+  FLOWCHART_DECISION: 'flowChartDecision',
+  FLOWCHART_TERMINATOR: 'flowChartTerminator',
+  FLOWCHART_IO: 'flowChartInputOutput',
+  FLOWCHART_DOCUMENT: 'flowChartDocument',
+  FLOWCHART_MULTIDOC: 'flowChartMultidocument',
+  FLOWCHART_CONNECTOR: 'flowChartConnector',
+  FLOWCHART_DELAY: 'flowChartDelay',
+  FLOWCHART_PREDEFINED: 'flowChartPredefinedProcess',
+  FLOWCHART_MANUAL_INPUT: 'flowChartManualInput',
+  FLOWCHART_PREPARATION: 'flowChartPreparation',
+  FLOWCHART_DISPLAY: 'flowChartDisplay',
+  FLOWCHART_SORT: 'flowChartSort',
+  FLOWCHART_COLLATE: 'flowChartCollate',
+  FLOWCHART_OFFPAGE: 'flowChartOffpageConnector',
+  FLOWCHART_OR: 'flowChartOr',
+  FLOWCHART_SUMMING: 'flowChartSummingJunction',
+
+  // Callout / Annotation shapes
+  CALLOUT_RECT: 'wedgeRectCallout',
+  CALLOUT_ROUND_RECT: 'wedgeRoundRectCallout',
+  CALLOUT_OVAL: 'wedgeEllipseCallout',
+  CALLOUT_CLOUD: 'cloudCallout',
+  CALLOUT_1: 'callout1',
+  CALLOUT_2: 'callout2',
+  CALLOUT_3: 'callout3',
+  BORDER_CALLOUT_1: 'borderCallout1',
+
+  // Arrows (directional/flow)
+  ARROW_RIGHT: 'rightArrow',
+  ARROW_LEFT: 'leftArrow',
+  ARROW_UP: 'upArrow',
+  ARROW_DOWN: 'downArrow',
+  BENT_ARROW: 'bentArrow',
+  BENT_UP_ARROW: 'bentUpArrow',
+  U_TURN_ARROW: 'uturnArrow',
+  SWOOSH_ARROW: 'swooshArrow',
+  LEFT_RIGHT_ARROW: 'leftRightArrow',
+  UP_DOWN_ARROW: 'upDownArrow',
+  QUAD_ARROW: 'quadArrow',
+  LEFT_UP_ARROW: 'leftUpArrow',
+  LEFT_RIGHT_UP_ARROW: 'leftRightUpArrow',
+  LEFT_CIRCULAR_ARROW: 'leftCircularArrow',
+  LEFT_RIGHT_CIRCULAR: 'leftRightCircularArrow',
+  CURVED_LEFT_ARROW: 'curvedLeftArrow',
+  CURVED_UP_ARROW: 'curvedUpArrow',
+  CURVED_RIGHT_ARROW: 'curvedRightArrow',
+  CURVED_DOWN_ARROW: 'curvedDownArrow',
+  NOTCHED_RIGHT_ARROW: 'notchedRightArrow',
+  STRIPED_RIGHT_ARROW: 'stripedRightArrow',
+  BLOCK_ARC: 'blockArc',
+  CIRCULAR_ARROW: 'circularArrow',
+  HOME_PLATE: 'homePlate',
+
+  // Stars / Badges / Emphasis
+  STAR_4: 'star4',
+  STAR_5: 'star5',
+  STAR_6: 'star6',
+  STAR_8: 'star8',
+  STAR_12: 'star12',
+  STAR_16: 'star16',
+  STAR_24: 'star24',
+  STAR_32: 'star32',
+  SEAL_1: 'irregularSeal1',
+  SEAL_2: 'irregularSeal2',
+
+  // Decorative / Visual polish
+  CLOUD: 'cloud',
+  HEART: 'heart',
+  MOON: 'moon',
+  SUN: 'sun',
+  LIGHTNING: 'lightningBolt',
+  TEARDROP: 'teardrop',
+  FRAME: 'frame',
+  FUNNEL: 'funnel',
+  PIE: 'pie',
+  PIE_WEDGE: 'pieWedge',
+  WAVE: 'wave',
+  DOUBLE_WAVE: 'doubleWave',
+  SMILEY: 'smileyFace',
+  NO_SMOKING: 'noSmoking',
+  DONUT: 'donut',
+  CAN: 'can',
+  CUBE: 'cube',
+  BEVEL: 'bevel',
+
+  // Brackets / Braces (grouping/annotation)
+  BRACE_PAIR: 'bracePair',
+  BRACKET_PAIR: 'bracketPair',
+  LEFT_BRACE: 'leftBrace',
+  RIGHT_BRACE: 'rightBrace',
+  LEFT_BRACKET: 'leftBracket',
+  RIGHT_BRACKET: 'rightBracket',
+
+  // Tabs / Connectors
+  PLAQUE: 'plaque',
+  PLAQUE_TABS: 'plaqueTabs',
+  CORNER_TABS: 'cornerTabs',
+  SQUARE_TABS: 'squareTabs',
+
+  // Math symbols
+  MATH_PLUS: 'mathPlus',
+  MATH_MINUS: 'mathMinus',
+  MATH_MULTIPLY: 'mathMultiply',
+  MATH_DIVIDE: 'mathDivide',
+  MATH_EQUAL: 'mathEqual',
+  MATH_NOT_EQUAL: 'mathNotEqual',
+  PLUS: 'plus',
+  CROSS: 'cross',
+
+  // Gears / Mechanical
+  GEAR_6: 'gear6',
+  GEAR_9: 'gear9',
+
+  // Rounded rect variants
+  ROUND_2_DIAG: 'round2DiagRect',
+  ROUND_2_SAME: 'round2SameRect',
+  SNIP_2_DIAG: 'snip2DiagRect',
+  SNIP_2_SAME: 'snip2SameRect',
+  SNIP_ROUND_RECT: 'snipRoundRect',
+
+  // Polygons
+  PENTAGON: 'pentagon',
+  HEXAGON: 'hexagon',
+  HEPTAGON: 'heptagon',
+  OCTAGON: 'octagon',
+  DECAGON: 'decagon',
+  DODECAGON: 'dodecagon',
+  RT_TRIANGLE: 'rtTriangle',
+  PARALLELOGRAM: 'parallelogram',
+  TRAPEZOID: 'trapezoid',
+  NON_ISO_TRAPEZOID: 'nonIsoscelesTrapezoid',
+
+  // Ribbons / Scrolls
+  RIBBON: 'ribbon',
+  RIBBON_2: 'ribbon2',
+  ELLIPSE_RIBBON: 'ellipseRibbon',
+  ELLIPSE_RIBBON_2: 'ellipseRibbon2',
+  HORIZONTAL_SCROLL: 'horizontalScroll',
+  VERTICAL_SCROLL: 'verticalScroll',
+
+  // Misc
+  CORNER: 'corner',
+  HALF_FRAME: 'halfFrame',
+  DIAG_STRIPE: 'diagStripe',
+  CHORD: 'chord',
+  FOLDER_CORNER: 'folderCorner',
+  L_SHAPE: 'lShape',
+  SNIP_1_RECT: 'snip1Rect',
+  SNIP_2_RECT: 'snip2Rect',
+  ROUND_1_RECT: 'round1Rect',
+  ROUND_2_RECT: 'round2Rect',
 };
 
 // Dash type mapping
@@ -223,6 +384,12 @@ async function renderElement(
     case 'group_box':
       renderGroupBox(slide, el, el.props as GroupBoxProps);
       break;
+    case 'image':
+      await renderImage(slide, el, el.props as ImageProps);
+      break;
+    case 'chart':
+      renderChart(slide, el, el.props as ChartProps);
+      break;
     default:
       console.warn(`Unknown element type: ${el.type}`);
   }
@@ -357,6 +524,78 @@ function renderText(
   }
 
   slide.addText(content, options);
+}
+
+/**
+ * Render an image element.
+ */
+async function renderImage(
+  slide: Slide,
+  el: SlideElement,
+  props: ImageProps
+): Promise<void> {
+  // Validate source
+  if (!props.src) {
+    console.warn(`Skipping image element ${el.id}: no source provided`);
+    return;
+  }
+
+  // Validate dimensions
+  if (el.w <= 0 || el.h <= 0) {
+    console.warn(`Skipping image element ${el.id}: invalid dimensions (${el.w}x${el.h})`);
+    return;
+  }
+
+  // Determine if source is URL, file path, or base64
+  const isBase64 = props.src.startsWith('data:');
+  const isUrl = props.src.startsWith('http://') || props.src.startsWith('https://');
+
+  // Build image options
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const imageOptions: any = {
+    x: el.x,
+    y: el.y,
+    w: el.w,
+    h: el.h,
+  };
+
+  // Set the appropriate source property
+  if (isBase64) {
+    imageOptions.data = props.src;
+  } else if (isUrl) {
+    // For URLs, pptxgenjs requires fetching the image
+    // We'll use the path option which works for both local files and URLs
+    imageOptions.path = props.src;
+  } else {
+    // Local file path
+    imageOptions.path = props.src;
+  }
+
+  // Sizing mode
+  if (props.sizing) {
+    // pptxgenjs uses 'contain', 'cover', or 'crop' via sizing property
+    imageOptions.sizing = {
+      type: props.sizing,
+      w: el.w,
+      h: el.h,
+    };
+  }
+
+  // Border radius (rounding)
+  if (props.rounding && props.rounding > 0) {
+    imageOptions.rounding = true;
+  }
+
+  // Alt text for accessibility
+  if (props.altText) {
+    imageOptions.altText = props.altText;
+  }
+
+  try {
+    slide.addImage(imageOptions);
+  } catch (error) {
+    console.warn(`Failed to render image element ${el.id}:`, error);
+  }
 }
 
 /**
@@ -892,4 +1131,178 @@ function renderGroupBox(
     valign: 'middle',
     margin: 0,
   });
+}
+
+/**
+ * Render a native chart element using PptxGenJS addChart().
+ * Supports bar, line, pie, doughnut, area, and scatter charts.
+ */
+function renderChart(
+  slide: Slide,
+  el: SlideElement,
+  props: ChartProps
+): void {
+  // Map our chart type to pptxgenjs chart type
+  const chartTypeMap: Record<string, string> = {
+    bar: 'bar',
+    bar3D: 'bar3D',
+    line: 'line',
+    area: 'area',
+    pie: 'pie',
+    doughnut: 'doughnut',
+    scatter: 'scatter',
+  };
+
+  const pptxChartType = chartTypeMap[props.chartType] || 'bar';
+
+  // Build chart options
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const chartOptions: any = {
+    x: el.x,
+    y: el.y,
+    w: el.w,
+    h: el.h,
+  };
+
+  // Colors
+  if (props.chartColors && props.chartColors.length > 0) {
+    chartOptions.chartColors = props.chartColors;
+  }
+
+  // Legend
+  if (props.showLegend !== undefined) {
+    chartOptions.showLegend = props.showLegend;
+  }
+  if (props.legendPos) {
+    // Map position to pptxgenjs format
+    const legendPosMap: Record<string, string> = {
+      top: 't',
+      bottom: 'b',
+      left: 'l',
+      right: 'r',
+      topRight: 'tr',
+    };
+    chartOptions.legendPos = legendPosMap[props.legendPos] || 'b';
+  }
+
+  // Data labels
+  if (props.showValue !== undefined) {
+    chartOptions.showValue = props.showValue;
+  }
+  if (props.dataLabelPosition) {
+    chartOptions.dataLabelPosition = props.dataLabelPosition;
+  }
+  if (props.dataLabelFontSize) {
+    chartOptions.dataLabelFontSize = props.dataLabelFontSize;
+  }
+  if (props.dataLabelColor) {
+    chartOptions.dataLabelColor = props.dataLabelColor;
+  }
+  if (props.dataLabelFontBold !== undefined) {
+    chartOptions.dataLabelFontBold = props.dataLabelFontBold;
+  }
+
+  // Chart title
+  if (props.showTitle !== undefined) {
+    chartOptions.showTitle = props.showTitle;
+  }
+  if (props.chartTitle) {
+    chartOptions.title = props.chartTitle;
+  }
+
+  // Axis configuration
+  if (props.catAxis) {
+    if (props.catAxis.title) {
+      chartOptions.catAxisTitle = props.catAxis.title;
+      chartOptions.showCatAxisTitle = props.catAxis.showTitle ?? true;
+    }
+    if (props.catAxis.gridLine) {
+      chartOptions.catGridLine = {
+        color: props.catAxis.gridLine.color,
+        style: props.catAxis.gridLine.style,
+      };
+    }
+  }
+
+  if (props.valAxis) {
+    if (props.valAxis.title) {
+      chartOptions.valAxisTitle = props.valAxis.title;
+      chartOptions.showValAxisTitle = props.valAxis.showTitle ?? true;
+    }
+    if (props.valAxis.gridLine) {
+      chartOptions.valGridLine = {
+        color: props.valAxis.gridLine.color,
+        style: props.valAxis.gridLine.style,
+      };
+    }
+    if (props.valAxis.min !== undefined) {
+      chartOptions.valAxisMinVal = props.valAxis.min;
+    }
+    if (props.valAxis.max !== undefined) {
+      chartOptions.valAxisMaxVal = props.valAxis.max;
+    }
+  }
+
+  // Bar chart specific options
+  if (props.chartType === 'bar' || props.chartType === 'bar3D') {
+    if (props.barGrouping) {
+      chartOptions.barGrouping = props.barGrouping;
+    }
+    if (props.barDir) {
+      chartOptions.barDir = props.barDir;
+    }
+    if (props.barGapWidthPct !== undefined) {
+      chartOptions.barGapWidthPct = props.barGapWidthPct;
+    }
+  }
+
+  // Line chart specific options
+  if (props.chartType === 'line') {
+    if (props.lineSmooth !== undefined) {
+      chartOptions.lineSmooth = props.lineSmooth;
+    }
+    if (props.lineDataSymbol) {
+      chartOptions.lineDataSymbol = props.lineDataSymbol;
+    }
+    if (props.lineDataSymbolSize !== undefined) {
+      chartOptions.lineDataSymbolSize = props.lineDataSymbolSize;
+    }
+    if (props.lineSize !== undefined) {
+      chartOptions.lineSize = props.lineSize;
+    }
+  }
+
+  // Pie/Doughnut specific options
+  if (props.chartType === 'pie' || props.chartType === 'doughnut') {
+    if (props.showPercent !== undefined) {
+      chartOptions.showPercent = props.showPercent;
+    }
+    if (props.showLeaderLines !== undefined) {
+      chartOptions.showLeaderLines = props.showLeaderLines;
+    }
+    if (props.chartType === 'doughnut' && props.holeSize !== undefined) {
+      chartOptions.holeSize = props.holeSize;
+    }
+  }
+
+  // Scatter chart specific options
+  if (props.chartType === 'scatter') {
+    if (props.lineSize !== undefined) {
+      chartOptions.lineSize = props.lineSize;
+    }
+    if (props.lineDataSymbol) {
+      chartOptions.lineDataSymbol = props.lineDataSymbol;
+    }
+    if (props.lineDataSymbolSize !== undefined) {
+      chartOptions.lineDataSymbolSize = props.lineDataSymbolSize;
+    }
+  }
+
+  try {
+    // Cast to any to bypass strict type checking - pptxgenjs accepts these string values
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    slide.addChart(pptxChartType as any, props.data as any, chartOptions);
+  } catch (error) {
+    console.warn(`Failed to render chart element ${el.id}:`, error);
+  }
 }

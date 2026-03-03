@@ -99,7 +99,7 @@ function routeEdge(
  */
 function simplifyPath(points: Point[]): Point[] {
   if (points.length <= 2) {
-    return points;
+    return snapToOrthogonal(points);
   }
 
   const result: Point[] = [points[0]];
@@ -123,6 +123,43 @@ function simplifyPath(points: Point[]): Point[] {
   }
 
   result.push(points[points.length - 1]);
+
+  // Apply orthogonal snapping to fix micro-angles
+  return snapToOrthogonal(result);
+}
+
+/**
+ * Snap edge points to be perfectly horizontal or vertical
+ * when they're almost aligned (within tolerance).
+ * This fixes tilted connector lines caused by floating point errors.
+ */
+function snapToOrthogonal(points: Point[]): Point[] {
+  if (points.length < 2) {
+    return points;
+  }
+
+  const result: Point[] = [{ ...points[0] }];
+  const snapTolerance = 0.08; // inches - snap if within this distance
+
+  for (let i = 1; i < points.length; i++) {
+    const prev = result[result.length - 1];
+    const curr = { ...points[i] };
+
+    // Calculate differences
+    const dx = Math.abs(curr.x - prev.x);
+    const dy = Math.abs(curr.y - prev.y);
+
+    // If nearly horizontal (small vertical difference), snap to horizontal
+    if (dy < snapTolerance && dx > dy) {
+      curr.y = prev.y;
+    }
+    // If nearly vertical (small horizontal difference), snap to vertical
+    else if (dx < snapTolerance && dy > dx) {
+      curr.x = prev.x;
+    }
+
+    result.push(curr);
+  }
 
   return result;
 }

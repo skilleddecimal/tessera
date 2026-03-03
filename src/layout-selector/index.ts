@@ -51,6 +51,47 @@ export function selectLayout(slide: SlideNarrative): LayoutArchetype {
     return 'process_flow_vertical';
   }
 
+  // Rule 6.5: Chart data - select appropriate chart type
+  if (slide.chartData && slide.chartData.length > 0) {
+    // Check title for hints about chart type
+    const titleLower = (slide.title || '').toLowerCase();
+
+    // Trend/time-based data → line chart
+    if (
+      titleLower.includes('trend') ||
+      titleLower.includes('growth') ||
+      titleLower.includes('over time') ||
+      titleLower.includes('timeline') ||
+      titleLower.includes('monthly') ||
+      titleLower.includes('quarterly') ||
+      titleLower.includes('yearly')
+    ) {
+      return 'line_chart';
+    }
+
+    // Proportion/percentage data → pie or donut chart
+    if (
+      titleLower.includes('distribution') ||
+      titleLower.includes('breakdown') ||
+      titleLower.includes('share') ||
+      titleLower.includes('portion') ||
+      titleLower.includes('composition')
+    ) {
+      // Check if completion/progress → donut
+      if (
+        titleLower.includes('complete') ||
+        titleLower.includes('progress') ||
+        titleLower.includes('status')
+      ) {
+        return 'donut_chart';
+      }
+      return 'pie_chart';
+    }
+
+    // Default to bar chart for categorical data
+    return 'bar_chart';
+  }
+
   // Rule 7: Statistics
   if (slide.stats && slide.stats.length > 0) {
     switch (slide.stats.length) {
@@ -101,7 +142,45 @@ export function selectLayout(slide: SlideNarrative): LayoutArchetype {
     return 'diagram_full';
   }
 
-  // Rule 12: Default - two_column is the most versatile
+  // Rule 12: Image + text layouts
+  if (slide.image_url) {
+    return 'image_text_split';
+  }
+
+  // Rule 13: Decision tree (branching content)
+  // Check for decision-related keywords in title or steps
+  if (slide.title) {
+    const titleLower = slide.title.toLowerCase();
+    if (
+      titleLower.includes('decision') ||
+      titleLower.includes('choose') ||
+      titleLower.includes('flowchart') ||
+      titleLower.includes('yes/no') ||
+      titleLower.includes('if-then')
+    ) {
+      return 'decision_tree';
+    }
+  }
+
+  // Rule 14: Mind map (central topic with branches)
+  // Use when hub/spokes data is present
+  if (slide.hub && slide.spokes && slide.spokes.length > 0) {
+    return 'mind_map';
+  }
+  // Or when title suggests brainstorming/mind mapping
+  if (slide.title) {
+    const titleLower = slide.title.toLowerCase();
+    if (
+      titleLower.includes('mind map') ||
+      titleLower.includes('brainstorm') ||
+      titleLower.includes('concept map') ||
+      titleLower.includes('ideas')
+    ) {
+      return 'mind_map';
+    }
+  }
+
+  // Rule 15: Default - two_column is the most versatile
   return 'two_column';
 }
 
@@ -703,5 +782,27 @@ export const LAYOUT_METADATA: Record<LayoutArchetype, LayoutMetadata> = {
     minElements: 2,
     maxElements: 10,
     supportsGraph: false,
+  },
+  // Phase 5: Image & Graph Templates
+  image_text_split: {
+    name: 'image_text_split',
+    description: 'Image on one side with text content on the other',
+    minElements: 2,
+    maxElements: 10,
+    supportsGraph: false,
+  },
+  decision_tree: {
+    name: 'decision_tree',
+    description: 'Binary decision flow with yes/no branches',
+    minElements: 3,
+    maxElements: 15,
+    supportsGraph: true,
+  },
+  mind_map: {
+    name: 'mind_map',
+    description: 'Central topic with radiating branches',
+    minElements: 3,
+    maxElements: 12,
+    supportsGraph: true,
   },
 };

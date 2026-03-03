@@ -56,14 +56,14 @@ export const NODE_SIZES: Record<NodeType, NodeSize> = {
   process: {
     minW: 1.0,
     minH: 0.6,
-    defaultW: 1.4,
-    defaultH: 0.8,
+    defaultW: 1.6,   // Increased from 1.4 for better text fit
+    defaultH: 1.0,   // Increased from 0.8 for better text fit
   },
   decision: {
     minW: 1.2,
     minH: 0.8,
-    defaultW: 1.6,
-    defaultH: 1.0,
+    defaultW: 1.8,   // Increased from 1.6 for better text fit
+    defaultH: 1.2,   // Increased from 1.0 for better text fit
   },
   datastore: {
     minW: 1.2,
@@ -86,8 +86,8 @@ export const NODE_SIZES: Record<NodeType, NodeSize> = {
   service: {
     minW: 1.0,
     minH: 0.6,
-    defaultW: 1.4,
-    defaultH: 0.8,
+    defaultW: 1.6,   // Increased from 1.4 for better text fit
+    defaultH: 1.0,   // Increased from 0.8 for better text fit
   },
   queue: {
     minW: 1.0,
@@ -122,8 +122,8 @@ export const NODE_SIZES: Record<NodeType, NodeSize> = {
   default: {
     minW: 1.0,
     minH: 0.6,
-    defaultW: 1.4,
-    defaultH: 0.8,
+    defaultW: 1.6,   // Increased from 1.4 for better text fit
+    defaultH: 1.0,   // Increased from 0.8 for better text fit
   },
 };
 

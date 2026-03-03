@@ -195,7 +195,7 @@ function composeNode(
       h: node.height * 0.35,
       props: {
         content: node.node.label,
-        fontSize: TYPE_SCALE.body_small,
+        fontSize: TYPE_SCALE.caption,  // Reduced from body_small for better fit
         fontFace: fonts.body,
         color: textColor,
         bold: true,
@@ -219,7 +219,7 @@ function composeNode(
         h: node.height * 0.25,
         props: {
           content: node.node.sublabel,
-          fontSize: TYPE_SCALE.caption,
+          fontSize: TYPE_SCALE.micro,  // Reduced from caption for better fit
           fontFace: fonts.body,
           color: textColor,
           align: 'center',
@@ -303,17 +303,35 @@ function composeEdge(
 
   // Edge label (if present and showLabel)
   if (showLabel && edge.edge.label && edge.points.length >= 2) {
-    // Position label at midpoint
-    const midIdx = Math.floor(edge.points.length / 2);
-    const midPoint = edge.points[midIdx];
+    // Position label offset from edge line to avoid node overlap
+    const startPt = edge.points[0];
+    const endPt = edge.points[edge.points.length - 1];
+
+    // Calculate midpoint
+    const midX = (startPt.x + endPt.x) / 2;
+    const midY = (startPt.y + endPt.y) / 2;
+
+    // Calculate perpendicular offset direction
+    const dx = endPt.x - startPt.x;
+    const dy = endPt.y - startPt.y;
+    const len = Math.sqrt(dx * dx + dy * dy);
+
+    // Perpendicular unit vector (rotate 90 degrees)
+    const perpX = len > 0 ? -dy / len : 0;
+    const perpY = len > 0 ? dx / len : 1;
+
+    // Offset the label perpendicular to the edge (0.2 inches away)
+    const labelOffset = 0.2;
+    const labelX = midX + perpX * labelOffset + offsetX - 0.3;
+    const labelY = midY + perpY * labelOffset + offsetY - 0.1;
 
     elements.push({
       id: id(),
       type: 'text',
-      x: midPoint.x + offsetX - 0.4,
-      y: midPoint.y + offsetY - 0.15,
-      w: 0.8,
-      h: 0.3,
+      x: labelX,
+      y: labelY,
+      w: 0.6,
+      h: 0.22,
       props: {
         content: edge.edge.label,
         fontSize: TYPE_SCALE.micro,

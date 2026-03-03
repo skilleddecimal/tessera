@@ -3,19 +3,19 @@ import type {
   SlideNarrative,
   PresentationMetadata,
   TextProps,
-  ShapeProps,
+  ChartProps,
+  ChartSeries,
 } from '../../types/index.js';
-import { SLIDE, GAP } from '../../design-system/spacing.js';
+import { SLIDE } from '../../design-system/spacing.js';
 import { TYPE_SCALE } from '../../design-system/typography.js';
 
 /**
- * Compose a bar chart layout.
+ * Compose a bar chart layout using native PptxGenJS charts.
  *
  * Structure:
  * - Title at top
- * - Vertical bars with labels
- * - Y-axis scale (optional)
- * - Legend (optional)
+ * - Native bar chart with automatic formatting
+ * - Legend and data labels
  */
 export function composeBarChart(
   slide: SlideNarrative,
@@ -49,8 +49,8 @@ export function composeBarChart(
     });
   }
 
-  // Get chart data from stats or features
-  const chartData = slide.chartData || slide.stats?.map(s => ({
+  // Get chart data from stats, chartData, or features
+  const rawData = slide.chartData || slide.stats?.map(s => ({
     label: s.label,
     value: parseFloat(s.value.replace(/[^-\d.]/g, '')) || 0,
   })) || slide.features?.map((f, i) => ({
@@ -63,135 +63,51 @@ export function composeBarChart(
     { label: 'Q4', value: 80 },
   ];
 
-  const chartX = SLIDE.MARGIN + 0.6;
-  const chartY = 1.3;
-  const chartW = SLIDE.CONTENT_W - 0.8;
-  const chartH = 3.3;
-  const maxValue = Math.max(...chartData.map(d => d.value));
-  const barColors = [P.primary, P.accent, P.secondary, P.success, P.warning];
+  // Convert to PptxGenJS chart series format
+  const chartSeries: ChartSeries[] = [{
+    name: slide.title || 'Data',
+    labels: rawData.map(d => d.label),
+    values: rawData.map(d => d.value),
+  }];
 
-  // Chart background
+  // Chart colors from palette
+  const chartColors = [P.accent, P.primary, P.secondary, P.success, P.warning];
+
+  // Chart position and size
+  const chartX = SLIDE.MARGIN;
+  const chartY = 1.2;
+  const chartW = SLIDE.CONTENT_W;
+  const chartH = 3.8;
+
+  // Native bar chart element
   elements.push({
     id: id(),
-    type: 'shape',
-    x: chartX - 0.2,
-    y: chartY - 0.1,
-    w: chartW + 0.4,
-    h: chartH + 0.6,
+    type: 'chart',
+    x: chartX,
+    y: chartY,
+    w: chartW,
+    h: chartH,
     props: {
-      shape: 'ROUNDED_RECTANGLE',
-      fill: P.cardBg,
-      rectRadius: 0.1,
-    } as ShapeProps,
-    semantic: { role: 'chart_background', weight: 'decorative' },
-  });
-
-  // Y-axis grid lines
-  const gridLines = 4;
-  for (let i = 0; i <= gridLines; i++) {
-    const lineY = chartY + chartH - (i / gridLines) * chartH;
-    elements.push({
-      id: id(),
-      type: 'shape',
-      x: chartX,
-      y: lineY,
-      w: chartW,
-      h: 0.01,
-      props: {
-        shape: 'RECTANGLE',
-        fill: P.textMuted,
-        opacity: 0.2,
-      } as ShapeProps,
-      semantic: { role: 'grid_line', weight: 'decorative' },
-    });
-
-    // Y-axis label
-    const labelValue = Math.round((i / gridLines) * maxValue);
-    elements.push({
-      id: id(),
-      type: 'text',
-      x: SLIDE.MARGIN,
-      y: lineY - 0.15,
-      w: 0.5,
-      h: 0.3,
-      props: {
-        content: String(labelValue),
-        fontSize: TYPE_SCALE.caption,
-        fontFace: F.body,
-        color: P.textMuted,
-        align: 'right',
-        valign: 'middle',
-      } as TextProps,
-      semantic: { role: 'axis_label', weight: 'decorative' },
-    });
-  }
-
-  // Bars
-  const barGap = GAP.MD;
-  const totalGaps = (chartData.length - 1) * barGap;
-  const barW = (chartW - totalGaps) / chartData.length;
-
-  chartData.forEach((data, i) => {
-    const barX = chartX + i * (barW + barGap);
-    const barH = (data.value / maxValue) * chartH;
-    const barY = chartY + chartH - barH;
-    const color = barColors[i % barColors.length];
-
-    // Bar
-    elements.push({
-      id: id(),
-      type: 'shape',
-      x: barX,
-      y: barY,
-      w: barW,
-      h: barH,
-      props: {
-        shape: 'ROUNDED_RECTANGLE',
-        fill: color,
-        rectRadius: 0.05,
-      } as ShapeProps,
-      semantic: { role: 'data_bar', weight: 'secondary' },
-    });
-
-    // Value on top of bar
-    elements.push({
-      id: id(),
-      type: 'text',
-      x: barX,
-      y: barY - 0.35,
-      w: barW,
-      h: 0.3,
-      props: {
-        content: String(data.value),
-        fontSize: TYPE_SCALE.body_small,
-        fontFace: F.header,
-        color: color,
-        bold: true,
-        align: 'center',
-        valign: 'bottom',
-      } as TextProps,
-      semantic: { role: 'data_value', weight: 'tertiary' },
-      hierarchy: { depth: 1, visual_priority: 0.9, reading_order: i + 2 },
-    });
-
-    // X-axis label
-    elements.push({
-      id: id(),
-      type: 'text',
-      x: barX,
-      y: chartY + chartH + 0.1,
-      w: barW,
-      h: 0.35,
-      props: {
-        content: data.label,
-        fontSize: TYPE_SCALE.body_small,
-        fontFace: F.body,
-        color: P.text,
-        align: 'center',
-        valign: 'top',
-      } as TextProps,
-      semantic: { role: 'axis_label', weight: 'tertiary' },
-    });
+      chartType: 'bar',
+      data: chartSeries,
+      chartColors: chartColors,
+      barGrouping: 'clustered',
+      showLegend: false,
+      showValue: true,
+      dataLabelPosition: 'outEnd',
+      dataLabelFontSize: 11,
+      dataLabelColor: P.text,
+      dataLabelFontBold: true,
+      barGapWidthPct: 50,
+      catAxis: {
+        gridLine: { style: 'none' },
+      },
+      valAxis: {
+        gridLine: { color: 'e2e8f0', style: 'solid' },
+      },
+    } as ChartProps,
+    semantic: { role: 'data_bar', weight: 'primary' },
+    hierarchy: { depth: 1, visual_priority: 0.9, reading_order: 2 },
   });
 
   return elements;

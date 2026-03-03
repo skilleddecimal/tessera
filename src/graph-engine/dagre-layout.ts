@@ -13,7 +13,7 @@ import type {
   GraphGroup,
   GraphDirection,
 } from '../types/index.js';
-import { getNodeSize } from './node-styles.js';
+import { getNodeSize, getNodeVisualStyle } from './node-styles.js';
 
 /**
  * Extended dagre node data with our custom properties
@@ -361,6 +361,7 @@ export function getEdgeEndpoints(
 
 /**
  * Get point on node boundary given an angle from center.
+ * Handles different shapes: DIAMOND, OVAL, and RECTANGLE.
  */
 function getNodeBoundaryPoint(
   node: PositionedNode,
@@ -371,22 +372,47 @@ function getNodeBoundaryPoint(
   const hw = node.width / 2;
   const hh = node.height / 2;
 
-  // For rectangular nodes, find intersection with rectangle edges
-  const tanAngle = Math.tan(angle);
+  // Get shape type from node style
+  const nodeType = node.node?.type || 'default';
+  const style = getNodeVisualStyle(nodeType);
+  const shape = style.shape;
+
   const cosAngle = Math.cos(angle);
   const sinAngle = Math.sin(angle);
 
   let x: number, y: number;
 
-  // Check which edge we intersect
-  if (Math.abs(cosAngle) * hh > Math.abs(sinAngle) * hw) {
-    // Intersects left or right edge
-    x = cx + (cosAngle > 0 ? hw : -hw);
-    y = cy + (cosAngle > 0 ? hw : -hw) * tanAngle;
+  if (shape === 'DIAMOND') {
+    // Diamond: rotated 45° square, edges at 45° angles
+    // For a diamond, the boundary is at |x-cx|/hw + |y-cy|/hh = 1
+    // Given angle, find intersection with diamond edges
+    const absCos = Math.abs(cosAngle);
+    const absSin = Math.abs(sinAngle);
+
+    // Distance along ray to diamond edge
+    const t = 1 / (absCos / hw + absSin / hh);
+
+    x = cx + cosAngle * t;
+    y = cy + sinAngle * t;
+  } else if (shape === 'OVAL') {
+    // Ellipse: x = cx + hw*cos(θ), y = cy + hh*sin(θ)
+    // Find the parameter for the given angle
+    x = cx + hw * cosAngle;
+    y = cy + hh * sinAngle;
   } else {
-    // Intersects top or bottom edge
-    y = cy + (sinAngle > 0 ? hh : -hh);
-    x = cx + (sinAngle > 0 ? hh : -hh) / tanAngle;
+    // Rectangle: find intersection with rectangle edges
+    const tanAngle = Math.tan(angle);
+
+    // Check which edge we intersect
+    if (Math.abs(cosAngle) * hh > Math.abs(sinAngle) * hw) {
+      // Intersects left or right edge
+      x = cx + (cosAngle > 0 ? hw : -hw);
+      y = cy + (cosAngle > 0 ? hw : -hw) * tanAngle;
+    } else {
+      // Intersects top or bottom edge
+      y = cy + (sinAngle > 0 ? hh : -hh);
+      x = cx + (sinAngle > 0 ? hh : -hh) / tanAngle;
+    }
   }
 
   return { x, y };

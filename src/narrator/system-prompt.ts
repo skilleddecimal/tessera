@@ -108,6 +108,12 @@ Select ONE archetype per slide based on content type. Available archetypes:
 - \`diagram_with_context\`: 60% diagram + 40% explanatory text
 - \`hub_and_spoke\`: Central concept with radiating connections
 
+## Charts & Data Visualization
+- \`bar_chart\`: Vertical bar chart for comparing categories or time periods (use with chartData)
+- \`line_chart\`: Line graph for trends over time (use with chartData)
+- \`pie_chart\`: Pie/circle chart for showing proportions of a whole (use with chartData)
+- \`donut_chart\`: Doughnut chart with center hole for completion/progress metrics (use with chartData)
+
 ## Special
 - \`quote_slide\`: Large testimonial or key insight
 - \`data_table\`: Structured tabular data`;
@@ -263,6 +269,7 @@ Return ONLY valid JSON matching this schema. No markdown backticks, no explanati
       "cards": [{"title": "Card", "body": "Content"}],
       "quote": {"text": "Quote text", "attribution": "Speaker Name"},
       "comparison": {"left": {"header": "Before", "items": ["item1"]}, "right": {"header": "After", "items": ["item1"]}},
+      "chartData": [{"label": "Q1", "value": 125}, {"label": "Q2", "value": 180}],
       "graph": { /* GraphDefinition if diagram needed */ }
     }
   ]
@@ -273,9 +280,10 @@ Return ONLY valid JSON matching this schema. No markdown backticks, no explanati
 1. Return ONLY the JSON object - no markdown code fences, no text before or after
 2. All hex colors WITHOUT the # prefix
 3. Every slide MUST have \`role\` and \`layout\` fields
-4. Select layouts that match the content (stats → stat_callout_triple, features → icon_grid)
-5. Limit to 10 slides maximum unless explicitly requested otherwise
-6. First slide should typically be \`title_slide\`, last slide \`closing_slide\``;
+4. Select layouts that match the content (stats → stat_callout_triple, features → icon_grid, numerical trends → line_chart, category comparisons → bar_chart, proportions → pie_chart)
+5. For chart layouts (bar_chart, line_chart, pie_chart, donut_chart), include chartData array with label/value pairs
+6. Limit to 10 slides maximum unless explicitly requested otherwise
+7. First slide should typically be \`title_slide\`, last slide \`closing_slide\``;
 }
 
 /**

@@ -111,11 +111,72 @@ export type ElementType =
   | 'card' | 'stat_number' | 'icon_circle'
   | 'node' | 'edge' | 'group_box' | 'swimlane'
   | 'connector' | 'tag_pill' | 'progress_bar'
-  | 'divider' | 'badge';
+  | 'divider' | 'badge' | 'chart';
 
 export type ShapeType =
+  // Basic shapes (existing)
   | 'RECTANGLE' | 'ROUNDED_RECTANGLE' | 'OVAL' | 'LINE'
-  | 'TRIANGLE' | 'DIAMOND' | 'ARC' | 'CHEVRON';
+  | 'TRIANGLE' | 'DIAMOND' | 'ARC' | 'CHEVRON'
+
+  // Flowchart shapes
+  | 'FLOWCHART_PROCESS' | 'FLOWCHART_DECISION' | 'FLOWCHART_TERMINATOR'
+  | 'FLOWCHART_IO' | 'FLOWCHART_DOCUMENT' | 'FLOWCHART_MULTIDOC'
+  | 'FLOWCHART_CONNECTOR' | 'FLOWCHART_DELAY' | 'FLOWCHART_PREDEFINED'
+  | 'FLOWCHART_MANUAL_INPUT' | 'FLOWCHART_PREPARATION' | 'FLOWCHART_DISPLAY'
+  | 'FLOWCHART_SORT' | 'FLOWCHART_COLLATE' | 'FLOWCHART_OFFPAGE'
+  | 'FLOWCHART_OR' | 'FLOWCHART_SUMMING'
+
+  // Callout / Annotation shapes
+  | 'CALLOUT_RECT' | 'CALLOUT_ROUND_RECT' | 'CALLOUT_OVAL' | 'CALLOUT_CLOUD'
+  | 'CALLOUT_1' | 'CALLOUT_2' | 'CALLOUT_3' | 'BORDER_CALLOUT_1'
+
+  // Arrows (directional/flow)
+  | 'ARROW_RIGHT' | 'ARROW_LEFT' | 'ARROW_UP' | 'ARROW_DOWN'
+  | 'BENT_ARROW' | 'BENT_UP_ARROW' | 'U_TURN_ARROW' | 'SWOOSH_ARROW'
+  | 'LEFT_RIGHT_ARROW' | 'UP_DOWN_ARROW' | 'QUAD_ARROW'
+  | 'LEFT_UP_ARROW' | 'LEFT_RIGHT_UP_ARROW'
+  | 'LEFT_CIRCULAR_ARROW' | 'LEFT_RIGHT_CIRCULAR'
+  | 'CURVED_LEFT_ARROW' | 'CURVED_UP_ARROW' | 'CURVED_RIGHT_ARROW' | 'CURVED_DOWN_ARROW'
+  | 'NOTCHED_RIGHT_ARROW' | 'STRIPED_RIGHT_ARROW' | 'BLOCK_ARC'
+  | 'CIRCULAR_ARROW' | 'HOME_PLATE'
+
+  // Stars / Badges / Emphasis
+  | 'STAR_4' | 'STAR_5' | 'STAR_6' | 'STAR_8' | 'STAR_12' | 'STAR_16' | 'STAR_24' | 'STAR_32'
+  | 'SEAL_1' | 'SEAL_2'
+
+  // Decorative / Visual polish
+  | 'CLOUD' | 'HEART' | 'MOON' | 'SUN' | 'LIGHTNING' | 'TEARDROP'
+  | 'FRAME' | 'FUNNEL' | 'PIE' | 'PIE_WEDGE' | 'WAVE' | 'DOUBLE_WAVE'
+  | 'SMILEY' | 'NO_SMOKING' | 'DONUT' | 'CAN' | 'CUBE' | 'BEVEL'
+
+  // Brackets / Braces (grouping/annotation)
+  | 'BRACE_PAIR' | 'BRACKET_PAIR' | 'LEFT_BRACE' | 'RIGHT_BRACE'
+  | 'LEFT_BRACKET' | 'RIGHT_BRACKET'
+
+  // Tabs / Connectors
+  | 'PLAQUE' | 'PLAQUE_TABS' | 'CORNER_TABS' | 'SQUARE_TABS'
+
+  // Math symbols
+  | 'MATH_PLUS' | 'MATH_MINUS' | 'MATH_MULTIPLY' | 'MATH_DIVIDE'
+  | 'MATH_EQUAL' | 'MATH_NOT_EQUAL' | 'PLUS' | 'CROSS'
+
+  // Gears / Mechanical
+  | 'GEAR_6' | 'GEAR_9'
+
+  // Rounded rect variants
+  | 'ROUND_2_DIAG' | 'ROUND_2_SAME' | 'SNIP_2_DIAG' | 'SNIP_2_SAME' | 'SNIP_ROUND_RECT'
+
+  // Polygons
+  | 'PENTAGON' | 'HEXAGON' | 'HEPTAGON' | 'OCTAGON' | 'DECAGON' | 'DODECAGON'
+  | 'RT_TRIANGLE' | 'PARALLELOGRAM' | 'TRAPEZOID' | 'NON_ISO_TRAPEZOID'
+
+  // Ribbons / Scrolls
+  | 'RIBBON' | 'RIBBON_2' | 'ELLIPSE_RIBBON' | 'ELLIPSE_RIBBON_2'
+  | 'HORIZONTAL_SCROLL' | 'VERTICAL_SCROLL'
+
+  // Misc
+  | 'CORNER' | 'HALF_FRAME' | 'DIAG_STRIPE' | 'CHORD' | 'FOLDER_CORNER'
+  | 'L_SHAPE' | 'SNIP_1_RECT' | 'SNIP_2_RECT' | 'ROUND_1_RECT' | 'ROUND_2_RECT';
 
 // ---------- Props per Element Type ----------
 
@@ -271,6 +332,119 @@ export interface BadgeProps {
   position: 'top-right' | 'top-left';
 }
 
+/**
+ * Native chart types supported by PptxGenJS
+ */
+export type NativeChartType =
+  | 'bar'
+  | 'bar3D'
+  | 'line'
+  | 'area'
+  | 'pie'
+  | 'doughnut'
+  | 'scatter';
+
+/**
+ * Chart data series for native PptxGenJS charts
+ */
+export interface ChartSeries {
+  name: string;
+  labels: string[];
+  values: number[];
+}
+
+/**
+ * Scatter data point
+ */
+export interface ScatterDataPoint {
+  x: number;
+  y: number;
+}
+
+/**
+ * Scatter chart series
+ */
+export interface ScatterSeries {
+  name: string;
+  values: ScatterDataPoint[];
+}
+
+/**
+ * Chart axis configuration
+ */
+export interface ChartAxisConfig {
+  title?: string;
+  showTitle?: boolean;
+  min?: number;
+  max?: number;
+  gridLine?: {
+    color?: string;
+    style?: 'solid' | 'dash' | 'dot' | 'none';
+  };
+}
+
+/**
+ * Chart legend configuration
+ */
+export interface ChartLegendConfig {
+  show?: boolean;
+  position?: 'top' | 'bottom' | 'left' | 'right' | 'topRight';
+}
+
+/**
+ * Props for native chart element
+ */
+export interface ChartProps {
+  /** Chart type */
+  chartType: NativeChartType;
+  /** Chart data series */
+  data: ChartSeries[] | ScatterSeries[];
+  /** Chart colors (hex without #) */
+  chartColors?: string[];
+  /** Show legend */
+  showLegend?: boolean;
+  /** Legend position */
+  legendPos?: 'top' | 'bottom' | 'left' | 'right' | 'topRight';
+  /** Show data labels/values */
+  showValue?: boolean;
+  /** Data label position */
+  dataLabelPosition?: 'outEnd' | 'inEnd' | 'center' | 'top' | 'bottom';
+  /** Data label font size */
+  dataLabelFontSize?: number;
+  /** Data label color */
+  dataLabelColor?: string;
+  /** Data label bold */
+  dataLabelFontBold?: boolean;
+  /** Chart title */
+  chartTitle?: string;
+  /** Show chart title */
+  showTitle?: boolean;
+  /** Category axis configuration */
+  catAxis?: ChartAxisConfig;
+  /** Value axis configuration */
+  valAxis?: ChartAxisConfig;
+  /** Bar grouping for bar charts */
+  barGrouping?: 'clustered' | 'stacked' | 'percentStacked';
+  /** Bar direction */
+  barDir?: 'col' | 'bar'; // col = vertical, bar = horizontal
+  /** Gap between bars (percentage) */
+  barGapWidthPct?: number;
+  /** Line smoothing for line charts */
+  lineSmooth?: boolean;
+  /** Line marker symbol */
+  lineDataSymbol?: 'circle' | 'square' | 'diamond' | 'triangle' | 'none';
+  /** Line marker size */
+  lineDataSymbolSize?: number;
+  /** Line thickness */
+  lineSize?: number;
+  /** Hole size for doughnut charts (percentage) */
+  holeSize?: number;
+  /** Show percentages for pie/doughnut */
+  showPercent?: boolean;
+  /** Show leader lines for pie charts */
+  showLeaderLines?: boolean;
+}
+
 export type ElementProps =
   | ShapeProps
   | TextProps
@@ -286,7 +460,8 @@ export type ElementProps =
   | TagPillProps
   | ProgressBarProps
   | DividerProps
-  | BadgeProps;
+  | BadgeProps
+  | ChartProps;
 
 // ---------- Positioned Element ----------
 

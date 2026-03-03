@@ -61,12 +61,12 @@ describe('Node Styles', () => {
 
   it('should return correct size via getNodeSize', () => {
     const processSize = getNodeSize('process');
-    expect(processSize.defaultW).toBe(1.4);
-    expect(processSize.defaultH).toBe(0.8);
+    expect(processSize.defaultW).toBe(1.6);  // Increased from 1.4
+    expect(processSize.defaultH).toBe(1.0);  // Increased from 0.8
 
     const decisionSize = getNodeSize('decision');
-    expect(decisionSize.defaultW).toBe(1.6);
-    expect(decisionSize.defaultH).toBe(1.0);
+    expect(decisionSize.defaultW).toBe(1.8);  // Increased from 1.6
+    expect(decisionSize.defaultH).toBe(1.2);  // Increased from 1.0
   });
 
   it('should return default for unknown types', () => {
@@ -82,8 +82,8 @@ describe('Node Styles', () => {
 
   it('should scale dimensions correctly', () => {
     const dims = getNodeDimensions('process', 0.5);
-    expect(dims.width).toBe(0.7); // 1.4 * 0.5
-    expect(dims.height).toBe(0.4); // 0.8 * 0.5
+    expect(dims.width).toBe(0.8); // 1.6 * 0.5
+    expect(dims.height).toBe(0.5); // 1.0 * 0.5
   });
 });
 
