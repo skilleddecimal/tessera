@@ -1813,7 +1813,8 @@ async def generate_slides(request: GenerateRequest, user: User = Depends(require
             prompt=request.prompt,
             color_palette=request.color_palette or "professional",
             template_id=request.template_id,  # Specific template override
-            selection_mode=request.selection_mode or "semantic"  # Template selection mode
+            selection_mode=request.selection_mode or "semantic",  # Template selection mode
+            user_id=user.id  # For preference-based selection
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Generation failed: {str(e)}")
@@ -1929,6 +1930,122 @@ async def get_my_slides(
     slides = auth_db.get_user_slides(user.id, limit)
 
     return {"slides": slides}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Preference Learning Endpoints
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class InteractionRequest(BaseModel):
+    """Request to record a user interaction."""
+    generation_id: int
+    action: str  # 'accept', 'regenerate', 'download', 'modify'
+    template_type: Optional[str] = None
+    action_data: Optional[Dict[str, Any]] = None
+
+
+class UserPreferencesResponse(BaseModel):
+    """Response with user preferences."""
+    user_id: int
+    preferred_templates: List[Dict[str, Any]]
+    avoided_templates: List[Dict[str, Any]]
+    interaction_count: int
+    confidence: float
+
+
+@app.post("/api/interactions")
+async def record_interaction(
+    request: InteractionRequest,
+    user: User = Depends(require_auth)
+):
+    """Record user interaction with generated content for preference learning."""
+    auth_db = get_auth_db()
+
+    # Validate action
+    valid_actions = {'accept', 'regenerate', 'download', 'modify'}
+    if request.action not in valid_actions:
+        raise HTTPException(400, f"Invalid action. Must be one of: {valid_actions}")
+
+    # Record the interaction
+    auth_db.record_generation_interaction(
+        user_id=user.id,
+        generation_id=request.generation_id,
+        action=request.action,
+        template_type=request.template_type,
+        action_data=json.dumps(request.action_data) if request.action_data else None
+    )
+
+    # Log for analytics
+    auth_db.log_usage(user.id, f"interaction_{request.action}", {
+        "generation_id": request.generation_id,
+        "template_type": request.template_type
+    })
+
+    return {"success": True, "action": request.action}
+
+
+@app.get("/api/preferences", response_model=UserPreferencesResponse)
+async def get_user_preferences(
+    user: User = Depends(require_auth)
+):
+    """Get current user's learned preferences."""
+    auth_db = get_auth_db()
+
+    # Get preference data
+    preferred = auth_db.get_preferred_templates(user.id, min_score=0.6, limit=5)
+    avoided = auth_db.get_avoided_templates(user.id, max_score=0.4, limit=5)
+    interaction_count = auth_db.get_user_interaction_count(user.id)
+
+    # Calculate confidence
+    min_interactions = 5
+    max_confidence_interactions = 25
+
+    if interaction_count < min_interactions:
+        confidence = 0.0
+    else:
+        progress = (interaction_count - min_interactions) / (max_confidence_interactions - min_interactions)
+        confidence = min(1.0, 0.3 + progress * 0.7)
+
+    return UserPreferencesResponse(
+        user_id=user.id,
+        preferred_templates=preferred,
+        avoided_templates=avoided,
+        interaction_count=interaction_count,
+        confidence=confidence
+    )
+
+
+@app.get("/api/preferences/{user_id}", response_model=UserPreferencesResponse)
+async def get_user_preferences_by_id(
+    user_id: int,
+    user: User = Depends(require_auth)
+):
+    """Get specific user's preferences (admin only or own preferences)."""
+    if user.id != user_id and user.tier != UserTier.ADMIN:
+        raise HTTPException(403, "Not authorized to view other users' preferences")
+
+    auth_db = get_auth_db()
+
+    preferred = auth_db.get_preferred_templates(user_id, min_score=0.6, limit=5)
+    avoided = auth_db.get_avoided_templates(user_id, max_score=0.4, limit=5)
+    interaction_count = auth_db.get_user_interaction_count(user_id)
+
+    min_interactions = 5
+    max_confidence_interactions = 25
+
+    if interaction_count < min_interactions:
+        confidence = 0.0
+    else:
+        progress = (interaction_count - min_interactions) / (max_confidence_interactions - min_interactions)
+        confidence = min(1.0, 0.3 + progress * 0.7)
+
+    return UserPreferencesResponse(
+        user_id=user_id,
+        preferred_templates=preferred,
+        avoided_templates=avoided,
+        interaction_count=interaction_count,
+        confidence=confidence
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

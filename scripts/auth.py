@@ -174,11 +174,70 @@ class AuthDB:
             )
         """)
 
+        # User template preferences (for learning)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS user_template_preferences (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                template_type TEXT NOT NULL,
+                template_id TEXT,
+                visual_style TEXT,
+                use_count INTEGER DEFAULT 1,
+                accept_count INTEGER DEFAULT 1,
+                reject_count INTEGER DEFAULT 0,
+                preference_score REAL DEFAULT 0.5,
+                last_used TEXT DEFAULT (datetime('now')),
+                created_at TEXT DEFAULT (datetime('now')),
+                updated_at TEXT DEFAULT (datetime('now')),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                UNIQUE(user_id, template_type, template_id)
+            )
+        """)
+
+        # User style preferences
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS user_style_preferences (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                color_scheme TEXT,
+                color_palette TEXT,
+                density_preference TEXT,
+                font_preference TEXT,
+                use_count INTEGER DEFAULT 1,
+                preference_score REAL DEFAULT 0.5,
+                updated_at TEXT DEFAULT (datetime('now')),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """)
+
+        # Generation interactions (for preference learning)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS generation_interactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                generation_id INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                action_data TEXT,
+                template_type TEXT,
+                template_id TEXT,
+                visual_style TEXT,
+                content_profile TEXT,
+                created_at TEXT DEFAULT (datetime('now')),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (generation_id) REFERENCES generated_slides(id) ON DELETE CASCADE
+            )
+        """)
+
         # Create indices
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_generated_user ON generated_slides(user_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_user_prefs_user ON user_template_preferences(user_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_user_prefs_type ON user_template_preferences(template_type)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_user_style_user ON user_style_preferences(user_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_gen_interact_user ON generation_interactions(user_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_gen_interact_gen ON generation_interactions(generation_id)")
 
         conn.commit()
         conn.close()
@@ -572,6 +631,194 @@ class AuthDB:
                 "created_at": row['created_at']
             }
         return None
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    # User Preferences
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    def record_generation_interaction(
+        self,
+        user_id: int,
+        generation_id: int,
+        action: str,
+        template_type: str = None,
+        template_id: str = None,
+        visual_style: str = None,
+        content_profile: str = None,
+        action_data: str = None
+    ):
+        """Record a user interaction with generated content."""
+        import json
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            INSERT INTO generation_interactions
+            (user_id, generation_id, action, action_data, template_type, template_id, visual_style, content_profile)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (user_id, generation_id, action, action_data, template_type, template_id, visual_style, content_profile))
+
+        conn.commit()
+        conn.close()
+
+        # Update preference scores based on action
+        if template_type:
+            self._update_template_preference(user_id, template_type, template_id, action)
+
+    def _update_template_preference(
+        self,
+        user_id: int,
+        template_type: str,
+        template_id: str,
+        action: str
+    ):
+        """Update template preference based on user action."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        # Check if preference exists
+        cursor.execute("""
+            SELECT id, use_count, accept_count, reject_count
+            FROM user_template_preferences
+            WHERE user_id = ? AND template_type = ? AND (template_id = ? OR (template_id IS NULL AND ? IS NULL))
+        """, (user_id, template_type, template_id, template_id))
+
+        row = cursor.fetchone()
+
+        if row:
+            # Update existing preference
+            use_count = row['use_count'] + 1
+            accept_count = row['accept_count'] + (1 if action in ('accept', 'download') else 0)
+            reject_count = row['reject_count'] + (1 if action == 'regenerate' else 0)
+            preference_score = accept_count / (accept_count + reject_count) if (accept_count + reject_count) > 0 else 0.5
+
+            cursor.execute("""
+                UPDATE user_template_preferences
+                SET use_count = ?, accept_count = ?, reject_count = ?,
+                    preference_score = ?, last_used = datetime('now'), updated_at = datetime('now')
+                WHERE id = ?
+            """, (use_count, accept_count, reject_count, preference_score, row['id']))
+        else:
+            # Create new preference
+            accept_count = 1 if action in ('accept', 'download') else 0
+            reject_count = 1 if action == 'regenerate' else 0
+            preference_score = accept_count / (accept_count + reject_count) if (accept_count + reject_count) > 0 else 0.5
+
+            cursor.execute("""
+                INSERT INTO user_template_preferences
+                (user_id, template_type, template_id, use_count, accept_count, reject_count, preference_score)
+                VALUES (?, ?, ?, 1, ?, ?, ?)
+            """, (user_id, template_type, template_id, accept_count, reject_count, preference_score))
+
+        conn.commit()
+        conn.close()
+
+    def get_user_template_preferences(self, user_id: int) -> list:
+        """Get user's template preferences sorted by score."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT template_type, template_id, use_count, accept_count, reject_count, preference_score
+            FROM user_template_preferences
+            WHERE user_id = ?
+            ORDER BY preference_score DESC, use_count DESC
+        """, (user_id,))
+
+        prefs = []
+        for row in cursor.fetchall():
+            prefs.append({
+                "template_type": row['template_type'],
+                "template_id": row['template_id'],
+                "use_count": row['use_count'],
+                "accept_count": row['accept_count'],
+                "reject_count": row['reject_count'],
+                "preference_score": row['preference_score']
+            })
+
+        conn.close()
+        return prefs
+
+    def get_template_preference_score(self, user_id: int, template_type: str, template_id: str = None) -> float:
+        """Get preference score for a specific template."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT preference_score
+            FROM user_template_preferences
+            WHERE user_id = ? AND template_type = ? AND (template_id = ? OR (template_id IS NULL AND ? IS NULL))
+        """, (user_id, template_type, template_id, template_id))
+
+        row = cursor.fetchone()
+        conn.close()
+
+        return row['preference_score'] if row else 0.5  # Default neutral score
+
+    def get_user_interaction_count(self, user_id: int) -> int:
+        """Get total number of interactions for a user."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT COUNT(*) as count FROM generation_interactions
+            WHERE user_id = ?
+        """, (user_id,))
+
+        row = cursor.fetchone()
+        conn.close()
+
+        return row['count'] if row else 0
+
+    def get_preferred_templates(self, user_id: int, min_score: float = 0.6, limit: int = 5) -> list:
+        """Get templates the user prefers (high acceptance rate)."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT template_type, template_id, preference_score, use_count
+            FROM user_template_preferences
+            WHERE user_id = ? AND preference_score >= ? AND use_count >= 2
+            ORDER BY preference_score DESC, use_count DESC
+            LIMIT ?
+        """, (user_id, min_score, limit))
+
+        prefs = []
+        for row in cursor.fetchall():
+            prefs.append({
+                "template_type": row['template_type'],
+                "template_id": row['template_id'],
+                "preference_score": row['preference_score'],
+                "use_count": row['use_count']
+            })
+
+        conn.close()
+        return prefs
+
+    def get_avoided_templates(self, user_id: int, max_score: float = 0.4, limit: int = 5) -> list:
+        """Get templates the user tends to reject."""
+        conn = self._get_conn()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT template_type, template_id, preference_score, reject_count
+            FROM user_template_preferences
+            WHERE user_id = ? AND preference_score <= ? AND reject_count >= 2
+            ORDER BY preference_score ASC
+            LIMIT ?
+        """, (user_id, max_score, limit))
+
+        avoided = []
+        for row in cursor.fetchall():
+            avoided.append({
+                "template_type": row['template_type'],
+                "template_id": row['template_id'],
+                "preference_score": row['preference_score'],
+                "reject_count": row['reject_count']
+            })
+
+        conn.close()
+        return avoided
 
 
 # Global auth instance

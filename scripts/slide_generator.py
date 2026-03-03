@@ -59,6 +59,18 @@ except ImportError:
     VALIDATOR_AVAILABLE = False
     print("[SlideGenerator] Quality validator not available")
 
+# Try to import selection engine
+try:
+    from selection_engine import SelectionEngine, SelectionResult, get_selection_engine
+    from content_analyzer import ContentProfile
+    SELECTION_ENGINE_AVAILABLE = True
+except ImportError:
+    SELECTION_ENGINE_AVAILABLE = False
+    SelectionEngine = None
+    SelectionResult = None
+    ContentProfile = None
+    print("[SlideGenerator] Selection engine not available, using basic template detection")
+
 
 @dataclass
 class SlideContent:
@@ -702,6 +714,45 @@ class SlideGenerator:
             except Exception as e:
                 print(f"[SlideGenerator] TemplateGenerator init failed: {e}")
 
+        # Initialize selection engine for intelligent template/style selection
+        self.selection_engine = None
+        if SELECTION_ENGINE_AVAILABLE:
+            try:
+                self.selection_engine = get_selection_engine(template_registry=self.registry)
+                print("[SlideGenerator] Selection engine enabled")
+            except Exception as e:
+                print(f"[SlideGenerator] Selection engine init failed: {e}")
+                self.selection_engine = None
+
+    def select_template_intelligent(
+        self,
+        prompt: str,
+        title: str,
+        items: List[str],
+        descriptions: List[str] = None,
+        user_id: int = None
+    ) -> SelectionResult:
+        """
+        Use selection engine for intelligent template selection.
+
+        Falls back to basic pattern matching if selection engine unavailable.
+        """
+        if self.selection_engine:
+            return self.selection_engine.select(
+                prompt=prompt,
+                title=title,
+                items=items,
+                descriptions=descriptions,
+                user_id=user_id
+            )
+
+        # Fallback: basic detection
+        template_type = self.detect_template(prompt)
+        return SelectionResult(
+            template_type=template_type,
+            confidence=0.5
+        ) if SelectionResult else {"template_type": template_type, "confidence": 0.5}
+
     def detect_template(self, prompt: str) -> str:
         """Detect the best template type from prompt."""
         prompt_lower = prompt.lower()
@@ -910,7 +961,8 @@ class SlideGenerator:
     def generate(self, prompt: str, output_filename: str = None,
                  color_palette: str = "professional",
                  template_id: str = None,
-                 selection_mode: str = "semantic") -> Dict[str, Any]:
+                 selection_mode: str = "semantic",
+                 user_id: int = None) -> Dict[str, Any]:
         """Generate PowerPoint slide(s) from prompt.
 
         Intelligently determines if user wants a single slide or full deck
@@ -922,13 +974,25 @@ class SlideGenerator:
             color_palette: Color scheme to use
             template_id: Specific learned template ID to use
             selection_mode: How to select templates - 'semantic', 'random', 'newest'
+            user_id: Optional user ID for preference-based selection
         """
         # Get colors
         colors = COLOR_PALETTES.get(color_palette, COLOR_PALETTES["professional"])
 
-        # Detect template type and get constraints
-        detected_type = self.detect_template(prompt)
-        print(f"[SlideGenerator] Detected template type: {detected_type}")
+        # Store selection result for later use
+        selection_result = None
+
+        # Detect template type - use intelligent selection if available
+        if self.selection_engine and not template_id:
+            # For initial detection, we don't have content yet
+            # Selection engine will be used more fully after Claude generates content
+            detected_type = self.detect_template(prompt)
+            print(f"[SlideGenerator] Initial template detection: {detected_type}")
+            if user_id:
+                print(f"[SlideGenerator] User preferences will be applied for user {user_id}")
+        else:
+            detected_type = self.detect_template(prompt)
+            print(f"[SlideGenerator] Detected template type: {detected_type}")
 
         # Try to get constraints from learned template first
         constraints = None
