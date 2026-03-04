@@ -136,10 +136,16 @@ class TemplateRegistry:
                     size=tuple(c.get('size', (1, 1))),
                     text=c.get('text', ''),
                     fill_color=c.get('fill_color', ''),
+                    fill_gradient=c.get('fill_gradient', []),
                     stage_index=c.get('stage_index', -1),
                     geometry_hash=c.get('geometry_hash', ''),
                     svg_path=c.get('svg_path', ''),
-                    points=c.get('points', [])
+                    points=c.get('points', []),
+                    max_chars_per_line=c.get('max_chars_per_line', -1),
+                    max_lines=c.get('max_lines', -1),
+                    font_size_pt=c.get('font_size_pt', 12.0),
+                    font_family=c.get('font_family', 'Arial'),
+                    builder_config=c.get('builder_config', {}),
                 ))
 
             # Reconstruct layout rules

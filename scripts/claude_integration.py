@@ -50,6 +50,15 @@ def _smart_truncate(text: str, max_chars: int) -> str:
 
 
 @dataclass
+class SpeakerNotes:
+    """Speaker notes for presentation delivery."""
+    talking_points: List[str]  # Key points to expand on verbally
+    transition_to_next: Optional[str] = None  # How to transition to next slide
+    anticipated_questions: Optional[List[Dict[str, str]]] = None  # Q&A prep
+    key_insight: Optional[str] = None  # The "so what?" statement
+
+
+@dataclass
 class SlideContent:
     """Structured content for a slide."""
     title: str
@@ -60,6 +69,10 @@ class SlideContent:
     color_suggestion: Optional[str]
     notes: Optional[str]
     funnel_style: Optional[str] = None  # horizontal, trapezoid, numbered, paired, split
+    # Oratory Excellence Fields
+    speaker_notes: Optional[SpeakerNotes] = None
+    narrative_purpose: Optional[str] = None  # "introduce", "explain", "conclude"
+    call_to_action: Optional[str] = None
 
 
 @dataclass
@@ -344,7 +357,7 @@ CONTENT ALIGNMENT (IMPORTANT for quality validation):
 - You MUST use at least 2-3 of these keywords in your items or descriptions
 - This ensures items relate to the slide title"""
 
-        system_prompt = f"""You are a presentation design expert. Generate structured content for a PowerPoint slide.
+        system_prompt = f"""You are a presentation design expert with expertise in public speaking and oratory. Generate structured content for a PowerPoint slide that supports effective delivery.
 
 {constraint_prompt}
 {TEMPLATE_DESCRIPTIONS}
@@ -359,8 +372,36 @@ Respond ONLY with valid JSON in this exact format:
     "template_type": "one of the template types listed above",
     "funnel_style": "horizontal/trapezoid/numbered/paired/split or null (only if template_type is funnel)",
     "color_suggestion": "warm/cool/professional/blue/green or null",
-    "notes": "Any additional context or null"
+    "notes": "Any additional context or null",
+    "speaker_notes": {{
+        "talking_points": ["Key point to expand on verbally 1", "Key point 2", "Key point 3"],
+        "transition_to_next": "How to transition to the next slide",
+        "key_insight": "The 'so what?' - main takeaway in one sentence",
+        "anticipated_questions": [{{"question": "Likely Q1?", "answer": "Prepared answer"}}]
+    }},
+    "narrative_purpose": "introduce/explain/conclude/compare/demonstrate",
+    "call_to_action": "What the audience should do after this slide or null"
 }}
+
+ORATORY EXCELLENCE REQUIREMENTS:
+1. **Title**: Action-oriented, 4-8 words with clear takeaway
+   - BAD: "Our Solution"
+   - GOOD: "Reduce Downtime 47% with Automated Monitoring"
+
+2. **Item Labels**: Concise but meaningful (8-25 chars)
+   - BAD: "Feature 1"
+   - GOOD: "Real-time Analytics"
+
+3. **Item Descriptions**: Specific impact statements (30-60 chars)
+   - BAD: "Description here"
+   - GOOD: "Identifies threats within 50ms, enabling instant response"
+
+4. **Speaker Notes**: Help the presenter deliver effectively
+   - 3-5 talking points that EXPAND on visual content (not repeat it)
+   - Transition sentence to smoothly move to next topic
+   - Key insight: The "so what?" that audiences should remember
+
+5. **Narrative Purpose**: How this slide fits in the presentation flow
 
 QUALITY REQUIREMENTS:
 - Generate EXACTLY {min_items}-{max_items} items (minimum {min_items} required)
@@ -445,6 +486,17 @@ Funnel style selection (when template_type is "funnel"):
                 title_max = constraints.get('title_max_chars', 50)
                 title = _smart_truncate(title, title_max)
 
+            # Parse speaker notes if provided
+            speaker_notes = None
+            speaker_notes_data = data.get("speaker_notes")
+            if speaker_notes_data and isinstance(speaker_notes_data, dict):
+                speaker_notes = SpeakerNotes(
+                    talking_points=speaker_notes_data.get("talking_points", []),
+                    transition_to_next=speaker_notes_data.get("transition_to_next"),
+                    key_insight=speaker_notes_data.get("key_insight"),
+                    anticipated_questions=speaker_notes_data.get("anticipated_questions")
+                )
+
             return SlideContent(
                 title=title,
                 subtitle=data.get("subtitle"),
@@ -453,7 +505,10 @@ Funnel style selection (when template_type is "funnel"):
                 template_type=data.get("template_type", "process_flow_horizontal"),
                 color_suggestion=data.get("color_suggestion"),
                 notes=data.get("notes"),
-                funnel_style=data.get("funnel_style")
+                funnel_style=data.get("funnel_style"),
+                speaker_notes=speaker_notes,
+                narrative_purpose=data.get("narrative_purpose"),
+                call_to_action=data.get("call_to_action")
             )
 
         except json.JSONDecodeError as e:

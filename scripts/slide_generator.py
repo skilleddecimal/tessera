@@ -59,6 +59,15 @@ except ImportError:
     VALIDATOR_AVAILABLE = False
     print("[SlideGenerator] Quality validator not available")
 
+# Try to import pre-validator for layout feasibility checks
+try:
+    from pre_validator import PreValidator, validate_slide_content, SlideContent
+    PRE_VALIDATOR_AVAILABLE = True
+except ImportError:
+    PRE_VALIDATOR_AVAILABLE = False
+    PreValidator = None
+    print("[SlideGenerator] Pre-validator not available")
+
 # Try to import selection engine
 try:
     from selection_engine import SelectionEngine, SelectionResult, get_selection_engine
@@ -724,6 +733,16 @@ class SlideGenerator:
                 print(f"[SlideGenerator] Selection engine init failed: {e}")
                 self.selection_engine = None
 
+        # Initialize pre-validator for layout feasibility checks
+        self.pre_validator = None
+        if PRE_VALIDATOR_AVAILABLE:
+            try:
+                self.pre_validator = PreValidator()
+                print("[SlideGenerator] Pre-validator enabled")
+            except Exception as e:
+                print(f"[SlideGenerator] Pre-validator init failed: {e}")
+                self.pre_validator = None
+
     def select_template_intelligent(
         self,
         prompt: str,
@@ -1018,12 +1037,15 @@ class SlideGenerator:
                         print(f"[SlideGenerator] Using shape-specific constraints from template")
 
                     # Also extract legacy aggregated constraints for fallback
+                    # Note: stage_count is the LEARNED count, not a hard limit
+                    # Layout scales to accommodate more stages using width_progression etc.
                     constraints = {
                         'label_max_chars': getattr(rules, 'label_max_chars', 25),
                         'label_max_lines': getattr(rules, 'label_max_lines', 2),
-                        'max_items': getattr(rules, 'stage_count', 7),
+                        'max_items': 10,  # Allow up to 10 stages; layout will scale
                         'description_max_chars': getattr(rules, 'description_max_chars', 15),
                         'title_max_chars': getattr(rules, 'title_max_chars', 40),
+                        'learned_stage_count': getattr(rules, 'stage_count', None),  # For reference
                     }
 
                     # Extract data types from template components
@@ -1133,6 +1155,57 @@ class SlideGenerator:
             output_filename = f"{safe_title}_{timestamp}.pptx"
 
         output_path = self.output_dir / output_filename
+
+        # Pre-validation: Check layout feasibility before generating
+        pre_validation_result = None
+        if self.pre_validator and PRE_VALIDATOR_AVAILABLE:
+            try:
+                # Get text zones from template if available
+                text_zones = []
+                if self.registry and self.registry.db:
+                    learned_template = self.registry.select_template(
+                        template_type=content.template_type,
+                        title=content.title,
+                        items=content.items,
+                        selection_mode=selection_mode,
+                        template_id=template_id
+                    )
+                    if learned_template:
+                        text_zones = self.registry.db.get_text_zones(learned_template.id)
+
+                # Create pre-validation content
+                pre_content = SlideContent(
+                    title=content.title,
+                    subtitle=getattr(content, 'subtitle', ''),
+                    items=content.items,
+                    item_descriptions=getattr(content, 'item_descriptions', []),
+                    template_type=content.template_type
+                )
+
+                pre_validation_result = self.pre_validator.validate(
+                    content.template_type, pre_content, text_zones
+                )
+
+                if not pre_validation_result.valid:
+                    print(f"[PreValidator] Issues detected:")
+                    for issue in pre_validation_result.issues:
+                        print(f"  - {issue}")
+                    for suggestion in pre_validation_result.suggestions:
+                        print(f"  Suggestion: {suggestion}")
+
+                    # Apply adjustments if available
+                    if pre_validation_result.adjusted_content:
+                        adjusted = pre_validation_result.adjusted_content
+                        content.items = adjusted.items
+                        if hasattr(content, 'item_descriptions'):
+                            content.item_descriptions = adjusted.item_descriptions
+                        if adjusted.title != content.title:
+                            content.title = adjusted.title
+                        print(f"[PreValidator] Applied content adjustments")
+                else:
+                    print(f"[PreValidator] Content validated successfully")
+            except Exception as e:
+                print(f"[PreValidator] Validation error (continuing anyway): {e}")
 
         # Try learned templates first
         used_learned_template = False

@@ -41,6 +41,31 @@ GENERIC_PATTERNS = [
 
 
 @dataclass
+class OverlapInfo:
+    """Detailed information about an overlap between two shapes."""
+    shape1_id: int
+    shape1_type: str
+    shape1_content: str  # First 30 chars of text content
+    shape2_id: int
+    shape2_type: str
+    shape2_content: str
+    overlap_area: float  # In square inches
+    overlap_percentage: float  # Percentage of smaller shape that overlaps
+    severity: str  # 'minor' (< 5%), 'moderate' (5-15%), 'severe' (> 15%)
+    suggestion: str  # Suggested fix
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "shape1": {"id": self.shape1_id, "type": self.shape1_type, "content": self.shape1_content},
+            "shape2": {"id": self.shape2_id, "type": self.shape2_type, "content": self.shape2_content},
+            "overlap_area_sq_in": round(self.overlap_area, 3),
+            "overlap_percentage": round(self.overlap_percentage, 1),
+            "severity": self.severity,
+            "suggestion": self.suggestion
+        }
+
+
+@dataclass
 class ValidationResult:
     """Result of slide quality validation."""
     context_score: float = 0.0       # 0-100
@@ -51,6 +76,7 @@ class ValidationResult:
     issues: List[str] = field(default_factory=list)
     suggestions: List[str] = field(default_factory=list)
     passed: bool = False             # overall_score >= threshold
+    overlap_details: List[OverlapInfo] = field(default_factory=list)  # Detailed overlap info
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -124,7 +150,7 @@ class SlideQualityValidator:
         text_score, text_issues = self._score_text(slide_content, constraints, template_constraints)
         all_issues.extend(text_issues)
 
-        design_score, design_issues = self._score_design(rendered_slide, slide_content)
+        design_score, design_issues, overlap_details = self._score_design_with_details(rendered_slide, slide_content)
         all_issues.extend(design_issues)
 
         holistic_score, holistic_issues, suggestions = self._score_holistic(slide_content, rendered_slide)
@@ -139,6 +165,11 @@ class SlideQualityValidator:
             holistic_score * self.weights["holistic"]
         )
 
+        # Add overlap suggestions to overall suggestions
+        for overlap in overlap_details:
+            if overlap.severity in ('moderate', 'severe') and overlap.suggestion not in all_suggestions:
+                all_suggestions.append(overlap.suggestion)
+
         # Generate suggestions if none from holistic
         if not all_suggestions:
             all_suggestions = self._generate_suggestions(all_issues)
@@ -151,7 +182,8 @@ class SlideQualityValidator:
             overall_score=overall_score,
             issues=all_issues,
             suggestions=all_suggestions,
-            passed=overall_score >= self.quality_threshold
+            passed=overall_score >= self.quality_threshold,
+            overlap_details=overlap_details
         )
 
     def _score_context(self, content: Any) -> Tuple[float, List[str]]:
@@ -524,12 +556,55 @@ class SlideQualityValidator:
 
         return max(0, score), issues
 
+    def _score_design_with_details(self, slide: Any, content: Any) -> Tuple[float, List[str], List[OverlapInfo]]:
+        """
+        Score visual design quality with detailed overlap information.
+
+        Returns:
+            Tuple of (score, issues, overlap_details)
+        """
+        if slide is None:
+            return 75.0, ["Design scoring requires rendered slide"], []
+
+        try:
+            shapes = list(slide.shapes)
+        except Exception:
+            return 70.0, ["Could not analyze slide shapes"], []
+
+        # Get detailed overlaps first
+        overlap_details = self._detect_overlaps_detailed(shapes)
+
+        # Call original _score_design for scoring
+        score, issues = self._score_design(slide, content)
+
+        # Add detailed overlap info to issues
+        for overlap in overlap_details:
+            if overlap.severity == 'severe':
+                detail_msg = f"SEVERE overlap: '{overlap.shape1_content}' overlaps '{overlap.shape2_content}' ({overlap.overlap_percentage:.0f}%)"
+                if detail_msg not in issues:
+                    issues.append(detail_msg)
+
+        return score, issues, overlap_details
+
     def _detect_overlaps(self, shapes: List) -> int:
         """Detect number of overlapping shape pairs."""
-        overlap_count = 0
-        shape_bounds = []
+        overlaps = self._detect_overlaps_detailed(shapes)
+        return len(overlaps)
 
-        for shape in shapes:
+    def _detect_overlaps_detailed(self, shapes: List) -> List[OverlapInfo]:
+        """
+        Detect overlaps with specific shape identification.
+
+        Returns detailed information about each overlap including:
+        - Which shapes are overlapping
+        - The overlap area
+        - Severity classification
+        - Suggested fix
+        """
+        overlaps = []
+        shape_info = []
+
+        for idx, shape in enumerate(shapes):
             try:
                 # Get shape bounds in EMUs
                 left = shape.left
@@ -537,21 +612,135 @@ class SlideQualityValidator:
                 right = left + shape.width
                 bottom = top + shape.height
 
-                # Skip very small shapes
+                # Skip very small shapes (decorative elements)
                 if shape.width < Inches(0.1) or shape.height < Inches(0.1):
                     continue
 
-                shape_bounds.append((left, top, right, bottom))
+                # Get shape type
+                shape_type = self._get_shape_type(shape)
+
+                # Get text content (first 30 chars)
+                content = self._get_shape_text(shape)[:30] if self._get_shape_text(shape) else shape_type
+
+                # Calculate area in square inches
+                area = (shape.width / Inches(1)) * (shape.height / Inches(1))
+
+                shape_info.append({
+                    'id': idx,
+                    'bounds': (left, top, right, bottom),
+                    'type': shape_type,
+                    'content': content,
+                    'area': area,
+                    'shape': shape
+                })
             except Exception:
                 continue
 
         # Check all pairs for overlap
-        for i in range(len(shape_bounds)):
-            for j in range(i + 1, len(shape_bounds)):
-                if self._rectangles_overlap(shape_bounds[i], shape_bounds[j]):
-                    overlap_count += 1
+        for i in range(len(shape_info)):
+            for j in range(i + 1, len(shape_info)):
+                s1 = shape_info[i]
+                s2 = shape_info[j]
 
-        return overlap_count
+                if self._rectangles_overlap(s1['bounds'], s2['bounds']):
+                    # Calculate overlap area
+                    overlap_area = self._calculate_overlap_area(s1['bounds'], s2['bounds'])
+
+                    # Calculate overlap percentage (relative to smaller shape)
+                    smaller_area = min(s1['area'], s2['area'])
+                    overlap_pct = (overlap_area / smaller_area * 100) if smaller_area > 0 else 0
+
+                    # Determine severity
+                    if overlap_pct < 5:
+                        severity = 'minor'
+                    elif overlap_pct < 15:
+                        severity = 'moderate'
+                    else:
+                        severity = 'severe'
+
+                    # Generate suggestion
+                    suggestion = self._suggest_overlap_fix(s1, s2, overlap_pct)
+
+                    overlaps.append(OverlapInfo(
+                        shape1_id=s1['id'],
+                        shape1_type=s1['type'],
+                        shape1_content=s1['content'],
+                        shape2_id=s2['id'],
+                        shape2_type=s2['type'],
+                        shape2_content=s2['content'],
+                        overlap_area=overlap_area,
+                        overlap_percentage=overlap_pct,
+                        severity=severity,
+                        suggestion=suggestion
+                    ))
+
+        return overlaps
+
+    def _get_shape_type(self, shape) -> str:
+        """Identify shape type for reporting."""
+        try:
+            if hasattr(shape, 'shape_type'):
+                type_name = str(shape.shape_type).replace('MSO_SHAPE_TYPE.', '').lower()
+                if 'auto' in type_name or 'free' in type_name:
+                    return 'freeform'
+                return type_name
+        except:
+            pass
+        return 'shape'
+
+    def _get_shape_text(self, shape) -> str:
+        """Get text content from shape."""
+        try:
+            if hasattr(shape, 'text_frame'):
+                text = ''
+                for para in shape.text_frame.paragraphs:
+                    for run in para.runs:
+                        text += run.text
+                return text.strip()
+            if hasattr(shape, 'text'):
+                return shape.text.strip()
+        except:
+            pass
+        return ''
+
+    def _calculate_overlap_area(self, r1: Tuple, r2: Tuple) -> float:
+        """Calculate overlap area in square inches."""
+        # Find overlap rectangle
+        x_overlap = max(0, min(r1[2], r2[2]) - max(r1[0], r2[0]))
+        y_overlap = max(0, min(r1[3], r2[3]) - max(r1[1], r2[1]))
+
+        # Convert from EMU to inches
+        x_overlap_inches = x_overlap / Inches(1)
+        y_overlap_inches = y_overlap / Inches(1)
+
+        return x_overlap_inches * y_overlap_inches
+
+    def _suggest_overlap_fix(self, s1: Dict, s2: Dict, overlap_pct: float) -> str:
+        """Generate specific fix suggestion based on shape types and overlap."""
+        type1 = s1['type'].lower()
+        type2 = s2['type'].lower()
+
+        # Title/header overlapping content
+        if 'title' in s1['content'].lower() or 'title' in type1:
+            return "Move content shapes down or reduce title height"
+        if 'title' in s2['content'].lower() or 'title' in type2:
+            return "Move content shapes down or reduce title height"
+
+        # Subtitle overlapping content
+        if 'subtitle' in s1['content'].lower() or 'subtitle' in s2['content'].lower():
+            return "Increase spacing between subtitle and content area"
+
+        # Sidebar overlapping main content
+        if s1['bounds'][0] > Inches(9) or s2['bounds'][0] > Inches(9):
+            return "Reduce main content width to avoid sidebar overlap"
+
+        # General overlaps
+        if overlap_pct > 25:
+            return "Reduce item count or scale down shapes significantly"
+        elif overlap_pct > 10:
+            return "Increase spacing between shapes or reduce shape sizes"
+        else:
+            return "Minor adjustment needed - increase margins slightly"
 
     def _rectangles_overlap(self, r1: Tuple, r2: Tuple) -> bool:
         """Check if two rectangles overlap (with small tolerance)."""
