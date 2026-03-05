@@ -3,9 +3,10 @@ Template Registry - Manages learned templates and selection.
 
 Connects slide_generator.py to the learned template system.
 Provides:
-- Template caching by type
-- Multiple selection modes (semantic, random, newest)
-- Scoring based on content context
+- Template caching by type (from unified template_styles table)
+- Multiple selection modes (semantic, random, newest, intent)
+- Scoring based on content context and design language
+- Intent-based selection using design language analysis
 - Fallback handling
 
 Usage:
@@ -17,6 +18,13 @@ Usage:
         title="Sales Pipeline",
         items=["Leads", "Qualified", "Proposal", "Close"],
         selection_mode="semantic"
+    )
+
+    # Or use intent-based selection
+    template = registry.select_template_by_intent(
+        template_type="funnel",
+        user_prompt="Create a professional sales funnel",
+        content=slide_content
     )
 """
 
@@ -31,6 +39,11 @@ try:
     from db_interface import ShapeDB
 except ImportError:
     ShapeDB = None
+
+try:
+    from design_language_extractor import DesignLanguage
+except ImportError:
+    DesignLanguage = None
 
 # Import LearnedTemplate and related classes
 # These will be imported lazily to avoid circular imports
@@ -85,7 +98,7 @@ class TemplateRegistry:
         return self._cache[template_type]
 
     def _load_templates(self, template_type: str) -> List[Any]:
-        """Load templates of a specific type from database."""
+        """Load templates of a specific type from unified template_styles table."""
         _lazy_import_pipeline()
 
         if self.db is None:
@@ -96,10 +109,12 @@ class TemplateRegistry:
         conn = self.db._get_conn()
         try:
             cursor = conn.cursor()
+            # Query unified template_styles table
             cursor.execute("""
-                SELECT template_id, template_type, config_json, source_pptx,
-                       source_slide, confidence_score, stage_count, orientation
-                FROM template_configs
+                SELECT id, template_type, style_name, config_json, design_language_json,
+                       source_pptx, source_slide, confidence_score, stage_count,
+                       orientation, is_builtin, created_at
+                FROM template_styles
                 WHERE template_type = ?
                 ORDER BY confidence_score DESC
             """, (template_type,))
@@ -107,21 +122,37 @@ class TemplateRegistry:
             for row in cursor.fetchall():
                 try:
                     config = json.loads(row['config_json'])
-                    template = self._reconstruct_template(config)
+
+                    # Parse design language if available
+                    design_language = None
+                    if row['design_language_json'] and DesignLanguage is not None:
+                        try:
+                            dl_data = json.loads(row['design_language_json'])
+                            design_language = DesignLanguage.from_dict(dl_data)
+                        except Exception:
+                            pass
+
+                    template = self._reconstruct_template(config, design_language)
                     if template:
+                        # Add metadata from row
+                        template.is_builtin = bool(row['is_builtin'])
                         templates.append(template)
                 except Exception as e:
-                    print(f"[TemplateRegistry] Failed to reconstruct template {row['template_id']}: {e}")
+                    print(f"[TemplateRegistry] Failed to reconstruct template {row['id']}: {e}")
 
         except Exception as e:
             print(f"[TemplateRegistry] Database query failed: {e}")
         finally:
             conn.close()
 
-        print(f"[TemplateRegistry] Loaded {len(templates)} templates for type '{template_type}'")
+        print(f"[TemplateRegistry] Loaded {len(templates)} styles for type '{template_type}'")
         return templates
 
-    def _reconstruct_template(self, config: Dict[str, Any]) -> Optional[Any]:
+    def _reconstruct_template(
+        self,
+        config: Dict[str, Any],
+        design_language: Any = None
+    ) -> Optional[Any]:
         """Reconstruct a LearnedTemplate from JSON config."""
         _lazy_import_pipeline()
 
@@ -180,6 +211,10 @@ class TemplateRegistry:
                 source_slide=config.get('source_slide', 1),
                 learned_at=config.get('learned_at', '')
             )
+
+            # Attach design language if available
+            if design_language:
+                template.design_language = design_language
 
             # Generate shape-specific constraints from component geometry
             if components and layout_rules:
@@ -317,15 +352,15 @@ class TemplateRegistry:
 
         return scores[0][0] if scores else templates[0]
 
-    def count_templates(self, template_type: str = None) -> Dict[str, int]:
+    def count_templates(self, template_type: str = None) -> Dict[str, Any]:
         """
-        Count available templates by type.
+        Count available templates/styles by type.
 
         Args:
             template_type: Optional filter by type
 
         Returns:
-            Dict mapping template_type to count
+            Dict mapping template_type to counts (total, builtin, learned)
         """
         if self.db is None:
             return {}
@@ -336,20 +371,27 @@ class TemplateRegistry:
             cursor = conn.cursor()
             if template_type:
                 cursor.execute("""
-                    SELECT template_type, COUNT(*) as count
-                    FROM template_configs
+                    SELECT template_type, COUNT(*) as count,
+                           SUM(CASE WHEN is_builtin = 1 THEN 1 ELSE 0 END) as builtin_count
+                    FROM template_styles
                     WHERE template_type = ?
                     GROUP BY template_type
                 """, (template_type,))
             else:
                 cursor.execute("""
-                    SELECT template_type, COUNT(*) as count
-                    FROM template_configs
+                    SELECT template_type, COUNT(*) as count,
+                           SUM(CASE WHEN is_builtin = 1 THEN 1 ELSE 0 END) as builtin_count
+                    FROM template_styles
                     GROUP BY template_type
                 """)
 
             for row in cursor.fetchall():
-                counts[row['template_type']] = row['count']
+                builtin = row['builtin_count'] or 0
+                counts[row['template_type']] = {
+                    'total': row['count'],
+                    'builtin': builtin,
+                    'learned': row['count'] - builtin
+                }
 
         except Exception as e:
             print(f"[TemplateRegistry] Count query failed: {e}")
@@ -359,7 +401,7 @@ class TemplateRegistry:
         return counts
 
     def get_all_template_types(self) -> List[str]:
-        """Get list of all template types that have learned templates."""
+        """Get list of all template types that have styles."""
         if self.db is None:
             return []
 
@@ -368,7 +410,7 @@ class TemplateRegistry:
         try:
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT DISTINCT template_type FROM template_configs ORDER BY template_type
+                SELECT DISTINCT template_type FROM template_styles ORDER BY template_type
             """)
             types = [row['template_type'] for row in cursor.fetchall()]
         except Exception as e:
@@ -391,6 +433,125 @@ class TemplateRegistry:
         else:
             self._cache.clear()
             print("[TemplateRegistry] Invalidated all cache")
+
+    def select_template_by_intent(
+        self,
+        template_type: str,
+        user_prompt: str,
+        content: Any = None  # SlideContent
+    ) -> Optional[Any]:
+        """
+        Select template based on design language matching with user intent.
+
+        Uses design language analysis to find the best style for the
+        user's prompt and content.
+
+        Args:
+            template_type: Type of template (funnel, pyramid, etc.)
+            user_prompt: User's natural language prompt
+            content: Optional SlideContent with items
+
+        Returns:
+            LearnedTemplate or None if no templates available
+        """
+        templates = self.get_templates_for_type(template_type)
+
+        if not templates:
+            print(f"[TemplateRegistry] No templates found for type '{template_type}'")
+            return None
+
+        # Analyze user intent from prompt
+        intent = self._analyze_prompt_intent(user_prompt)
+
+        # Get item count from content
+        item_count = 0
+        if content and hasattr(content, 'items'):
+            item_count = len(content.items)
+
+        # Score each template against intent
+        scored = []
+        for template in templates:
+            score = 0.0
+
+            # Check if template has design language
+            dl = getattr(template, 'design_language', None)
+            if dl:
+                # Tone match (30 points)
+                if hasattr(dl, 'tone') and dl.tone == intent.get('tone'):
+                    score += 30
+
+                # Density match (20 points)
+                if hasattr(dl, 'density') and dl.density == intent.get('density'):
+                    score += 20
+
+                # Capacity match (25 points)
+                if hasattr(dl, 'optimal_item_count') and item_count > 0:
+                    if item_count <= dl.optimal_item_count:
+                        score += 25
+                    elif hasattr(dl, 'max_item_count') and item_count <= dl.max_item_count:
+                        score += 10
+
+                # Formality match (15 points)
+                if hasattr(dl, 'formality') and dl.formality == intent.get('formality'):
+                    score += 15
+
+            # Base confidence score (10 points max)
+            score += template.confidence * 10
+
+            scored.append((template, score))
+
+        # Sort by score descending
+        scored.sort(key=lambda x: x[1], reverse=True)
+
+        if scored:
+            selected = scored[0][0]
+            print(f"[TemplateRegistry] Intent-based selection: {selected.name} (score: {scored[0][1]:.1f})")
+            return selected
+
+        return templates[0] if templates else None
+
+    def _analyze_prompt_intent(self, prompt: str) -> Dict[str, str]:
+        """
+        Analyze user prompt to extract intent signals.
+
+        This is a lightweight heuristic analysis - for full semantic
+        analysis, use Claude API.
+        """
+        prompt_lower = prompt.lower()
+
+        intent = {
+            'tone': 'professional',
+            'density': 'moderate',
+            'formality': 'formal'
+        }
+
+        # Tone detection
+        if any(word in prompt_lower for word in ['professional', 'corporate', 'business', 'executive']):
+            intent['tone'] = 'professional'
+        elif any(word in prompt_lower for word in ['playful', 'fun', 'creative', 'colorful']):
+            intent['tone'] = 'playful'
+        elif any(word in prompt_lower for word in ['urgent', 'critical', 'important', 'action']):
+            intent['tone'] = 'urgent'
+        elif any(word in prompt_lower for word in ['calm', 'simple', 'clean', 'minimal']):
+            intent['tone'] = 'calm'
+        elif any(word in prompt_lower for word in ['technical', 'detailed', 'complex', 'data']):
+            intent['tone'] = 'technical'
+
+        # Density detection
+        if any(word in prompt_lower for word in ['minimal', 'simple', 'clean', 'sparse']):
+            intent['density'] = 'minimal'
+        elif any(word in prompt_lower for word in ['detailed', 'comprehensive', 'full', 'rich']):
+            intent['density'] = 'dense'
+        else:
+            intent['density'] = 'moderate'
+
+        # Formality detection
+        if any(word in prompt_lower for word in ['formal', 'professional', 'corporate', 'official']):
+            intent['formality'] = 'formal'
+        elif any(word in prompt_lower for word in ['casual', 'informal', 'friendly', 'relaxed']):
+            intent['formality'] = 'casual'
+
+        return intent
 
 
 # Singleton instance for convenience

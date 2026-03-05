@@ -186,3 +186,88 @@ export {
   TYPOGRAPHY_STYLES,
   type TypographyStyle,
 } from './typography-polish.js';
+
+// Composite Shape Helpers
+
+export {
+  // Individual builders
+  buildBadge,
+  buildLabeledShape,
+  buildArrowConnector,
+  buildCard,
+  buildStepIndicator,
+  buildCustomPolygon,
+  // Smart router (returns CompositeResult)
+  buildShape,
+  detectShapeTier,
+  detectCompositeType,
+  canUseBuiltIn,
+  requiresComposite,
+  requiresCustomGeometry,
+  // Composite utilities
+  unwrapComposite,
+  moveComposite,
+  scaleComposite,
+  compositesOverlap,
+  findCompositeElements,
+  isPartOfComposite,
+  getCompositeId,
+  cloneComposite,
+  calculateBounds,
+  // ID management
+  resetIdCounter,
+  resetCompositeIdCounter,
+  // Presets
+  COMPOSITE_PRESETS,
+  // Types - configs
+  type BaseCompositeConfig,
+  type BadgeConfig,
+  type LabeledShapeConfig,
+  type ArrowConnectorConfig,
+  type CardConfig,
+  type StepIndicatorConfig,
+  type PolygonConfig,
+  type SmartShapeConfig,
+  // Types - composite result
+  type CompositeResult,
+  type CompositeBounds,
+  type CompositeType,
+  type ShapeTier,
+} from './composite-shapes.js';
+
+// Shape Registry & Matching
+
+export {
+  // Registry class
+  ShapeRegistry,
+  getShapeRegistry,
+  // Fingerprint utilities
+  createFingerprint,
+  detectCategory,
+  exportRegistryToJson,
+  // Types
+  type ShapeFingerprint,
+  type ShapeCategory,
+  type RegisteredShape,
+  type RegisteredTemplate,
+  type TemplateCategory,
+  type RegisteredTemplateStyle,
+  type ShapeMatchResult,
+} from './shape-registry.js';
+
+export {
+  // Matcher class
+  ShapeMatcher,
+  getShapeMatcher,
+  // Convenience functions
+  identifyShape,
+  identifyShapes,
+  quickMatchShape,
+  // Integration helpers
+  buildFromExtracted,
+  analyzeForBuilding,
+  // Types
+  type ExtractedShapeData,
+  type ShapeIdentification,
+  type BatchIdentificationResult,
+} from './shape-matcher.js';

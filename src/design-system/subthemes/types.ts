@@ -183,7 +183,7 @@ export interface GradientTheme {
 }
 
 /**
- * Complete subtheme definition
+ * Complete theme definition
  */
 export interface Subtheme {
   id: string;
@@ -192,6 +192,9 @@ export interface Subtheme {
   theme: string;
   persona: Persona;
   description: string;
+
+  /** Keywords for auto-selection from prompt content */
+  keywords?: string[];
 
   palette: SubthemePalette;
   typography: TypographyConfig;
@@ -202,7 +205,7 @@ export interface Subtheme {
   backgrounds: BackgroundConfig;
   gradients: GradientTheme;
 
-  // Persona-specific density
+  // Layout density
   density: 'spacious' | 'comfortable' | 'compact';
   margin: number;
 }

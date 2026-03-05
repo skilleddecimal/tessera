@@ -211,6 +211,98 @@ class ColorThemeInfo:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Text Zone Data Model
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class TextZone:
+    """
+    Represents an area on a slide where text can be safely placed.
+
+    Text zones are extracted from uploaded templates and used to intelligently
+    place additional textual content without overlapping infographic shapes.
+    """
+    zone_id: str                              # Unique identifier
+    zone_type: str = "freeform"               # 'title', 'subtitle', 'label', 'description', 'freeform'
+
+    # Absolute bounds (in inches)
+    x: float = 0.0
+    y: float = 0.0
+    width: float = 1.0
+    height: float = 0.5
+
+    # Relative bounds (0-1 normalized to slide dimensions)
+    rel_x: float = 0.0
+    rel_y: float = 0.0
+    rel_width: float = 0.1
+    rel_height: float = 0.05
+
+    # Association with infographic elements
+    stage_index: Optional[int] = None         # Which stage this zone belongs to (0-indexed), None for global
+    shape_id: Optional[str] = None            # Associated shape ID (for labels near shapes)
+
+    # Content constraints
+    max_chars: int = 100                      # Maximum characters that fit
+    min_font_size: int = 10                   # Minimum font size (points)
+    max_font_size: int = 24                   # Maximum font size (points)
+    alignment: str = "left"                   # 'left', 'center', 'right'
+
+    # Styling (learned from template)
+    font_family: Optional[str] = None         # e.g., 'Arial', 'Calibri'
+    font_color: Optional[str] = None          # Hex color (#RRGGBB)
+    font_weight: Optional[str] = None         # 'normal', 'bold'
+
+    # Original text content (for reference)
+    original_text: str = ""                   # Text that was in this zone in the template
+
+    # Metadata
+    priority: int = 5                         # Higher = more important to fill (1-10)
+    source: str = "learned"                   # 'learned' (from textbox) or 'detected' (from empty space)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary for database storage."""
+        return {
+            'zone_id': self.zone_id,
+            'zone_type': self.zone_type,
+            'x': self.x,
+            'y': self.y,
+            'width': self.width,
+            'height': self.height,
+            'rel_x': self.rel_x,
+            'rel_y': self.rel_y,
+            'rel_width': self.rel_width,
+            'rel_height': self.rel_height,
+            'stage_index': self.stage_index,
+            'shape_id': self.shape_id,
+            'max_chars': self.max_chars,
+            'min_font_size': self.min_font_size,
+            'max_font_size': self.max_font_size,
+            'alignment': self.alignment,
+            'font_family': self.font_family,
+            'font_color': self.font_color,
+            'font_weight': self.font_weight,
+            'original_text': self.original_text,
+            'priority': self.priority,
+            'source': self.source,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> 'TextZone':
+        """Create TextZone from dictionary."""
+        valid_fields = {k for k in cls.__dataclass_fields__.keys()}
+        filtered_data = {k: v for k, v in data.items() if k in valid_fields}
+        return cls(**filtered_data)
+
+    def get_bounds(self) -> Dict[str, float]:
+        """Get absolute bounds as dictionary."""
+        return {'x': self.x, 'y': self.y, 'width': self.width, 'height': self.height}
+
+    def get_relative_bounds(self) -> Dict[str, float]:
+        """Get relative bounds as dictionary."""
+        return {'x': self.rel_x, 'y': self.rel_y, 'width': self.rel_width, 'height': self.rel_height}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Shape Data Types System
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -627,6 +719,8 @@ class ExtractedShapeExtended:
     line_color: str = ""
     line_width: float = 0.0
     rotation: float = 0.0
+    flip_h: bool = False                  # Horizontal flip
+    flip_v: bool = False                  # Vertical flip
     auto_shape_type: str = ""
     opacity: float = 1.0
     children: list = field(default_factory=list)
@@ -1203,9 +1297,39 @@ def extract_color(color_obj) -> str:
     """Safely extract hex color string from a pptx color object."""
     try:
         if color_obj and color_obj.type is not None:
-            rgb = color_obj.rgb
-            if rgb:
-                return str(rgb).upper()
+            # Try direct RGB first
+            try:
+                rgb = color_obj.rgb
+                if rgb:
+                    return str(rgb).upper()
+            except (AttributeError, TypeError, ValueError):
+                pass
+
+            # Try theme color - map common theme colors to reasonable defaults
+            try:
+                from pptx.enum.dml import MSO_THEME_COLOR
+                theme = color_obj.theme_color
+                if theme is not None:
+                    # Map theme colors to reasonable RGB defaults
+                    theme_defaults = {
+                        MSO_THEME_COLOR.ACCENT_1: "4472C4",  # Blue
+                        MSO_THEME_COLOR.ACCENT_2: "ED7D31",  # Orange
+                        MSO_THEME_COLOR.ACCENT_3: "A5A5A5",  # Gray
+                        MSO_THEME_COLOR.ACCENT_4: "FFC000",  # Gold
+                        MSO_THEME_COLOR.ACCENT_5: "5B9BD5",  # Light blue
+                        MSO_THEME_COLOR.ACCENT_6: "70AD47",  # Green
+                        MSO_THEME_COLOR.DARK_1: "000000",    # Black
+                        MSO_THEME_COLOR.DARK_2: "44546A",    # Dark gray-blue
+                        MSO_THEME_COLOR.LIGHT_1: "FFFFFF",   # White
+                        MSO_THEME_COLOR.LIGHT_2: "E7E6E6",   # Light gray
+                        MSO_THEME_COLOR.BACKGROUND_1: "FFFFFF",
+                        MSO_THEME_COLOR.BACKGROUND_2: "E7E6E6",
+                        MSO_THEME_COLOR.TEXT_1: "000000",
+                        MSO_THEME_COLOR.TEXT_2: "44546A",
+                    }
+                    return theme_defaults.get(theme, "808080")  # Default gray
+            except (AttributeError, ImportError):
+                pass
     except (AttributeError, TypeError, ValueError):
         pass
     return ""
@@ -1898,6 +2022,72 @@ def compute_geometry_hash(shape_data: dict) -> str:
     return hashlib.md5(hash_str.encode()).hexdigest()[:12]
 
 
+def extract_flip(shape) -> tuple:
+    """Extract horizontal and vertical flip from shape transform.
+
+    Returns:
+        (flip_h, flip_v) tuple of booleans
+    """
+    try:
+        xml = shape._element.xml
+        # Look for <a:xfrm flipH="1" flipV="1">
+        flip_h = 'flipH="1"' in xml
+        flip_v = 'flipV="1"' in xml
+        return (flip_h, flip_v)
+    except Exception:
+        return (False, False)
+
+
+def extract_opacity(shape) -> float:
+    """Extract shape opacity/transparency.
+
+    PowerPoint stores opacity in multiple places:
+    - Fill alpha (solidFill/gradFill alpha)
+    - Shape-level alpha in spPr
+    - blipFill for images
+
+    Returns:
+        Opacity value from 0.0 (fully transparent) to 1.0 (fully opaque)
+    """
+    opacity = 1.0
+
+    try:
+        xml = shape._element.xml
+
+        # Check for fill alpha in solidFill
+        # Format: <a:alpha val="50000"/> means 50% opacity
+        import re
+
+        # Shape-level alpha (overall transparency)
+        # <a:outerShdw ... > <a:srgbClr><a:alpha val="50000"/></a:srgbClr>
+        # Or in the fill: <a:solidFill><a:srgbClr val="..."><a:alpha val="..."/></a:srgbClr></a:solidFill>
+
+        # Look for alpha in the fill
+        fill_alpha_match = re.search(r'<a:solidFill>.*?<a:alpha\s+val="(\d+)"', xml, re.DOTALL)
+        if fill_alpha_match:
+            alpha_val = int(fill_alpha_match.group(1))
+            opacity = alpha_val / 100000.0  # PowerPoint uses 0-100000 scale
+
+        # Also check for alpha in srgbClr directly
+        if opacity == 1.0:
+            srgb_alpha_match = re.search(r'<a:srgbClr[^>]*>.*?<a:alpha\s+val="(\d+)"', xml, re.DOTALL)
+            if srgb_alpha_match:
+                alpha_val = int(srgb_alpha_match.group(1))
+                opacity = alpha_val / 100000.0
+
+        # Check for schemeClr alpha
+        if opacity == 1.0:
+            scheme_alpha_match = re.search(r'<a:schemeClr[^>]*>.*?<a:alpha\s+val="(\d+)"', xml, re.DOTALL)
+            if scheme_alpha_match:
+                alpha_val = int(scheme_alpha_match.group(1))
+                opacity = alpha_val / 100000.0
+
+    except Exception:
+        pass
+
+    return opacity
+
+
 def check_has_adjustments(shape) -> bool:
     """Check if shape has custom adjustment handles."""
     try:
@@ -1997,6 +2187,12 @@ def extract_shape_extended(shape) -> ExtractedShapeExtended:
     es.typography = extract_typography(shape)
     es.effects = extract_effects(shape)
     es.border = extract_border_style(shape)
+
+    # Extract opacity/transparency
+    es.opacity = extract_opacity(shape)
+
+    # Extract flip transforms
+    es.flip_h, es.flip_v = extract_flip(shape)
 
     # Auto-detect shape applicability for template compatibility
     es.applicability = detect_shape_applicability(
@@ -2316,6 +2512,9 @@ def extract_pptx_extended(pptx_path: str, slide_indices: List[int] = None) -> Li
             es.bg_color = "E8E8E8"
 
         # Extract shapes
+        # Note: Group children are extracted recursively but NOT flattened here.
+        # Flattening is handled by auto_learn_pipeline.flatten_group_shapes()
+        # which properly adjusts coordinates for nested groups.
         geometry_hashes = set()
         for shape in slide.shapes:
             extracted = extract_shape_extended(shape)
@@ -2327,12 +2526,9 @@ def extract_pptx_extended(pptx_path: str, slide_indices: List[int] = None) -> Li
                 es.custom_shape_count += 1
             es.total_shape_count += 1
 
-            # Flatten group children
-            if extracted.shape_type == "group":
+            # Count children for geometry tracking (but don't flatten here)
+            if extracted.shape_type == "group" and extracted.children:
                 for child in extracted.children:
-                    child.x += extracted.x
-                    child.y += extracted.y
-                    es.shapes.append(child)
                     if child.geometry_hash:
                         geometry_hashes.add(child.geometry_hash)
                     if child.is_custom:
@@ -2584,6 +2780,16 @@ def store_learned_shapes(
             if shape.border:
                 builder_config['border'] = shape.border.to_dict()
 
+            # Add shape-level opacity
+            if shape.opacity is not None and shape.opacity < 1.0:
+                builder_config['opacity'] = shape.opacity
+
+            # Add flip transforms
+            if shape.flip_h:
+                builder_config['flip_h'] = True
+            if shape.flip_v:
+                builder_config['flip_v'] = True
+
             # Add slide-level color theme
             if slide.color_theme:
                 builder_config['slide_color_theme'] = {
@@ -2658,6 +2864,310 @@ def match_shapes_to_registry(
             results.append(result)
 
     return results
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Text Zone Extraction
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _classify_zone_type(shape, shape_bounds: List[Dict], slide_width: float, slide_height: float) -> str:
+    """
+    Classify a textbox as a zone type based on its position and content.
+
+    Args:
+        shape: The PPTX shape object
+        shape_bounds: List of bounding boxes for infographic shapes
+        slide_width: Slide width in inches
+        slide_height: Slide height in inches
+
+    Returns:
+        Zone type: 'title', 'subtitle', 'label', 'description', or 'freeform'
+    """
+    x = emu_to_inches(shape.left)
+    y = emu_to_inches(shape.top)
+    w = emu_to_inches(shape.width)
+    h = emu_to_inches(shape.height)
+
+    # Get text content
+    text = ""
+    font_size = 12
+    if shape.has_text_frame:
+        text = shape.text_frame.text.strip()
+        for para in shape.text_frame.paragraphs:
+            # Check paragraph-level font size first (more reliable)
+            if para.font and para.font.size:
+                font_size = para.font.size.pt
+                break
+            # Fall back to run-level font size
+            for run in para.runs:
+                if run.font and run.font.size:
+                    font_size = run.font.size.pt
+                    break
+            if font_size != 12:  # Found a non-default size
+                break
+
+    # Relative position
+    rel_y = y / slide_height
+    rel_x = x / slide_width
+    rel_w = w / slide_width
+
+    # Title detection: top 15% of slide, large font, wide width
+    if rel_y < 0.15 and font_size >= 20 and rel_w > 0.4:
+        return 'title'
+
+    # Subtitle detection: below title area, medium-large font
+    if rel_y < 0.25 and font_size >= 14 and rel_w > 0.3:
+        return 'subtitle'
+
+    # Check if this text is near/inside a shape (label or description)
+    center_x = x + w / 2
+    center_y = y + h / 2
+
+    for sb in shape_bounds:
+        # Check if textbox center is within or very close to a shape
+        sx, sy, sw, sh = sb['x'], sb['y'], sb['w'], sb['h']
+        margin = 0.3  # 0.3 inches margin for "near"
+
+        # Inside or overlapping
+        if (sx - margin <= center_x <= sx + sw + margin and
+            sy - margin <= center_y <= sy + sh + margin):
+            # Short text = label, longer = description
+            if len(text) <= 30 and len(text.split()) <= 4:
+                return 'label'
+            else:
+                return 'description'
+
+    # Default to freeform
+    return 'freeform'
+
+
+def _find_associated_stage(zone_x: float, zone_y: float, zone_w: float, zone_h: float,
+                           stage_shapes: List[Dict]) -> Optional[int]:
+    """
+    Find which stage (if any) a text zone is associated with.
+
+    Args:
+        zone_x, zone_y, zone_w, zone_h: Zone bounds in inches
+        stage_shapes: List of stage shape bounds with 'index' key
+
+    Returns:
+        Stage index (0-based) or None if not associated with a stage
+    """
+    zone_center_x = zone_x + zone_w / 2
+    zone_center_y = zone_y + zone_h / 2
+
+    best_stage = None
+    best_distance = float('inf')
+
+    for stage in stage_shapes:
+        sx, sy, sw, sh = stage['x'], stage['y'], stage['w'], stage['h']
+        stage_center_x = sx + sw / 2
+        stage_center_y = sy + sh / 2
+
+        # Calculate distance to stage center
+        distance = ((zone_center_x - stage_center_x) ** 2 +
+                    (zone_center_y - stage_center_y) ** 2) ** 0.5
+
+        # Check if zone overlaps or is very close to stage
+        overlap_x = max(0, min(zone_x + zone_w, sx + sw) - max(zone_x, sx))
+        overlap_y = max(0, min(zone_y + zone_h, sy + sh) - max(zone_y, sy))
+
+        if overlap_x > 0 and overlap_y > 0:
+            # Zone overlaps with stage
+            if distance < best_distance:
+                best_distance = distance
+                best_stage = stage['index']
+        elif distance < 1.0:  # Within 1 inch
+            if distance < best_distance:
+                best_distance = distance
+                best_stage = stage['index']
+
+    return best_stage
+
+
+def _estimate_max_chars(width: float, height: float, font_size: float) -> int:
+    """
+    Estimate maximum characters that fit in a text zone.
+
+    Args:
+        width: Zone width in inches
+        height: Zone height in inches
+        font_size: Font size in points
+
+    Returns:
+        Estimated max characters
+    """
+    if font_size <= 0:
+        font_size = 12
+
+    # Average character width is roughly 0.5-0.6 of font height
+    # Font size in points / 72 = inches per character height
+    # Character width ~ 0.5 * character height for typical fonts
+    char_width_inches = (font_size / 72) * 0.5
+    chars_per_line = int(width / char_width_inches) if char_width_inches > 0 else 20
+
+    # Lines that fit
+    line_height_inches = (font_size / 72) * 1.2  # 1.2 line spacing
+    lines = int(height / line_height_inches) if line_height_inches > 0 else 1
+
+    return max(10, chars_per_line * lines)
+
+
+def extract_text_zones(
+    slide,
+    shapes: List[ExtractedShapeExtended],
+    slide_width: float,
+    slide_height: float,
+    stage_shapes: List[Dict] = None
+) -> List[TextZone]:
+    """
+    Extract text zones from a slide.
+
+    Text zones are areas where text can be placed without overlapping
+    infographic shapes. They are extracted from textboxes and text-containing
+    shapes in the original template.
+
+    Args:
+        slide: The PPTX slide object
+        shapes: List of extracted shapes (for calculating bounds)
+        slide_width: Slide width in inches
+        slide_height: Slide height in inches
+        stage_shapes: Optional list of stage shape bounds for association
+
+    Returns:
+        List of TextZone objects
+    """
+    zones = []
+
+    # Build shape bounds for classification (exclude textboxes)
+    shape_bounds = []
+    for s in shapes:
+        if s.shape_type != 'text_box':
+            shape_bounds.append({
+                'x': s.x, 'y': s.y, 'w': s.w, 'h': s.h,
+                'type': s.shape_type
+            })
+
+    # Process each shape on the slide
+    zone_counter = 0
+    for shape in slide.shapes:
+        # Only process shapes with text frames and actual text
+        if not shape.has_text_frame:
+            continue
+
+        text = shape.text_frame.text.strip()
+        if not text:
+            continue
+
+        # Get shape bounds
+        x = emu_to_inches(shape.left)
+        y = emu_to_inches(shape.top)
+        w = emu_to_inches(shape.width)
+        h = emu_to_inches(shape.height)
+
+        # Skip tiny shapes (likely artifacts)
+        if w < 0.2 or h < 0.1:
+            continue
+
+        # Extract font properties
+        font_family = None
+        font_color = None
+        font_weight = 'normal'
+        font_size = 12
+        alignment = 'left'
+
+        try:
+            for para in shape.text_frame.paragraphs:
+                # Get alignment
+                if para.alignment is not None:
+                    align_val = str(para.alignment).lower()
+                    if 'center' in align_val:
+                        alignment = 'center'
+                    elif 'right' in align_val:
+                        alignment = 'right'
+
+                # Check paragraph-level font properties first (more reliable)
+                if para.font:
+                    if para.font.size:
+                        font_size = para.font.size.pt
+                    if para.font.bold:
+                        font_weight = 'bold'
+                    if para.font.name:
+                        font_family = para.font.name
+
+                # Fall back to run-level font properties
+                for run in para.runs:
+                    if run.font:
+                        if run.font.name and not font_family:
+                            font_family = run.font.name
+                        if run.font.size and font_size == 12:  # Only if not already set
+                            font_size = run.font.size.pt
+                        if run.font.bold and font_weight == 'normal':
+                            font_weight = 'bold'
+                        try:
+                            fc = extract_color(run.font.color)
+                            if fc:
+                                font_color = fc
+                        except Exception:
+                            pass
+                    break  # Use first run's properties
+                break  # Use first paragraph's properties
+        except Exception:
+            pass
+
+        # Classify zone type
+        zone_type = _classify_zone_type(shape, shape_bounds, slide_width, slide_height)
+
+        # Find associated stage
+        stage_index = None
+        if stage_shapes and zone_type in ('label', 'description'):
+            stage_index = _find_associated_stage(x, y, w, h, stage_shapes)
+
+        # Determine priority based on zone type
+        priority_map = {
+            'title': 10,
+            'subtitle': 9,
+            'label': 7,
+            'description': 6,
+            'freeform': 5
+        }
+        priority = priority_map.get(zone_type, 5)
+
+        # Estimate max chars
+        max_chars = _estimate_max_chars(w, h, font_size)
+
+        # Create TextZone
+        zone = TextZone(
+            zone_id=f"zone_{zone_counter}",
+            zone_type=zone_type,
+            x=x,
+            y=y,
+            width=w,
+            height=h,
+            rel_x=x / slide_width if slide_width > 0 else 0,
+            rel_y=y / slide_height if slide_height > 0 else 0,
+            rel_width=w / slide_width if slide_width > 0 else 0,
+            rel_height=h / slide_height if slide_height > 0 else 0,
+            stage_index=stage_index,
+            max_chars=max_chars,
+            min_font_size=max(8, int(font_size * 0.7)),
+            max_font_size=int(font_size),
+            alignment=alignment,
+            font_family=font_family,
+            font_color=font_color,
+            font_weight=font_weight,
+            original_text=text,
+            priority=priority,
+            source='learned'
+        )
+
+        zones.append(zone)
+        zone_counter += 1
+
+    # Sort by priority (highest first)
+    zones.sort(key=lambda z: -z.priority)
+
+    return zones
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

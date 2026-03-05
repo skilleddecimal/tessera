@@ -56,6 +56,7 @@ from layout_manager import (
     create_layout_manager_for_template,
     get_template_capacity,
 )
+from design_language_extractor import DesignLanguageExtractor, DesignLanguage
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -85,6 +86,9 @@ class DetectedComponent:
 
     # Visual effects config (gradients, shadows, etc.)
     builder_config: Dict[str, Any] = field(default_factory=dict)
+
+    # Auto shape type (for built-in shapes like TRAPEZOID, CHEVRON, etc.)
+    auto_shape_type: str = ""
 
 
 @dataclass
@@ -1001,6 +1005,58 @@ class TemplateTypeDetector:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Group Shape Flattening
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def flatten_group_shapes(shapes: List[ExtractedShapeExtended], depth: int = 0) -> List[ExtractedShapeExtended]:
+    """
+    Recursively flatten group shapes to extract all nested children.
+
+    Groups in PowerPoint can contain freeforms, auto shapes, text boxes, and other groups.
+    This function unpacks all nested shapes so they can be processed by component identification.
+
+    Note: Child shapes extracted by enhanced_extraction already have absolute coordinates
+    (group position has been added during extraction), so we don't need to adjust positions.
+
+    Args:
+        shapes: List of ExtractedShapeExtended objects (may include groups)
+        depth: Current recursion depth (for logging)
+
+    Returns:
+        Flattened list with all shapes including those extracted from groups
+    """
+    flattened = []
+    groups_found = 0
+    children_extracted = 0
+
+    for shape in shapes:
+        if shape.shape_type == 'group' and hasattr(shape, 'children') and shape.children:
+            groups_found += 1
+            # Recursively flatten children of this group
+            # Children already have absolute coordinates from extraction
+            group_children = flatten_group_shapes(shape.children, depth + 1)
+            children_extracted += len(group_children)
+
+            # Mark children as extracted from group for debugging
+            for child in group_children:
+                if not hasattr(child, 'group_id') or not child.group_id:
+                    child.group_id = f"group_{id(shape)}"
+
+            flattened.extend(group_children)
+
+            # Also keep the group itself (might contain useful text)
+            if shape.text or (hasattr(shape, 'has_text_frame') and shape.has_text_frame):
+                flattened.append(shape)
+        else:
+            flattened.append(shape)
+
+    if depth == 0 and groups_found > 0:
+        print(f"        [GroupFlattener] Unpacked {groups_found} groups, extracted {children_extracted} child shapes")
+
+    return flattened
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Component Identifier
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -1015,11 +1071,14 @@ class ComponentIdentifier:
         """Identify components and their roles."""
         components = []
 
-        # Separate shapes by type
-        freeforms = [s for s in shapes if s.shape_type == 'freeform']
-        text_boxes = [s for s in shapes if s.shape_type == 'text_box']
-        auto_shapes = [s for s in shapes if s.shape_type == 'auto_shape']
-        pictures = [s for s in shapes if s.shape_type == 'picture']
+        # Flatten group shapes to extract nested children
+        flattened_shapes = flatten_group_shapes(shapes)
+
+        # Separate shapes by type (from flattened list)
+        freeforms = [s for s in flattened_shapes if s.shape_type == 'freeform']
+        text_boxes = [s for s in flattened_shapes if s.shape_type == 'text_box']
+        auto_shapes = [s for s in flattened_shapes if s.shape_type == 'auto_shape']
+        pictures = [s for s in flattened_shapes if s.shape_type == 'picture']
 
         # Route to appropriate identifier based on template type
         if template_type in ('funnel', 'pyramid'):
@@ -1089,7 +1148,9 @@ class ComponentIdentifier:
         """Identify funnel/pyramid components."""
         components = []
 
-        stage_shapes = self._identify_funnel_stages(freeforms)
+        # Look for funnel stages in both freeforms AND auto_shapes
+        # (hollow funnels often use auto_shapes like TRAPEZOID)
+        stage_shapes = self._identify_funnel_stages(freeforms, auto_shapes)
         components.extend(stage_shapes)
 
         stage_labels = self._match_labels_to_stages(text_boxes, stage_shapes)
@@ -1099,7 +1160,11 @@ class ComponentIdentifier:
         if title:
             components.append(title)
 
-        icons = self._identify_icons(auto_shapes, stage_shapes)
+        # Only pass auto_shapes that weren't identified as stages to icon detection
+        stage_positions = {(c.position, c.size) for c in stage_shapes}
+        remaining_auto_shapes = [s for s in auto_shapes
+                                  if ((s.x, s.y), (s.w, s.h)) not in stage_positions]
+        icons = self._identify_icons(remaining_auto_shapes, stage_shapes)
         components.extend(icons)
 
         return components
@@ -1884,14 +1949,23 @@ class ComponentIdentifier:
 
         return components
 
-    def _identify_funnel_stages(self, freeforms: List[ExtractedShapeExtended]) -> List[DetectedComponent]:
-        """Identify stage shapes in a funnel."""
-        # Filter to find actual funnel bar shapes:
-        # - Must be reasonably sized (not tiny icons)
-        # - Must be wider than tall (horizontal bars)
-        # - Points should not be all zeros/degenerate
+    def _identify_funnel_stages(self, freeforms: List[ExtractedShapeExtended],
+                                 auto_shapes: List[ExtractedShapeExtended] = None) -> List[DetectedComponent]:
+        """Identify stage shapes in a funnel.
+
+        Looks for funnel bars in both freeforms (custom shapes) and auto_shapes
+        (built-in shapes like TRAPEZOID, PARALLELOGRAM, CHEVRON, etc.)
+        """
+        # Funnel-compatible auto shape types
+        FUNNEL_AUTO_SHAPES = {
+            'TRAPEZOID', 'PARALLELOGRAM', 'CHEVRON', 'PENTAGON',
+            'NOTCHED_RIGHT_ARROW', 'RIGHT_ARROW', 'RECTANGLE',
+            'ROUNDED_RECTANGLE', 'FLOWCHART_PROCESS',
+        }
 
         funnel_shapes = []
+
+        # Check freeforms (custom shapes)
         for s in freeforms:
             # Skip tiny shapes (likely icons)
             if s.w < 0.5 or s.h < 0.1:
@@ -1901,28 +1975,105 @@ class ComponentIdentifier:
             if s.w < s.h * 1.5:
                 continue
 
-            # Check for degenerate points (all near zero)
-            if s.path_points:
-                max_x = max(p[0] for p in s.path_points)
-                max_y = max(p[1] for p in s.path_points)
-                if max_x < 0.1 and max_y < 0.1:
-                    continue  # Degenerate points
+            # Note: We don't check for "degenerate points" here because freeforms
+            # from groups often have path_points in normalized (0-1) coordinates.
+            # The shape's actual size (w, h) is what matters for funnel detection.
 
             funnel_shapes.append(s)
 
+        # Check auto_shapes for funnel-like shapes
+        if auto_shapes:
+            for s in auto_shapes:
+                # Skip tiny shapes
+                if s.w < 0.5 or s.h < 0.1:
+                    continue
+
+                # Auto shapes must be wider than tall for funnel bars
+                if s.w < s.h * 1.2:
+                    continue
+
+                # Skip full-width decorative bars (span > 90% of slide width, very flat)
+                # These are typically bottom decorations, not funnel stages
+                if s.w > 12.0 and s.h < 0.3:
+                    continue
+
+                # Check if it's a funnel-compatible shape type
+                auto_type = getattr(s, 'auto_shape_type', '') or ''
+                auto_type_upper = auto_type.upper().replace('MSO_AUTO_SHAPE_TYPE.', '')
+
+                is_funnel_shape = any(ftype in auto_type_upper for ftype in FUNNEL_AUTO_SHAPES)
+
+                # Also accept shapes with no/unknown type if they look like bars
+                if is_funnel_shape or (s.w > 2.0 and s.w > s.h * 2):
+                    funnel_shapes.append(s)
+
         # Sort by y position (top to bottom for vertical funnel)
         sorted_shapes = sorted(funnel_shapes, key=lambda s: s.y)
+
+        # Deduplicate overlapping shapes - keep only one per "layer"
+        # Complex templates like hollow funnels have multiple overlapping freeforms per layer
+        # Strategy: Group by TOP-Y position (shapes starting at similar Y are in same layer)
+        # Use width as secondary grouping since funnel layers have distinct widths
+
+        # Cluster shapes by their (top_y, width) with tolerances
+        clusters = []  # List of (representative_shape, member_shapes)
+
+        for s in sorted_shapes:
+            found_cluster = False
+
+            for i, (rep, members) in enumerate(clusters):
+                # Check if this shape belongs to same cluster
+                # Same layer if: similar top Y AND similar width
+                y_diff = abs(s.y - rep.y)
+                w_diff = abs(s.w - rep.w)
+
+                # Shapes in same layer typically start within 0.8 inches of each other
+                # and have similar widths (within 0.5 inches)
+                if y_diff < 0.8 and w_diff < 0.5:
+                    members.append(s)
+                    # Update representative if this shape is larger
+                    if s.w * s.h > rep.w * rep.h:
+                        clusters[i] = (s, members)
+                    found_cluster = True
+                    break
+
+            if not found_cluster:
+                clusters.append((s, [s]))
+
+        # Extract just the representative from each cluster
+        deduplicated = [rep for rep, _ in clusters]
+
+        # Re-sort by y position
+        sorted_shapes = sorted(deduplicated, key=lambda s: s.y)
 
         components = []
         for i, s in enumerate(sorted_shapes):
             # Build builder_config from shape's visual effects
             builder_config = {}
+
+            # Fill colors and gradients
+            if hasattr(s, 'fill_color') and s.fill_color:
+                builder_config['fill_color'] = s.fill_color
+            if hasattr(s, 'fill_gradient') and s.fill_gradient:
+                builder_config['fill_gradient'] = s.fill_gradient
+
+            # Gradient info (detailed)
             if hasattr(s, 'gradient_info') and s.gradient_info:
                 builder_config['gradient'] = s.gradient_info.to_dict()
+
+            # Shape effects (shadow, glow, etc.)
             if hasattr(s, 'effects') and s.effects:
                 builder_config['effects'] = s.effects.to_dict()
+
+            # Opacity/transparency
             if hasattr(s, 'opacity') and s.opacity is not None and s.opacity < 1.0:
                 builder_config['opacity'] = s.opacity
+
+            # Border/line style
+            if hasattr(s, 'border') and s.border:
+                builder_config['border'] = s.border.to_dict()
+
+            # Flip transforms
             if hasattr(s, 'flip_h') and s.flip_h:
                 builder_config['flip_h'] = True
             if hasattr(s, 'flip_v') and s.flip_v:
@@ -1930,16 +2081,17 @@ class ComponentIdentifier:
 
             comp = DetectedComponent(
                 role='stage_shape',
-                shape_type='freeform',
+                shape_type=s.shape_type,  # Preserve actual type (freeform or auto_shape)
                 position=(s.x, s.y),
                 size=(s.w, s.h),
                 fill_color=s.fill_color,
                 fill_gradient=s.fill_gradient if hasattr(s, 'fill_gradient') else [],
                 stage_index=i,
-                geometry_hash=s.geometry_hash,
-                svg_path=s.svg_path,
-                points=s.path_points,
+                geometry_hash=getattr(s, 'geometry_hash', ''),
+                svg_path=getattr(s, 'svg_path', ''),
+                points=getattr(s, 'path_points', []),
                 builder_config=builder_config,
+                auto_shape_type=getattr(s, 'auto_shape_type', ''),  # Store auto shape type
             )
             components.append(comp)
 
@@ -2129,8 +2281,15 @@ class LayoutRuleExtractor:
         # Calculate width progression (for funnels)
         widths = [s.size[0] for s in stages]
         if len(widths) >= 2 and widths[0] > 0:
-            # Calculate average width change ratio
-            ratios = [widths[i+1] / widths[i] for i in range(len(widths)-1) if widths[i] > 0]
+            # Calculate average width change ratio, excluding extreme outliers
+            # (e.g., decorative bars that span full slide width)
+            ratios = []
+            for i in range(len(widths)-1):
+                if widths[i] > 0:
+                    ratio = widths[i+1] / widths[i]
+                    # Exclude extreme ratios (> 2 or < 0.3) as they indicate decorative elements
+                    if 0.3 < ratio < 2.0:
+                        ratios.append(ratio)
             width_progression = sum(ratios) / len(ratios) if ratios else 1.0
         else:
             width_progression = 1.0
@@ -2510,9 +2669,35 @@ class TemplateGenerator:
             source_shape = stage_shapes[shape_idx]
 
             if base_shape.points:
-                scale_x = adjusted_size[0] / base_shape.size[0] if base_shape.size[0] > 0 else 1
-                scale_y_pts = adjusted_size[1] / base_shape.size[1] if base_shape.size[1] > 0 else 1
-                scaled_points = [[p[0] * scale_x, p[1] * scale_y_pts] for p in base_shape.points]
+                # Points may be in local coordinate system (especially for group children)
+                # Need to find the point bounding box and scale to fill the target size
+                points = base_shape.points
+
+                if points:
+                    min_px = min(p[0] for p in points)
+                    min_py = min(p[1] for p in points)
+                    max_px = max(p[0] for p in points)
+                    max_py = max(p[1] for p in points)
+
+                    point_width = max_px - min_px
+                    point_height = max_py - min_py
+
+                    # If points are in a tiny coordinate system (< 0.1 inches span),
+                    # scale them to fill the target shape size
+                    if point_width > 0 and point_height > 0:
+                        if point_width < 0.1 or point_height < 0.1:
+                            # Points are normalized/tiny - scale to fill target size
+                            scale_x = adjusted_size[0] / point_width
+                            scale_y_pts = adjusted_size[1] / point_height
+                        else:
+                            # Points are in actual inches - scale proportionally
+                            scale_x = adjusted_size[0] / base_shape.size[0] if base_shape.size[0] > 0 else 1
+                            scale_y_pts = adjusted_size[1] / base_shape.size[1] if base_shape.size[1] > 0 else 1
+
+                        # Normalize to origin first, then scale
+                        scaled_points = [[(p[0] - min_px) * scale_x, (p[1] - min_py) * scale_y_pts] for p in points]
+                    else:
+                        scaled_points = points
 
                 color = stage_colors[i] if i < len(stage_colors) else stage_colors[-1]
                 new_shape = create_freeform_from_points(slide, scaled_points,
@@ -3742,7 +3927,7 @@ class AutoLearnPipeline:
     Fully automated pipeline for learning templates from PPTX files.
     """
 
-    def __init__(self, db: ShapeDB = None):
+    def __init__(self, db: ShapeDB = None, load_from_db: bool = True):
         self.db = db or get_db()
         self.type_detector = TemplateTypeDetector()
         self.component_identifier = ComponentIdentifier()
@@ -3752,12 +3937,123 @@ class AutoLearnPipeline:
         # Storage for learned templates
         self.templates: Dict[str, LearnedTemplate] = {}
 
+        # Load existing templates from database
+        if load_from_db:
+            self._load_templates_from_db()
+
+    def _load_templates_from_db(self):
+        """Load all learned templates from the database."""
+        if not self.db:
+            return
+
+        conn = self.db._get_conn()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT template_id, template_type, config_json, source_pptx,
+                       source_slide, confidence_score, stage_count, orientation
+                FROM template_configs
+                ORDER BY confidence_score DESC
+            """)
+
+            for row in cursor.fetchall():
+                try:
+                    config = json.loads(row['config_json'])
+                    template = self._reconstruct_template(config)
+                    if template:
+                        self.templates[template.name] = template
+                except Exception as e:
+                    print(f"[AutoLearnPipeline] Failed to load template {row['template_id']}: {e}")
+
+            if self.templates:
+                print(f"[AutoLearnPipeline] Loaded {len(self.templates)} templates from database")
+
+        except Exception as e:
+            print(f"[AutoLearnPipeline] Database query failed: {e}")
+        finally:
+            conn.close()
+
+    def _reconstruct_template(self, config: Dict[str, Any]) -> Optional[LearnedTemplate]:
+        """Reconstruct a LearnedTemplate from JSON config."""
+        try:
+            # Reconstruct components
+            components = []
+            for c in config.get('components', []):
+                components.append(DetectedComponent(
+                    role=c.get('role', ''),
+                    shape_type=c.get('shape_type', ''),
+                    position=tuple(c.get('position', (0, 0))),
+                    size=tuple(c.get('size', (1, 1))),
+                    text=c.get('text', ''),
+                    fill_color=c.get('fill_color', ''),
+                    fill_gradient=c.get('fill_gradient', []),
+                    stage_index=c.get('stage_index', -1),
+                    geometry_hash=c.get('geometry_hash', ''),
+                    svg_path=c.get('svg_path', ''),
+                    points=c.get('points', []),
+                    max_chars_per_line=c.get('max_chars_per_line', -1),
+                    max_lines=c.get('max_lines', -1),
+                    font_size_pt=c.get('font_size_pt', 12.0),
+                    font_family=c.get('font_family', 'Arial'),
+                    builder_config=c.get('builder_config', {}),
+                ))
+
+            # Reconstruct layout rules
+            layout_rules = None
+            lr = config.get('layout_rules')
+            if lr:
+                layout_rules = LayoutRules(
+                    stage_count=lr.get('stage_count', 0),
+                    orientation=lr.get('orientation', 'vertical'),
+                    stage_spacing_x=lr.get('stage_spacing_x', 0.0),
+                    stage_spacing_y=lr.get('stage_spacing_y', 0.0),
+                    width_progression=lr.get('width_progression', 1.0),
+                    height_progression=lr.get('height_progression', 1.0),
+                    start_x=lr.get('start_x', 0.0),
+                    start_y=lr.get('start_y', 0.0),
+                    alignment=lr.get('alignment', 'center'),
+                    color_palette=lr.get('color_palette', []),
+                    color_progression=lr.get('color_progression', 'fixed'),
+                    label_position=lr.get('label_position', 'right'),
+                    label_offset_x=lr.get('label_offset_x', 0.0),
+                    label_offset_y=lr.get('label_offset_y', 0.0)
+                )
+
+            template = LearnedTemplate(
+                id=config.get('id', ''),
+                name=config.get('name', ''),
+                template_type=config.get('template_type', ''),
+                confidence=config.get('confidence', 0.0),
+                components=components,
+                layout_rules=layout_rules,
+                source_pptx=config.get('source_pptx', ''),
+                source_slide=config.get('source_slide', 1),
+                learned_at=config.get('learned_at', '')
+            )
+
+            # Generate shape-specific constraints from component geometry
+            if components and layout_rules:
+                try:
+                    layout_rules.shape_constraints = build_template_constraints(
+                        components,
+                        template.id,
+                        template.template_type
+                    )
+                except Exception as e:
+                    print(f"[AutoLearnPipeline] Could not build shape constraints: {e}")
+
+            return template
+        except Exception as e:
+            print(f"[AutoLearnPipeline] Reconstruction error: {e}")
+            return None
+
     def learn_from_pptx(
         self,
         pptx_path: str,
         template_name: str = None,
         slide_index: int = 1,
-        template_type_override: str = None
+        template_type_override: str = None,
+        delete_source: bool = False
     ) -> LearnedTemplate:
         """
         Learn a template from a PPTX file.
@@ -3767,6 +4063,7 @@ class AutoLearnPipeline:
             template_name: Optional name for the template
             slide_index: Which slide to learn from (1-indexed)
             template_type_override: If provided, use this type instead of auto-detection
+            delete_source: If True, delete the source file after successful learning
 
         Returns:
             LearnedTemplate object
@@ -3774,7 +4071,7 @@ class AutoLearnPipeline:
         print(f"Learning from: {pptx_path}")
 
         # Step 1: Extract shapes
-        print("  [1/7] Extracting shapes...")
+        print("  [1/8] Extracting shapes...")
         slides = extract_pptx_extended(pptx_path, [slide_index])
         if not slides:
             raise ValueError(f"No slide found at index {slide_index}")
@@ -3784,7 +4081,7 @@ class AutoLearnPipeline:
         print(f"        Found {len(shapes)} shapes")
 
         # Step 2: Detect template type (or use override)
-        print("  [2/7] Detecting template type...")
+        print("  [2/8] Detecting template type...")
         if template_type_override:
             template_type = template_type_override
             confidence = 1.0  # Manual selection = full confidence
@@ -3794,7 +4091,7 @@ class AutoLearnPipeline:
             print(f"        Detected: {template_type} ({confidence:.0%} confidence)")
 
         # Step 3: Identify components
-        print("  [3/7] Identifying components...")
+        print("  [3/8] Identifying components...")
         components = self.component_identifier.identify(shapes, template_type)
 
         stage_count = len([c for c in components if c.role == 'stage_shape'])
@@ -3802,7 +4099,7 @@ class AutoLearnPipeline:
         print(f"        Found {stage_count} stages, {label_count} labels")
 
         # Step 3.5: Apply semantic naming to shapes based on identified components
-        print("  [3.5/7] Applying semantic names and meta tags...")
+        print("  [3.5/8] Applying semantic names and meta tags...")
         # Map template type to category
         category_map = {
             'funnel': 'diagram', 'pyramid': 'diagram',
@@ -3826,14 +4123,14 @@ class AutoLearnPipeline:
         print(f"        Named {named_count} shapes, tagged {tagged_count} shapes")
 
         # Step 4: Extract layout rules
-        print("  [4/7] Extracting layout rules...")
+        print("  [4/8] Extracting layout rules...")
         layout_rules = self.layout_extractor.extract(components, template_type)
         print(f"        Orientation: {layout_rules.orientation}")
         print(f"        Width progression: {layout_rules.width_progression:.2f}")
         print(f"        Colors: {len(layout_rules.color_palette)}")
 
         # Step 5: Extract text zones
-        print("  [5/7] Extracting text zones...")
+        print("  [5/8] Extracting text zones...")
         # Build stage shape bounds for zone association
         stage_shapes = []
         for i, comp in enumerate([c for c in components if c.role == 'stage_shape']):
@@ -3862,8 +4159,24 @@ class AutoLearnPipeline:
             zone_counts[z.zone_type] = zone_counts.get(z.zone_type, 0) + 1
         print(f"        Found {len(text_zones)} text zones: {zone_counts}")
 
+        # Step 5.5: Extract design language using Claude
+        print("  [5.5/8] Extracting design language...")
+        design_language = None
+        try:
+            extractor = DesignLanguageExtractor()
+            design_language = extractor.extract(
+                shapes=shapes,
+                components=components,
+                layout_rules=layout_rules,
+                text_zones=text_zones
+            )
+        except Exception as e:
+            print(f"        Warning: Design language extraction failed: {e}")
+            # Use fallback - will still work, just without semantic analysis
+            design_language = DesignLanguage.default()
+
         # Step 6: Store in database with semantic names
-        print("  [6/7] Storing learned data...")
+        print("  [6/8] Storing learned data...")
         store_stats = store_learned_shapes(slides, pptx_path, self.db, template_type)
         print(f"        Stored {store_stats['new_shapes']} new shapes")
 
@@ -3924,11 +4237,23 @@ class AutoLearnPipeline:
         )
 
         # Persist full template config for generation via TemplateRegistry
-        self.db.save_learned_template(template)
-        print(f"        Saved template config to database")
+        # Include design language for intent-based selection
+        design_language_dict = design_language.to_dict() if design_language else None
+        self.db.save_learned_template(template, design_language=design_language_dict)
+        print(f"        Saved template config with design language to database")
 
         print(f"\n[OK] Template '{name}' learned successfully!")
         print(f"   Ready to generate {template_type} infographics with any number of stages.")
+
+        # Clean up source file after successful learning (if requested)
+        if delete_source:
+            try:
+                source_path = Path(pptx_path)
+                if source_path.exists():
+                    source_path.unlink()
+                    print(f"   Cleaned up source file: {source_path.name}")
+            except Exception as e:
+                print(f"   Warning: Could not delete source file: {e}")
 
         return template
 

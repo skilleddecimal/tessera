@@ -1,0 +1,2372 @@
+{
+  "templateType": "funnel",
+  "generatedAt": "2026-03-04T09:53:14.961197",
+  "styles": [
+    {
+      "id": "78186a455fe6",
+      "name": "wrapped_funnel",
+      "templateType": "funnel",
+      "description": "Learned funnel template",
+      "keywords": [
+        "sales",
+        "pipeline",
+        "conversion",
+        "funnel",
+        "leads",
+        "prospects",
+        "journey"
+      ],
+      "idealStages": {
+        "min": 3,
+        "max": 8
+      },
+      "prefersPercentages": true,
+      "layout": {
+        "stageCount": 3,
+        "orientation": "vertical",
+        "stageSpacingX": 0,
+        "stageSpacingY": 0.3224,
+        "widthProgression": 0.7314536924769948,
+        "heightProgression": 1.0,
+        "startX": 11.133,
+        "startY": 4.262700000000001,
+        "alignment": "center",
+        "verticalAlignment": "top",
+        "colorPalette": [],
+        "colorProgression": "gradient",
+        "labelPosition": "left",
+        "labelOffsetX": -3.6683999999999983,
+        "labelOffsetY": -0.17680000000000096,
+        "textConstraints": {
+          "maxCharsPerLine": 25,
+          "maxLines": 2,
+          "minFontSize": 8,
+          "maxFontSize": 14
+        }
+      },
+      "components": [
+        {
+          "id": "comp_1574883771456",
+          "role": "stage_shape",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M1.402,0.040 C1.422,0.040 1.437,0.055 1.437,0.075 C1.437,0.080 1.436,0.086 1.434,0.091 L1.382,0.190 C1.374,0.206 1.361,0.217 1.345,0.223 L1.267,0.254 L1.288,0.214 L0.101,0.214 C0.088,0.214 0.076,0.207 0.070,0.195 L0.004,0.068 C-0.004,0.052 0.001,0.032 0.016,0.022 L0.050,0.000 L0.071,0.040 Z",
+          "points": [
+            [
+              1.4024,
+              0.0396
+            ],
+            [
+              1.4218,
+              0.0396
+            ],
+            [
+              1.4375,
+              0.0803
+            ],
+            [
+              1.3817,
+              0.1904
+            ],
+            [
+              1.3739,
+              0.2055
+            ],
+            [
+              1.2672,
+              0.2535
+            ],
+            [
+              1.2877,
+              0.2139
+            ],
+            [
+              0.1011,
+              0.2139
+            ],
+            [
+              0.0881,
+              0.2139
+            ],
+            [
+              0.004,
+              0.0679
+            ],
+            [
+              -0.0044,
+              0.0519
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.071,
+              0.0396
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883286144",
+          "role": "stage_shape",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M0.071,0.040 L0.050,0.000 L0.016,0.022 C0.001,0.032 -0.004,0.052 0.004,0.068 L0.070,0.195 C0.076,0.207 0.088,0.214 0.101,0.214 L0.953,0.214 L0.932,0.254 L1.010,0.223 C1.026,0.217 1.039,0.206 1.047,0.190 L1.098,0.091 C1.107,0.074 1.101,0.052 1.083,0.044 C1.078,0.041 1.073,0.040 1.067,0.040 Z",
+          "points": [
+            [
+              0.071,
+              0.0396
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.016,
+              0.0223
+            ],
+            [
+              0.0008,
+              0.0321
+            ],
+            [
+              0.0701,
+              0.1951
+            ],
+            [
+              0.0761,
+              0.2067
+            ],
+            [
+              0.9527,
+              0.2139
+            ],
+            [
+              0.9321,
+              0.2535
+            ],
+            [
+              1.0097,
+              0.2235
+            ],
+            [
+              1.0256,
+              0.2173
+            ],
+            [
+              1.0984,
+              0.0908
+            ],
+            [
+              1.1073,
+              0.0736
+            ],
+            [
+              1.0785,
+              0.041
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883533504",
+          "role": "stage_shape",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M0.763,0.091 L0.711,0.190 C0.704,0.206 0.691,0.217 0.675,0.223 L0.597,0.254 L0.605,0.238 L0.618,0.214 L0.101,0.214 C0.088,0.214 0.076,0.207 0.070,0.195 L0.004,0.068 C-0.004,0.052 0.001,0.032 0.016,0.022 L0.050,0.000 L0.071,0.040 L0.732,0.040 C0.752,0.040 0.767,0.055 0.767,0.075 C0.767,0.080 0.766,0.086 0.763,0.091 Z",
+          "points": [
+            [
+              0.7633,
+              0.0907
+            ],
+            [
+              0.7115,
+              0.1905
+            ],
+            [
+              0.7036,
+              0.2056
+            ],
+            [
+              0.597,
+              0.2535
+            ],
+            [
+              0.6051,
+              0.2378
+            ],
+            [
+              0.6175,
+              0.2139
+            ],
+            [
+              0.1011,
+              0.2139
+            ],
+            [
+              0.088,
+              0.2139
+            ],
+            [
+              0.0039,
+              0.0678
+            ],
+            [
+              -0.0044,
+              0.0518
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.071,
+              0.0396
+            ],
+            [
+              0.7322,
+              0.0396
+            ],
+            [
+              0.7516,
+              0.0396
+            ],
+            [
+              0.7673,
+              0.0802
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883195712",
+          "role": "stage_label",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "2022",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574883189696",
+          "role": "stage_label",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Your Text Here",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574883598912",
+          "role": "stage_label",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Lorem ipsum  dolor  sit  amet ,  consectetur .",
+          "fontFamily": "Manrope"
+        },
+        {
+          "id": "comp_1574883245952",
+          "role": "title",
+          "stageIndex": -1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Funnel Infographic",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574883776448",
+          "role": "icon",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883383168",
+          "role": "icon",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883700992",
+          "role": "icon",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        }
+      ],
+      "sourceInfo": {
+        "pptx": "D:\\Infotrain\\infographai\\learning\\uploads\\20260303_220127_funnel_upload.pptx",
+        "slide": 1,
+        "learnedAt": "2026-03-03T22:01:29.975893",
+        "confidence": 1.0
+      },
+      "funnelLayout": {
+        "direction": "top_to_bottom",
+        "narrowingFactor": 0.7314536924769948,
+        "gapBetweenStages": 0.3224,
+        "showPercentages": false,
+        "showLabels": true,
+        "labelInside": false
+      }
+    },
+    {
+      "id": "aafe1ff0146e",
+      "name": "funnel_learned",
+      "templateType": "funnel",
+      "description": "Learned funnel template",
+      "keywords": [
+        "sales",
+        "pipeline",
+        "conversion",
+        "funnel",
+        "leads",
+        "prospects",
+        "journey"
+      ],
+      "idealStages": {
+        "min": 3,
+        "max": 8
+      },
+      "prefersPercentages": true,
+      "layout": {
+        "stageCount": 3,
+        "orientation": "vertical",
+        "stageSpacingX": 0,
+        "stageSpacingY": 0.2923,
+        "widthProgression": 0.7337187492474804,
+        "heightProgression": 1.0,
+        "startX": 3.6314,
+        "startY": 4.0178,
+        "alignment": "center",
+        "verticalAlignment": "top",
+        "colorPalette": [],
+        "colorProgression": "gradient",
+        "labelPosition": "right",
+        "labelOffsetX": 0.5,
+        "labelOffsetY": 0,
+        "textConstraints": {
+          "maxCharsPerLine": 25,
+          "maxLines": 2,
+          "minFontSize": 8,
+          "maxFontSize": 14
+        }
+      },
+      "components": [
+        {
+          "id": "comp_1574879844352",
+          "role": "stage_shape",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M1.309,0.046 L1.247,0.166 C1.242,0.176 1.231,0.183 1.219,0.183 L0.094,0.183 C0.082,0.183 0.071,0.176 0.066,0.166 L0.004,0.046 C-0.004,0.031 0.002,0.012 0.017,0.004 C0.021,0.001 0.026,0.000 0.032,0.000 L1.281,0.000 C1.299,0.000 1.313,0.014 1.313,0.032 C1.313,0.037 1.312,0.042 1.309,0.046 Z",
+          "points": [
+            [
+              1.3093,
+              0.0461
+            ],
+            [
+              1.247,
+              0.166
+            ],
+            [
+              1.2416,
+              0.1764
+            ],
+            [
+              0.0939,
+              0.183
+            ],
+            [
+              0.0821,
+              0.183
+            ],
+            [
+              0.0036,
+              0.0461
+            ],
+            [
+              -0.0045,
+              0.0306
+            ],
+            [
+              0.0215,
+              0.0012
+            ],
+            [
+              1.2814,
+              0.0
+            ],
+            [
+              1.2988,
+              0.0
+            ],
+            [
+              1.3129,
+              0.0366
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883143232",
+          "role": "stage_shape",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M0.978,0.000 C0.995,0.000 1.009,0.014 1.009,0.032 C1.009,0.037 1.008,0.042 1.005,0.046 L1.005,0.046 L0.943,0.166 C0.938,0.176 0.927,0.183 0.915,0.183 L0.094,0.183 C0.082,0.183 0.071,0.176 0.066,0.166 L0.004,0.046 L0.004,0.046 C-0.004,0.031 0.002,0.012 0.017,0.004 C0.021,0.001 0.026,0.000 0.032,0.000 Z",
+          "points": [
+            [
+              0.9775,
+              0.0
+            ],
+            [
+              0.9949,
+              0.0
+            ],
+            [
+              1.009,
+              0.0366
+            ],
+            [
+              1.0055,
+              0.0461
+            ],
+            [
+              0.9432,
+              0.166
+            ],
+            [
+              0.9377,
+              0.1764
+            ],
+            [
+              0.0939,
+              0.183
+            ],
+            [
+              0.0821,
+              0.183
+            ],
+            [
+              0.0036,
+              0.0461
+            ],
+            [
+              0.0036,
+              0.0461
+            ],
+            [
+              -0.0045,
+              0.0306
+            ],
+            [
+              0.0215,
+              0.0012
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883965504",
+          "role": "stage_shape",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M0.674,0.000 C0.691,0.000 0.705,0.014 0.705,0.032 C0.705,0.037 0.704,0.042 0.702,0.046 L0.678,0.092 L0.678,0.092 L0.639,0.166 C0.634,0.176 0.623,0.183 0.611,0.183 L0.094,0.183 C0.082,0.183 0.071,0.176 0.066,0.166 L0.027,0.092 L0.004,0.046 C-0.004,0.031 0.002,0.012 0.017,0.004 C0.021,0.001 0.026,0.000 0.032,0.000 Z",
+          "points": [
+            [
+              0.6736,
+              0.0
+            ],
+            [
+              0.6911,
+              0.0
+            ],
+            [
+              0.7052,
+              0.0366
+            ],
+            [
+              0.6777,
+              0.0921
+            ],
+            [
+              0.6777,
+              0.0921
+            ],
+            [
+              0.6393,
+              0.166
+            ],
+            [
+              0.6339,
+              0.1764
+            ],
+            [
+              0.0938,
+              0.183
+            ],
+            [
+              0.0821,
+              0.183
+            ],
+            [
+              0.0275,
+              0.0921
+            ],
+            [
+              0.0036,
+              0.0461
+            ],
+            [
+              -0.0045,
+              0.0306
+            ],
+            [
+              0.0215,
+              0.0012
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883775488",
+          "role": "title",
+          "stageIndex": -1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Funnel Infographic",
+          "fontFamily": "Red Hat Display"
+        }
+      ],
+      "sourceInfo": {
+        "pptx": "D:\\Infotrain\\infographai\\learning\\uploads\\20260304_074124_funnel_upload1.pptx",
+        "slide": 1,
+        "learnedAt": "2026-03-04T07:41:28.096836",
+        "confidence": 1.0
+      },
+      "funnelLayout": {
+        "direction": "top_to_bottom",
+        "narrowingFactor": 0.7337187492474804,
+        "gapBetweenStages": 0.2923,
+        "showPercentages": false,
+        "showLabels": true,
+        "labelInside": false
+      }
+    },
+    {
+      "id": "469657aadc24",
+      "name": "wrapped_funnel",
+      "templateType": "funnel",
+      "description": "Learned funnel template",
+      "keywords": [
+        "sales",
+        "pipeline",
+        "conversion",
+        "funnel",
+        "leads",
+        "prospects",
+        "journey"
+      ],
+      "idealStages": {
+        "min": 3,
+        "max": 8
+      },
+      "prefersPercentages": true,
+      "layout": {
+        "stageCount": 3,
+        "orientation": "vertical",
+        "stageSpacingX": 0,
+        "stageSpacingY": 0.3224,
+        "widthProgression": 0.7314536924769948,
+        "heightProgression": 1.0,
+        "startX": 11.133,
+        "startY": 4.262700000000001,
+        "alignment": "center",
+        "verticalAlignment": "top",
+        "colorPalette": [],
+        "colorProgression": "gradient",
+        "labelPosition": "left",
+        "labelOffsetX": -3.6683999999999983,
+        "labelOffsetY": -0.17680000000000096,
+        "textConstraints": {
+          "maxCharsPerLine": 25,
+          "maxLines": 2,
+          "minFontSize": 8,
+          "maxFontSize": 14
+        }
+      },
+      "components": [
+        {
+          "id": "comp_1574883952192",
+          "role": "stage_shape",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M1.402,0.040 C1.422,0.040 1.437,0.055 1.437,0.075 C1.437,0.080 1.436,0.086 1.434,0.091 L1.382,0.190 C1.374,0.206 1.361,0.217 1.345,0.223 L1.267,0.254 L1.288,0.214 L0.101,0.214 C0.088,0.214 0.076,0.207 0.070,0.195 L0.004,0.068 C-0.004,0.052 0.001,0.032 0.016,0.022 L0.050,0.000 L0.071,0.040 Z",
+          "points": [
+            [
+              1.4024,
+              0.0396
+            ],
+            [
+              1.4218,
+              0.0396
+            ],
+            [
+              1.4375,
+              0.0803
+            ],
+            [
+              1.3817,
+              0.1904
+            ],
+            [
+              1.3739,
+              0.2055
+            ],
+            [
+              1.2672,
+              0.2535
+            ],
+            [
+              1.2877,
+              0.2139
+            ],
+            [
+              0.1011,
+              0.2139
+            ],
+            [
+              0.0881,
+              0.2139
+            ],
+            [
+              0.004,
+              0.0679
+            ],
+            [
+              -0.0044,
+              0.0519
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.071,
+              0.0396
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883592320",
+          "role": "stage_shape",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M0.071,0.040 L0.050,0.000 L0.016,0.022 C0.001,0.032 -0.004,0.052 0.004,0.068 L0.070,0.195 C0.076,0.207 0.088,0.214 0.101,0.214 L0.953,0.214 L0.932,0.254 L1.010,0.223 C1.026,0.217 1.039,0.206 1.047,0.190 L1.098,0.091 C1.107,0.074 1.101,0.052 1.083,0.044 C1.078,0.041 1.073,0.040 1.067,0.040 Z",
+          "points": [
+            [
+              0.071,
+              0.0396
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.016,
+              0.0223
+            ],
+            [
+              0.0008,
+              0.0321
+            ],
+            [
+              0.0701,
+              0.1951
+            ],
+            [
+              0.0761,
+              0.2067
+            ],
+            [
+              0.9527,
+              0.2139
+            ],
+            [
+              0.9321,
+              0.2535
+            ],
+            [
+              1.0097,
+              0.2235
+            ],
+            [
+              1.0256,
+              0.2173
+            ],
+            [
+              1.0984,
+              0.0908
+            ],
+            [
+              1.1073,
+              0.0736
+            ],
+            [
+              1.0785,
+              0.041
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883385536",
+          "role": "stage_shape",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M0.763,0.091 L0.711,0.190 C0.704,0.206 0.691,0.217 0.675,0.223 L0.597,0.254 L0.605,0.238 L0.618,0.214 L0.101,0.214 C0.088,0.214 0.076,0.207 0.070,0.195 L0.004,0.068 C-0.004,0.052 0.001,0.032 0.016,0.022 L0.050,0.000 L0.071,0.040 L0.732,0.040 C0.752,0.040 0.767,0.055 0.767,0.075 C0.767,0.080 0.766,0.086 0.763,0.091 Z",
+          "points": [
+            [
+              0.7633,
+              0.0907
+            ],
+            [
+              0.7115,
+              0.1905
+            ],
+            [
+              0.7036,
+              0.2056
+            ],
+            [
+              0.597,
+              0.2535
+            ],
+            [
+              0.6051,
+              0.2378
+            ],
+            [
+              0.6175,
+              0.2139
+            ],
+            [
+              0.1011,
+              0.2139
+            ],
+            [
+              0.088,
+              0.2139
+            ],
+            [
+              0.0039,
+              0.0678
+            ],
+            [
+              -0.0044,
+              0.0518
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.071,
+              0.0396
+            ],
+            [
+              0.7322,
+              0.0396
+            ],
+            [
+              0.7516,
+              0.0396
+            ],
+            [
+              0.7673,
+              0.0802
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883378816",
+          "role": "stage_label",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "2022",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574883242944",
+          "role": "stage_label",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Your Text Here",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574883530816",
+          "role": "stage_label",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Lorem ipsum  dolor  sit  amet ,  consectetur .",
+          "fontFamily": "Manrope"
+        },
+        {
+          "id": "comp_1574883528832",
+          "role": "title",
+          "stageIndex": -1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Funnel Infographic",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574883136960",
+          "role": "icon",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574884111616",
+          "role": "icon",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574884103040",
+          "role": "icon",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        }
+      ],
+      "sourceInfo": {
+        "pptx": "D:\\Infotrain\\infographai\\learning\\uploads\\20260304_081607_funnel_upload.pptx",
+        "slide": 1,
+        "learnedAt": "2026-03-04T08:16:09.734281",
+        "confidence": 1.0
+      },
+      "funnelLayout": {
+        "direction": "top_to_bottom",
+        "narrowingFactor": 0.7314536924769948,
+        "gapBetweenStages": 0.3224,
+        "showPercentages": false,
+        "showLabels": true,
+        "labelInside": false
+      }
+    },
+    {
+      "id": "cd3fd9afb728",
+      "name": "wrapped_funnel",
+      "templateType": "funnel",
+      "description": "Learned funnel template",
+      "keywords": [
+        "sales",
+        "pipeline",
+        "conversion",
+        "funnel",
+        "leads",
+        "prospects",
+        "journey"
+      ],
+      "idealStages": {
+        "min": 3,
+        "max": 8
+      },
+      "prefersPercentages": true,
+      "layout": {
+        "stageCount": 3,
+        "orientation": "vertical",
+        "stageSpacingX": 0,
+        "stageSpacingY": 0.3224,
+        "widthProgression": 0.7314536924769948,
+        "heightProgression": 1.0,
+        "startX": 11.133,
+        "startY": 4.262700000000001,
+        "alignment": "center",
+        "verticalAlignment": "top",
+        "colorPalette": [
+          "4472C4",
+          "ED7D31",
+          "A5A5A5"
+        ],
+        "colorProgression": "gradient",
+        "labelPosition": "left",
+        "labelOffsetX": -3.6683999999999983,
+        "labelOffsetY": -0.17680000000000096,
+        "textConstraints": {
+          "maxCharsPerLine": 25,
+          "maxLines": 2,
+          "minFontSize": 8,
+          "maxFontSize": 14
+        }
+      },
+      "components": [
+        {
+          "id": "comp_1574883251968",
+          "role": "stage_shape",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M1.402,0.040 C1.422,0.040 1.437,0.055 1.437,0.075 C1.437,0.080 1.436,0.086 1.434,0.091 L1.382,0.190 C1.374,0.206 1.361,0.217 1.345,0.223 L1.267,0.254 L1.288,0.214 L0.101,0.214 C0.088,0.214 0.076,0.207 0.070,0.195 L0.004,0.068 C-0.004,0.052 0.001,0.032 0.016,0.022 L0.050,0.000 L0.071,0.040 Z",
+          "points": [
+            [
+              1.4024,
+              0.0396
+            ],
+            [
+              1.4218,
+              0.0396
+            ],
+            [
+              1.4375,
+              0.0803
+            ],
+            [
+              1.3817,
+              0.1904
+            ],
+            [
+              1.3739,
+              0.2055
+            ],
+            [
+              1.2672,
+              0.2535
+            ],
+            [
+              1.2877,
+              0.2139
+            ],
+            [
+              0.1011,
+              0.2139
+            ],
+            [
+              0.0881,
+              0.2139
+            ],
+            [
+              0.004,
+              0.0679
+            ],
+            [
+              -0.0044,
+              0.0519
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.071,
+              0.0396
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883252224",
+          "role": "stage_shape",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M0.071,0.040 L0.050,0.000 L0.016,0.022 C0.001,0.032 -0.004,0.052 0.004,0.068 L0.070,0.195 C0.076,0.207 0.088,0.214 0.101,0.214 L0.953,0.214 L0.932,0.254 L1.010,0.223 C1.026,0.217 1.039,0.206 1.047,0.190 L1.098,0.091 C1.107,0.074 1.101,0.052 1.083,0.044 C1.078,0.041 1.073,0.040 1.067,0.040 Z",
+          "points": [
+            [
+              0.071,
+              0.0396
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.016,
+              0.0223
+            ],
+            [
+              0.0008,
+              0.0321
+            ],
+            [
+              0.0701,
+              0.1951
+            ],
+            [
+              0.0761,
+              0.2067
+            ],
+            [
+              0.9527,
+              0.2139
+            ],
+            [
+              0.9321,
+              0.2535
+            ],
+            [
+              1.0097,
+              0.2235
+            ],
+            [
+              1.0256,
+              0.2173
+            ],
+            [
+              1.0984,
+              0.0908
+            ],
+            [
+              1.1073,
+              0.0736
+            ],
+            [
+              1.0785,
+              0.041
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883536384",
+          "role": "stage_shape",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M0.763,0.091 L0.711,0.190 C0.704,0.206 0.691,0.217 0.675,0.223 L0.597,0.254 L0.605,0.238 L0.618,0.214 L0.101,0.214 C0.088,0.214 0.076,0.207 0.070,0.195 L0.004,0.068 C-0.004,0.052 0.001,0.032 0.016,0.022 L0.050,0.000 L0.071,0.040 L0.732,0.040 C0.752,0.040 0.767,0.055 0.767,0.075 C0.767,0.080 0.766,0.086 0.763,0.091 Z",
+          "points": [
+            [
+              0.7633,
+              0.0907
+            ],
+            [
+              0.7115,
+              0.1905
+            ],
+            [
+              0.7036,
+              0.2056
+            ],
+            [
+              0.597,
+              0.2535
+            ],
+            [
+              0.6051,
+              0.2378
+            ],
+            [
+              0.6175,
+              0.2139
+            ],
+            [
+              0.1011,
+              0.2139
+            ],
+            [
+              0.088,
+              0.2139
+            ],
+            [
+              0.0039,
+              0.0678
+            ],
+            [
+              -0.0044,
+              0.0518
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.071,
+              0.0396
+            ],
+            [
+              0.7322,
+              0.0396
+            ],
+            [
+              0.7516,
+              0.0396
+            ],
+            [
+              0.7673,
+              0.0802
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574884106560",
+          "role": "stage_label",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "2022",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574884102784",
+          "role": "stage_label",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Your Text Here",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574883772608",
+          "role": "stage_label",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Lorem ipsum  dolor  sit  amet ,  consectetur .",
+          "fontFamily": "Manrope"
+        },
+        {
+          "id": "comp_1574883255424",
+          "role": "title",
+          "stageIndex": -1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Funnel Infographic",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574883255104",
+          "role": "icon",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883635456",
+          "role": "icon",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883251136",
+          "role": "icon",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        }
+      ],
+      "sourceInfo": {
+        "pptx": "D:\\Infotrain\\infographai\\learning\\uploads\\20260304_085112_funnel_upload.pptx",
+        "slide": 1,
+        "learnedAt": "2026-03-04T08:51:14.757694",
+        "confidence": 1.0
+      },
+      "funnelLayout": {
+        "direction": "top_to_bottom",
+        "narrowingFactor": 0.7314536924769948,
+        "gapBetweenStages": 0.3224,
+        "showPercentages": false,
+        "showLabels": true,
+        "labelInside": false
+      }
+    },
+    {
+      "id": "50c42f672173",
+      "name": "hollow_funnel",
+      "templateType": "funnel",
+      "description": "Learned funnel template",
+      "keywords": [
+        "sales",
+        "pipeline",
+        "conversion",
+        "funnel",
+        "leads",
+        "prospects",
+        "journey"
+      ],
+      "idealStages": {
+        "min": 3,
+        "max": 8
+      },
+      "prefersPercentages": true,
+      "layout": {
+        "stageCount": 0,
+        "orientation": "vertical",
+        "stageSpacingX": 0.0,
+        "stageSpacingY": 0.0,
+        "widthProgression": 1.0,
+        "heightProgression": 1.0,
+        "startX": 0.0,
+        "startY": 0.0,
+        "alignment": "center",
+        "verticalAlignment": "top",
+        "colorPalette": [],
+        "colorProgression": "fixed",
+        "labelPosition": "right",
+        "labelOffsetX": 0.0,
+        "labelOffsetY": 0.0,
+        "textConstraints": {
+          "maxCharsPerLine": 25,
+          "maxLines": 2,
+          "minFontSize": 8,
+          "maxFontSize": 14
+        }
+      },
+      "components": [
+        {
+          "id": "comp_1574883146176",
+          "role": "title",
+          "stageIndex": -1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Four Layer  Sales Funnel",
+          "fontFamily": "Manrope"
+        }
+      ],
+      "sourceInfo": {
+        "pptx": "D:\\Infotrain\\infographai\\learning\\uploads\\20260304_093055_uploadfunnel.pptx",
+        "slide": 1,
+        "learnedAt": "2026-03-04T09:31:00.393335",
+        "confidence": 1.0
+      },
+      "funnelLayout": {
+        "direction": "top_to_bottom",
+        "narrowingFactor": 1.0,
+        "gapBetweenStages": 0.0,
+        "showPercentages": false,
+        "showLabels": true,
+        "labelInside": false
+      }
+    },
+    {
+      "id": "a208476cffeb",
+      "name": "effects_test_funnel",
+      "templateType": "funnel",
+      "description": "Learned funnel template",
+      "keywords": [
+        "sales",
+        "pipeline",
+        "conversion",
+        "funnel",
+        "leads",
+        "prospects",
+        "journey"
+      ],
+      "idealStages": {
+        "min": 3,
+        "max": 8
+      },
+      "prefersPercentages": true,
+      "layout": {
+        "stageCount": 0,
+        "orientation": "vertical",
+        "stageSpacingX": 0.0,
+        "stageSpacingY": 0.0,
+        "widthProgression": 1.0,
+        "heightProgression": 1.0,
+        "startX": 0.0,
+        "startY": 0.0,
+        "alignment": "center",
+        "verticalAlignment": "top",
+        "colorPalette": [],
+        "colorProgression": "fixed",
+        "labelPosition": "right",
+        "labelOffsetX": 0.0,
+        "labelOffsetY": 0.0,
+        "textConstraints": {
+          "maxCharsPerLine": 25,
+          "maxLines": 2,
+          "minFontSize": 8,
+          "maxFontSize": 14
+        }
+      },
+      "components": [
+        {
+          "id": "comp_1574883355072",
+          "role": "title",
+          "stageIndex": -1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Four Layer  Sales Funnel",
+          "fontFamily": "Manrope"
+        }
+      ],
+      "sourceInfo": {
+        "pptx": "D:\\Infotrain\\infographai\\learning\\uploads\\20260304_094422_20260304_093055_uploadfunnel.pptx",
+        "slide": 1,
+        "learnedAt": "2026-03-04T09:44:28.046657",
+        "confidence": 1.0
+      },
+      "funnelLayout": {
+        "direction": "top_to_bottom",
+        "narrowingFactor": 1.0,
+        "gapBetweenStages": 0.0,
+        "showPercentages": false,
+        "showLabels": true,
+        "labelInside": false
+      }
+    },
+    {
+      "id": "1e974e5762d0",
+      "name": "funnel_with_effects",
+      "templateType": "funnel",
+      "description": "Learned funnel template",
+      "keywords": [
+        "sales",
+        "pipeline",
+        "conversion",
+        "funnel",
+        "leads",
+        "prospects",
+        "journey"
+      ],
+      "idealStages": {
+        "min": 3,
+        "max": 8
+      },
+      "prefersPercentages": true,
+      "layout": {
+        "stageCount": 3,
+        "orientation": "vertical",
+        "stageSpacingX": 0,
+        "stageSpacingY": 0.3224,
+        "widthProgression": 0.7314536924769948,
+        "heightProgression": 1.0,
+        "startX": 11.133,
+        "startY": 4.262700000000001,
+        "alignment": "center",
+        "verticalAlignment": "top",
+        "colorPalette": [
+          "4472C4",
+          "ED7D31",
+          "A5A5A5"
+        ],
+        "colorProgression": "gradient",
+        "labelPosition": "left",
+        "labelOffsetX": -3.6683999999999983,
+        "labelOffsetY": -0.17680000000000096,
+        "textConstraints": {
+          "maxCharsPerLine": 25,
+          "maxLines": 2,
+          "minFontSize": 8,
+          "maxFontSize": 14
+        }
+      },
+      "components": [
+        {
+          "id": "comp_1574883138496",
+          "role": "stage_shape",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M1.402,0.040 C1.422,0.040 1.437,0.055 1.437,0.075 C1.437,0.080 1.436,0.086 1.434,0.091 L1.382,0.190 C1.374,0.206 1.361,0.217 1.345,0.223 L1.267,0.254 L1.288,0.214 L0.101,0.214 C0.088,0.214 0.076,0.207 0.070,0.195 L0.004,0.068 C-0.004,0.052 0.001,0.032 0.016,0.022 L0.050,0.000 L0.071,0.040 Z",
+          "points": [
+            [
+              1.4024,
+              0.0396
+            ],
+            [
+              1.4218,
+              0.0396
+            ],
+            [
+              1.4375,
+              0.0803
+            ],
+            [
+              1.3817,
+              0.1904
+            ],
+            [
+              1.3739,
+              0.2055
+            ],
+            [
+              1.2672,
+              0.2535
+            ],
+            [
+              1.2877,
+              0.2139
+            ],
+            [
+              0.1011,
+              0.2139
+            ],
+            [
+              0.0881,
+              0.2139
+            ],
+            [
+              0.004,
+              0.0679
+            ],
+            [
+              -0.0044,
+              0.0519
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.071,
+              0.0396
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883147712",
+          "role": "stage_shape",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M0.071,0.040 L0.050,0.000 L0.016,0.022 C0.001,0.032 -0.004,0.052 0.004,0.068 L0.070,0.195 C0.076,0.207 0.088,0.214 0.101,0.214 L0.953,0.214 L0.932,0.254 L1.010,0.223 C1.026,0.217 1.039,0.206 1.047,0.190 L1.098,0.091 C1.107,0.074 1.101,0.052 1.083,0.044 C1.078,0.041 1.073,0.040 1.067,0.040 Z",
+          "points": [
+            [
+              0.071,
+              0.0396
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.016,
+              0.0223
+            ],
+            [
+              0.0008,
+              0.0321
+            ],
+            [
+              0.0701,
+              0.1951
+            ],
+            [
+              0.0761,
+              0.2067
+            ],
+            [
+              0.9527,
+              0.2139
+            ],
+            [
+              0.9321,
+              0.2535
+            ],
+            [
+              1.0097,
+              0.2235
+            ],
+            [
+              1.0256,
+              0.2173
+            ],
+            [
+              1.0984,
+              0.0908
+            ],
+            [
+              1.1073,
+              0.0736
+            ],
+            [
+              1.0785,
+              0.041
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883775680",
+          "role": "stage_shape",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M0.763,0.091 L0.711,0.190 C0.704,0.206 0.691,0.217 0.675,0.223 L0.597,0.254 L0.605,0.238 L0.618,0.214 L0.101,0.214 C0.088,0.214 0.076,0.207 0.070,0.195 L0.004,0.068 C-0.004,0.052 0.001,0.032 0.016,0.022 L0.050,0.000 L0.071,0.040 L0.732,0.040 C0.752,0.040 0.767,0.055 0.767,0.075 C0.767,0.080 0.766,0.086 0.763,0.091 Z",
+          "points": [
+            [
+              0.7633,
+              0.0907
+            ],
+            [
+              0.7115,
+              0.1905
+            ],
+            [
+              0.7036,
+              0.2056
+            ],
+            [
+              0.597,
+              0.2535
+            ],
+            [
+              0.6051,
+              0.2378
+            ],
+            [
+              0.6175,
+              0.2139
+            ],
+            [
+              0.1011,
+              0.2139
+            ],
+            [
+              0.088,
+              0.2139
+            ],
+            [
+              0.0039,
+              0.0678
+            ],
+            [
+              -0.0044,
+              0.0518
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.071,
+              0.0396
+            ],
+            [
+              0.7322,
+              0.0396
+            ],
+            [
+              0.7516,
+              0.0396
+            ],
+            [
+              0.7673,
+              0.0802
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883360576",
+          "role": "stage_label",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "2022",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574883136256",
+          "role": "stage_label",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Your Text Here",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574883387712",
+          "role": "stage_label",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Lorem ipsum  dolor  sit  amet ,  consectetur .",
+          "fontFamily": "Manrope"
+        },
+        {
+          "id": "comp_1574883379712",
+          "role": "title",
+          "stageIndex": -1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Funnel Infographic",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574883133120",
+          "role": "icon",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883387072",
+          "role": "icon",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574883283584",
+          "role": "icon",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        }
+      ],
+      "sourceInfo": {
+        "pptx": "D:\\Infotrain\\infographai\\learning\\uploads\\20260304_094544_20260304_085112_funnel_upload.pptx",
+        "slide": 1,
+        "learnedAt": "2026-03-04T09:45:47.545712",
+        "confidence": 1.0
+      },
+      "funnelLayout": {
+        "direction": "top_to_bottom",
+        "narrowingFactor": 0.7314536924769948,
+        "gapBetweenStages": 0.3224,
+        "showPercentages": false,
+        "showLabels": true,
+        "labelInside": false
+      }
+    },
+    {
+      "id": "797b0d589459",
+      "name": "funnel_learned",
+      "templateType": "funnel",
+      "description": "Learned funnel template",
+      "keywords": [
+        "sales",
+        "pipeline",
+        "conversion",
+        "funnel",
+        "leads",
+        "prospects",
+        "journey"
+      ],
+      "idealStages": {
+        "min": 3,
+        "max": 8
+      },
+      "prefersPercentages": true,
+      "layout": {
+        "stageCount": 3,
+        "orientation": "vertical",
+        "stageSpacingX": 0,
+        "stageSpacingY": 0.3224,
+        "widthProgression": 0.7314536924769948,
+        "heightProgression": 1.0,
+        "startX": 11.133,
+        "startY": 4.262700000000001,
+        "alignment": "center",
+        "verticalAlignment": "top",
+        "colorPalette": [
+          "4472C4",
+          "ED7D31",
+          "A5A5A5"
+        ],
+        "colorProgression": "gradient",
+        "labelPosition": "left",
+        "labelOffsetX": -3.6683999999999983,
+        "labelOffsetY": -0.17680000000000096,
+        "textConstraints": {
+          "maxCharsPerLine": 25,
+          "maxLines": 2,
+          "minFontSize": 8,
+          "maxFontSize": 14
+        }
+      },
+      "components": [
+        {
+          "id": "comp_1574884174272",
+          "role": "stage_shape",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M1.402,0.040 C1.422,0.040 1.437,0.055 1.437,0.075 C1.437,0.080 1.436,0.086 1.434,0.091 L1.382,0.190 C1.374,0.206 1.361,0.217 1.345,0.223 L1.267,0.254 L1.288,0.214 L0.101,0.214 C0.088,0.214 0.076,0.207 0.070,0.195 L0.004,0.068 C-0.004,0.052 0.001,0.032 0.016,0.022 L0.050,0.000 L0.071,0.040 Z",
+          "points": [
+            [
+              1.4024,
+              0.0396
+            ],
+            [
+              1.4218,
+              0.0396
+            ],
+            [
+              1.4375,
+              0.0803
+            ],
+            [
+              1.3817,
+              0.1904
+            ],
+            [
+              1.3739,
+              0.2055
+            ],
+            [
+              1.2672,
+              0.2535
+            ],
+            [
+              1.2877,
+              0.2139
+            ],
+            [
+              0.1011,
+              0.2139
+            ],
+            [
+              0.0881,
+              0.2139
+            ],
+            [
+              0.004,
+              0.0679
+            ],
+            [
+              -0.0044,
+              0.0519
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.071,
+              0.0396
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574884170624",
+          "role": "stage_shape",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M0.071,0.040 L0.050,0.000 L0.016,0.022 C0.001,0.032 -0.004,0.052 0.004,0.068 L0.070,0.195 C0.076,0.207 0.088,0.214 0.101,0.214 L0.953,0.214 L0.932,0.254 L1.010,0.223 C1.026,0.217 1.039,0.206 1.047,0.190 L1.098,0.091 C1.107,0.074 1.101,0.052 1.083,0.044 C1.078,0.041 1.073,0.040 1.067,0.040 Z",
+          "points": [
+            [
+              0.071,
+              0.0396
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.016,
+              0.0223
+            ],
+            [
+              0.0008,
+              0.0321
+            ],
+            [
+              0.0701,
+              0.1951
+            ],
+            [
+              0.0761,
+              0.2067
+            ],
+            [
+              0.9527,
+              0.2139
+            ],
+            [
+              0.9321,
+              0.2535
+            ],
+            [
+              1.0097,
+              0.2235
+            ],
+            [
+              1.0256,
+              0.2173
+            ],
+            [
+              1.0984,
+              0.0908
+            ],
+            [
+              1.1073,
+              0.0736
+            ],
+            [
+              1.0785,
+              0.041
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574884299072",
+          "role": "stage_shape",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "freeform",
+          "svgPath": "M0.763,0.091 L0.711,0.190 C0.704,0.206 0.691,0.217 0.675,0.223 L0.597,0.254 L0.605,0.238 L0.618,0.214 L0.101,0.214 C0.088,0.214 0.076,0.207 0.070,0.195 L0.004,0.068 C-0.004,0.052 0.001,0.032 0.016,0.022 L0.050,0.000 L0.071,0.040 L0.732,0.040 C0.752,0.040 0.767,0.055 0.767,0.075 C0.767,0.080 0.766,0.086 0.763,0.091 Z",
+          "points": [
+            [
+              0.7633,
+              0.0907
+            ],
+            [
+              0.7115,
+              0.1905
+            ],
+            [
+              0.7036,
+              0.2056
+            ],
+            [
+              0.597,
+              0.2535
+            ],
+            [
+              0.6051,
+              0.2378
+            ],
+            [
+              0.6175,
+              0.2139
+            ],
+            [
+              0.1011,
+              0.2139
+            ],
+            [
+              0.088,
+              0.2139
+            ],
+            [
+              0.0039,
+              0.0678
+            ],
+            [
+              -0.0044,
+              0.0518
+            ],
+            [
+              0.0504,
+              0.0
+            ],
+            [
+              0.071,
+              0.0396
+            ],
+            [
+              0.7322,
+              0.0396
+            ],
+            [
+              0.7516,
+              0.0396
+            ],
+            [
+              0.7673,
+              0.0802
+            ]
+          ],
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574884304832",
+          "role": "stage_label",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "2022",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574884305408",
+          "role": "stage_label",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Your Text Here",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574884306112",
+          "role": "stage_label",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Lorem ipsum  dolor  sit  amet ,  consectetur .",
+          "fontFamily": "Manrope"
+        },
+        {
+          "id": "comp_1574884306624",
+          "role": "title",
+          "stageIndex": -1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "text_box",
+          "text": "Funnel Infographic",
+          "fontFamily": "Red Hat Display"
+        },
+        {
+          "id": "comp_1574884307200",
+          "role": "icon",
+          "stageIndex": 0,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574884307648",
+          "role": "icon",
+          "stageIndex": 1,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        },
+        {
+          "id": "comp_1574884306048",
+          "role": "icon",
+          "stageIndex": 2,
+          "relativeX": 0,
+          "relativeY": 0,
+          "relativeW": 0,
+          "relativeH": 0,
+          "absoluteX": 0,
+          "absoluteY": 0,
+          "absoluteW": 1,
+          "absoluteH": 0.5,
+          "shapeType": "auto_shape",
+          "fontFamily": "Arial"
+        }
+      ],
+      "sourceInfo": {
+        "pptx": "D:\\Infotrain\\infographai\\learning\\uploads\\20260304_095246_20260304_085112_funnel_upload.pptx",
+        "slide": 1,
+        "learnedAt": "2026-03-04T09:52:49.171752",
+        "confidence": 1.0
+      },
+      "funnelLayout": {
+        "direction": "top_to_bottom",
+        "narrowingFactor": 0.7314536924769948,
+        "gapBetweenStages": 0.3224,
+        "showPercentages": false,
+        "showLabels": true,
+        "labelInside": false
+      }
+    }
+  ],
+  "compatibleShapes": []
+}

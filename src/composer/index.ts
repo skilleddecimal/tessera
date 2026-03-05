@@ -77,6 +77,10 @@ import { composeHierarchyVertical } from './templates/hierarchy-vertical.js';
 import { composeHierarchyHorizontal } from './templates/hierarchy-horizontal.js';
 import { composeScreenshotAnnotated } from './templates/screenshot-annotated.js';
 import { composeMockupDevice } from './templates/mockup-device.js';
+// New Phase 5: Image & Graph Templates
+import { composeImageTextSplit } from './templates/image-text-split.js';
+import { composeDecisionTree } from './templates/decision-tree.js';
+import { composeMindMap } from './templates/mind-map.js';
 
 /**
  * Error thrown when composition fails.
@@ -172,6 +176,10 @@ const TEMPLATE_MAP: Partial<Record<LayoutArchetype, TemplateFunction>> = {
   hierarchy_horizontal: composeHierarchyHorizontal,
   screenshot_annotated: composeScreenshotAnnotated,
   mockup_device: composeMockupDevice,
+  // New Phase 5: Image & Graph Templates
+  image_text_split: composeImageTextSplit,
+  decision_tree: composeDecisionTree,
+  mind_map: composeMindMap,
 };
 
 /**
@@ -317,3 +325,7 @@ export { composeHierarchyVertical } from './templates/hierarchy-vertical.js';
 export { composeHierarchyHorizontal } from './templates/hierarchy-horizontal.js';
 export { composeScreenshotAnnotated } from './templates/screenshot-annotated.js';
 export { composeMockupDevice } from './templates/mockup-device.js';
+// New Phase 5: Image & Graph Templates
+export { composeImageTextSplit } from './templates/image-text-split.js';
+export { composeDecisionTree } from './templates/decision-tree.js';
+export { composeMindMap } from './templates/mind-map.js';

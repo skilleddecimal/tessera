@@ -23,6 +23,12 @@ import type {
   ChartSeries,
   ScatterSeries,
 } from '../types/index.js';
+import type { LearnedShapeProps } from '../composer/templates/learned/learned-style-types.js';
+import {
+  scaleSvgPath,
+  generateShapeSvg,
+  svgToDataUrl,
+} from '../composer/templates/learned/shape-selector.js';
 import { getIcon } from './icon-library.js';
 import { TYPE_SCALE } from '../design-system/typography.js';
 import { BORDER_RADIUS, SHADOW_PRESETS, type ShadowPreset } from '../design-system/brand-tokens.js';
@@ -390,6 +396,9 @@ async function renderElement(
     case 'chart':
       renderChart(slide, el, el.props as ChartProps);
       break;
+    case 'learned_shape':
+      await renderLearnedShape(slide, el, el.props as LearnedShapeProps);
+      break;
     default:
       console.warn(`Unknown element type: ${el.type}`);
   }
@@ -478,6 +487,120 @@ function renderShape(
   }
 
   slide.addShape(shapeType as PptxShapeType, options);
+}
+
+/**
+ * Render a learned shape element.
+ *
+ * Learned shapes can be rendered as:
+ * 1. Built-in shapes (via SHAPE_MAP)
+ * 2. SVG paths (rendered as images)
+ * 3. Composite shapes (multiple shapes combined)
+ */
+async function renderLearnedShape(
+  slide: Slide,
+  el: SlideElement,
+  props: LearnedShapeProps
+): Promise<void> {
+  const { component, style, fillColor } = props;
+
+  // Method 1: Built-in shape via autoShapeType
+  if (component.autoShapeType && SHAPE_MAP[component.autoShapeType]) {
+    const shapeType = SHAPE_MAP[component.autoShapeType];
+
+    const options: ShapeProps = {
+      x: el.x,
+      y: el.y,
+      w: el.w,
+      h: el.h,
+    };
+
+    // Apply fill color
+    if (fillColor) {
+      options.fill = { color: fillColor.replace('#', '') };
+    } else if (component.fillColor) {
+      options.fill = { color: component.fillColor.replace('#', '') };
+    }
+
+    // Apply gradient if defined
+    if (component.gradientStops && component.gradientStops.length > 1) {
+      const stops = component.gradientStops;
+      options.fill = {
+        type: 'solid',
+        color: stops[0].color.replace('#', ''),
+      };
+      // Note: pptxgenjs gradient support is limited, using first color
+    }
+
+    // Apply stroke if defined
+    if (component.strokeColor) {
+      options.line = {
+        color: component.strokeColor.replace('#', ''),
+        width: component.strokeWidth || 1,
+      };
+    }
+
+    // Apply opacity
+    if (component.opacity !== undefined && component.opacity < 1) {
+      options.fill = {
+        ...options.fill,
+        transparency: Math.round((1 - component.opacity) * 100),
+      };
+    }
+
+    slide.addShape(shapeType as PptxShapeType, options);
+    return;
+  }
+
+  // Method 2: SVG path rendering (as image)
+  if (component.svgPath || (el.props as any).svgPath) {
+    const svgPath = component.svgPath || (el.props as any).svgPath;
+    const fill = fillColor || component.fillColor || 'CCCCCC';
+    const stroke = component.strokeColor;
+    const strokeWidth = component.strokeWidth;
+
+    // Generate SVG element
+    const svgString = generateShapeSvg(
+      svgPath,
+      el.w,
+      el.h,
+      fill.replace('#', ''),
+      stroke?.replace('#', ''),
+      strokeWidth
+    );
+
+    // Convert to data URL
+    const dataUrl = svgToDataUrl(svgString);
+
+    // Add as image
+    slide.addImage({
+      data: dataUrl,
+      x: el.x,
+      y: el.y,
+      w: el.w,
+      h: el.h,
+    });
+    return;
+  }
+
+  // Method 3: Fallback to rounded rectangle
+  const fallbackOptions: ShapeProps = {
+    x: el.x,
+    y: el.y,
+    w: el.w,
+    h: el.h,
+    fill: { color: (fillColor || component.fillColor || 'CCCCCC').replace('#', '') },
+    rectRadius: 0.06 * 72, // Convert to points
+  };
+
+  if (component.strokeColor) {
+    fallbackOptions.line = {
+      color: component.strokeColor.replace('#', ''),
+      width: component.strokeWidth || 1,
+    };
+  }
+
+  slide.addShape(SHAPE_MAP['ROUNDED_RECTANGLE'] as PptxShapeType, fallbackOptions);
 }
 
 /**

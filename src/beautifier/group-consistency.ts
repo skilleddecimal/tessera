@@ -130,9 +130,8 @@ function applyCanonicalStyle(element: SlideElement, style: GroupStyle): SlideEle
  * Enforce consistent styling across elements in the same group
  */
 export function enforceGroupConsistency(elements: SlideElement[]): SlideElement[] {
-  // Group elements by group_id
+  // First pass: collect elements by group_id to compute canonical styles
   const groups = new Map<string, SlideElement[]>();
-  const ungrouped: SlideElement[] = [];
 
   for (const el of elements) {
     const groupId = el.semantic?.group_id;
@@ -141,30 +140,25 @@ export function enforceGroupConsistency(elements: SlideElement[]): SlideElement[
         groups.set(groupId, []);
       }
       groups.get(groupId)!.push(el);
-    } else {
-      ungrouped.push(el);
     }
   }
 
-  // Process each group
-  const result: SlideElement[] = [...ungrouped];
-
-  for (const [_groupId, groupElements] of groups) {
-    if (groupElements.length < 2) {
-      result.push(...groupElements);
-      continue;
-    }
-
-    // Extract canonical style from the group
-    const canonicalStyle = extractCanonicalStyle(groupElements);
-
-    // Apply canonical style to all group members
-    for (const el of groupElements) {
-      result.push(applyCanonicalStyle(el, canonicalStyle));
+  // Compute canonical styles for each group
+  const canonicalStyles = new Map<string, GroupStyle>();
+  for (const [groupId, groupElements] of groups) {
+    if (groupElements.length >= 2) {
+      canonicalStyles.set(groupId, extractCanonicalStyle(groupElements));
     }
   }
 
-  return result;
+  // Second pass: apply styles while preserving original element order
+  return elements.map(el => {
+    const groupId = el.semantic?.group_id;
+    if (groupId && canonicalStyles.has(groupId)) {
+      return applyCanonicalStyle(el, canonicalStyles.get(groupId)!);
+    }
+    return el;
+  });
 }
 
 /**

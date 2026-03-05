@@ -2,6 +2,7 @@
 FastAPI Backend for InfographAI
 
 Provides REST API endpoints for:
+- Template learning with manual type override
 - User authentication and tier management
 - Slide generation from natural language prompts
 - Statistics and analytics
@@ -34,7 +35,7 @@ else:
         load_dotenv(env_path)
         print(f"[Config] Loaded environment from {env_path}")
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Query, Request, Depends, Cookie, Header
+from fastapi import FastAPI, File, UploadFile, HTTPException, Query, Request, Depends, Cookie, Header, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
@@ -95,9 +96,8 @@ if DASHBOARD_DIR.exists():
 if FRONTEND_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
-# Upload directory
-UPLOAD_DIR = Path(__file__).parent.parent / "learning" / "uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+# Note: Uploaded files are processed using temporary files and deleted after use
+# No permanent storage of uploaded PPTX files
 
 # Output directory for generated slides
 OUTPUT_DIR = Path(__file__).parent.parent / "output" / "generated"
@@ -129,6 +129,7 @@ class ShapeResponse(BaseModel):
     created_at: Optional[str]
     points: Optional[List[List[float]]] = None  # Actual polygon points for rendering
     auto_shape_type: Optional[str] = None  # e.g., "CHEVRON", "TRAPEZOID"
+    applicability: Optional[Dict[str, Any]] = None  # Saved applicability classification
 
 
 class TemplateResponse(BaseModel):
@@ -142,7 +143,7 @@ class TemplateResponse(BaseModel):
 
 
 class LearnedTemplateResponse(BaseModel):
-    """Response model for learned templates from template_configs."""
+    """Response model for styles from unified template_styles table."""
     id: str
     name: str
     template_type: str
@@ -152,12 +153,22 @@ class LearnedTemplateResponse(BaseModel):
     stage_count: Optional[int]
     orientation: Optional[str]
     learned_at: Optional[str]
+    is_builtin: bool = False
+
+
+class StyleCountDetail(BaseModel):
+    """Detailed count for a template type."""
+    total: int
+    builtin: int
+    learned: int
 
 
 class LearnedTemplateCountsResponse(BaseModel):
     """Response model for template counts by type."""
-    counts: Dict[str, int]
+    counts: Dict[str, StyleCountDetail]
     total: int
+    builtin_total: int
+    learned_total: int
 
 
 class ExtractionRequest(BaseModel):
@@ -195,6 +206,11 @@ class ExtractionResponse(BaseModel):
     tags: Optional[List[str]] = None
     # NEW: Color theme data
     color_theme: Optional[ColorThemeData] = None
+    # Template learning fields
+    template_learned: bool = False
+    learned_template_id: Optional[str] = None
+    learned_components: Optional[int] = None
+    learned_layout_rules: Optional[Dict[str, Any]] = None
 
 
 class TemplateTypeInfo(BaseModel):
@@ -433,17 +449,32 @@ async def list_shapes(
             # Parse points from JSON (column is 'points_json')
             points = None
             auto_shape_type = None
+            applicability = None
             if row['points_json']:
                 try:
                     points = json.loads(row['points_json'])
                 except:
                     pass
 
-            # Get auto_shape_type from builder_config (column is 'builder_config_json')
+            # Get auto_shape_type and applicability from builder_config (column is 'builder_config_json')
             if row['builder_config_json']:
                 try:
                     config = json.loads(row['builder_config_json'])
                     auto_shape_type = config.get('auto_shape_type')
+                    # Get saved applicability if user has classified this shape
+                    if 'applicability' in config:
+                        app_data = config['applicability']
+                        applicability = {
+                            'tier': app_data.get('tier', 1),
+                            'tier_name': {1: 'Universal', 2: 'Template-Specific', 3: 'Unique'}.get(app_data.get('tier', 1), 'Universal'),
+                            'allowed_templates': app_data.get('allowed_templates', []),
+                            'preferred_templates': app_data.get('preferred_templates', []),
+                            'disallowed_templates': app_data.get('disallowed_templates', []),
+                            'orientation': app_data.get('orientation', 'any'),
+                            'user_classified': app_data.get('user_classified', False),
+                            'auto_confidence': app_data.get('auto_confidence', 0.5),
+                            'data_types': app_data.get('data_types', ['free_text']),
+                        }
                 except:
                     pass
 
@@ -457,7 +488,8 @@ async def list_shapes(
                 has_svg_path=bool(row['svg_path']),
                 created_at=row['created_at'],
                 points=points,
-                auto_shape_type=auto_shape_type
+                auto_shape_type=auto_shape_type,
+                applicability=applicability
             ))
 
         return shapes
@@ -568,10 +600,10 @@ async def list_learned_templates(
     offset: int = 0
 ):
     """
-    List learned templates from the template_configs table.
+    List styles from the unified template_styles table.
 
-    These are templates learned from uploaded PPTX files that can be used
-    to generate new slides with similar layouts and styles.
+    Returns both builtin styles and learned styles from uploaded PPTX files
+    that can be used to generate new slides with similar layouts.
     """
     if not REGISTRY_AVAILABLE:
         return []
@@ -602,7 +634,8 @@ async def list_learned_templates(
             source_slide=t.source_slide,
             stage_count=t.layout_rules.stage_count if t.layout_rules else None,
             orientation=t.layout_rules.orientation if t.layout_rules else None,
-            learned_at=t.learned_at
+            learned_at=t.learned_at,
+            is_builtin=getattr(t, 'is_builtin', False)
         ))
 
     return result
@@ -611,19 +644,29 @@ async def list_learned_templates(
 @app.get("/api/learned-templates/counts", response_model=LearnedTemplateCountsResponse)
 async def get_learned_template_counts():
     """
-    Get count of learned templates by type.
+    Get count of styles by type from unified template_styles table.
 
+    Returns counts split by builtin vs learned styles.
     Useful for showing template availability in the UI.
     """
     if not REGISTRY_AVAILABLE:
-        return LearnedTemplateCountsResponse(counts={}, total=0)
+        return LearnedTemplateCountsResponse(
+            counts={}, total=0, builtin_total=0, learned_total=0
+        )
 
     registry = get_registry()
     counts = registry.count_templates()
 
+    # Calculate totals
+    total = sum(c.get('total', 0) if isinstance(c, dict) else c for c in counts.values())
+    builtin_total = sum(c.get('builtin', 0) if isinstance(c, dict) else 0 for c in counts.values())
+    learned_total = sum(c.get('learned', 0) if isinstance(c, dict) else c for c in counts.values())
+
     return LearnedTemplateCountsResponse(
         counts=counts,
-        total=sum(counts.values())
+        total=total,
+        builtin_total=builtin_total,
+        learned_total=learned_total
     )
 
 
@@ -677,6 +720,82 @@ async def delete_learned_template(
     registry.invalidate_cache()
 
     return {"success": True, "deleted": template_id}
+
+
+@app.post("/api/learned-templates/{template_type}/generate-style")
+async def generate_template_style(template_type: str):
+    """
+    Generate TypeScript style JSON for a template type.
+
+    This reads shapes and template configs from the database and generates
+    a JSON file that the TypeScript composer can use.
+    """
+    try:
+        # Import the generator
+        from generate_ts_style import generate_style_json, save_style_json
+
+        # Generate the style JSON
+        data = generate_style_json(template_type)
+
+        # Save to file
+        output_path = save_style_json(template_type, data)
+
+        return {
+            "success": True,
+            "template_type": template_type,
+            "styles_count": len(data.get('styles', [])),
+            "shapes_count": len(data.get('compatibleShapes', [])),
+            "output_path": str(output_path),
+            "generated_at": data.get('generatedAt'),
+        }
+
+    except ImportError as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Style generator not available: {str(e)}"
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to generate style: {str(e)}"
+        )
+
+
+@app.get("/api/learned-templates/{template_type}/styles")
+async def get_template_styles(template_type: str):
+    """
+    Get learned styles for a template type.
+
+    Returns the JSON style data that the TypeScript composer uses for rendering.
+    First checks for a pre-generated JSON file, then falls back to DB query.
+    """
+    # Try to load from pre-generated JSON file
+    json_path = Path(__file__).parent.parent / "src" / "composer" / "templates" / "learned" / f"{template_type}-styles.json"
+
+    if json_path.exists():
+        try:
+            with open(json_path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            pass  # Fall through to generate on-the-fly
+
+    # Generate on-the-fly from database
+    try:
+        from generate_ts_style import generate_style_json
+        return generate_style_json(template_type)
+    except ImportError:
+        # Return empty structure if generator not available
+        return {
+            "templateType": template_type,
+            "generatedAt": None,
+            "styles": [],
+            "compatibleShapes": [],
+        }
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to get styles: {str(e)}"
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -840,22 +959,33 @@ async def get_template_types():
 @app.post("/api/extract", response_model=ExtractionResponse)
 async def extract_pptx(
     file: UploadFile = File(...),
-    slide_indices: Optional[str] = None,
-    store_shapes: bool = True,
-    match_threshold: float = 0.6,
+    slide_indices: Optional[str] = Form(None),
+    store_shapes: str = Form("true"),
+    match_threshold: float = Form(0.6),
     # Template metadata parameters
-    template_type: Optional[str] = None,
-    template_name: Optional[str] = None,
-    description: Optional[str] = None,
-    tags: Optional[str] = None,
-    use_manual_type: bool = False
+    template_type: Optional[str] = Form(None),
+    template_name: Optional[str] = Form(None),
+    description: Optional[str] = Form(None),
+    tags: Optional[str] = Form(None),
+    use_manual_type: str = Form("false"),
+    # Template learning parameter
+    learn_template: str = Form("true")
 ):
     """Upload and extract a PPTX file with optional template metadata."""
+    # Convert string booleans to actual booleans (form data sends strings)
+    store_shapes_bool = store_shapes.lower() == 'true' if store_shapes else True
+    use_manual_type_bool = use_manual_type.lower() == 'true' if use_manual_type else False
+    learn_template_bool = learn_template.lower() == 'true' if learn_template else True
+
+    print(f"[API DEBUG] Received: use_manual_type={use_manual_type_bool} (raw={use_manual_type}), template_type={template_type}, learn_template={learn_template_bool}")
     if not file.filename.endswith(('.pptx', '.PPTX')):
         raise HTTPException(status_code=400, detail="File must be a .pptx file")
 
-    # Save uploaded file
-    upload_path = UPLOAD_DIR / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{file.filename}"
+    # Use temporary file - don't store permanently
+    import tempfile
+    temp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.pptx')
+    upload_path = Path(temp_file.name)
+    temp_file.close()
 
     try:
         with open(upload_path, "wb") as f:
@@ -880,7 +1010,7 @@ async def extract_pptx(
 
         # Determine final template type
         final_template_type = detected_category
-        if use_manual_type and template_type and template_type != 'auto':
+        if use_manual_type_bool and template_type and template_type != 'auto':
             final_template_type = template_type
             detected_confidence = 1.0  # Manual selection = full confidence
 
@@ -926,8 +1056,59 @@ async def extract_pptx(
 
         # Store shapes if requested (now with semantic names and meta tags)
         store_stats = {"new_shapes": 0}
-        if store_shapes:
+        if store_shapes_bool:
             store_stats = store_learned_shapes(slides, str(upload_path), db, final_template_type or 'generic')
+
+        # Learn template layout if requested
+        template_learned = False
+        learned_template_id = None
+        learned_components_count = None
+        learned_layout_rules_dict = None
+
+        if learn_template_bool and final_template_type:
+            try:
+                from auto_learn_pipeline import AutoLearnPipeline
+                pipeline = AutoLearnPipeline(db)
+
+                # Determine slide index (use first specified or 1)
+                learn_slide_idx = indices[0] if indices else 1
+
+                # Learn the template - this extracts layout rules and saves to template_configs
+                # Pass the user-selected template type to override auto-detection
+                override_type = final_template_type if use_manual_type_bool else None
+                print(f"[API] Learning template: use_manual_type={use_manual_type_bool}, final_template_type={final_template_type}, override={override_type}")
+                learned = pipeline.learn_from_pptx(
+                    pptx_path=str(upload_path),
+                    template_name=template_name or f"{final_template_type}_learned",
+                    slide_index=learn_slide_idx,
+                    template_type_override=override_type
+                )
+
+                template_learned = True
+                learned_template_id = learned.id
+                learned_components_count = len(learned.components)
+
+                # Convert layout rules to dict for response
+                if learned.layout_rules:
+                    learned_layout_rules_dict = {
+                        "orientation": learned.layout_rules.orientation,
+                        "width_progression": learned.layout_rules.width_progression,
+                        "height_progression": learned.layout_rules.height_progression,
+                        "stage_spacing_x": learned.layout_rules.stage_spacing_x,
+                        "stage_spacing_y": learned.layout_rules.stage_spacing_y,
+                        "start_x": learned.layout_rules.start_x,
+                        "start_y": learned.layout_rules.start_y,
+                        "label_position": learned.layout_rules.label_position,
+                        "color_palette": learned.layout_rules.color_palette,
+                        "stage_count": learned.layout_rules.stage_count,
+                    }
+
+                print(f"[API] Template learned: {learned_template_id} with {learned_components_count} components")
+            except Exception as learn_error:
+                print(f"[API] Template learning failed: {learn_error}")
+                import traceback
+                traceback.print_exc()
+                # Don't fail the whole request, just skip learning
 
         # Build response with shape details
         total_shapes = sum(s.total_shape_count for s in slides)
@@ -1109,13 +1290,27 @@ async def extract_pptx(
             description=description,
             tags=tag_list,
             # Color theme info
-            color_theme=overall_color_theme
+            color_theme=overall_color_theme,
+            # Template learning info
+            template_learned=template_learned,
+            learned_template_id=learned_template_id,
+            learned_components=learned_components_count,
+            learned_layout_rules=learned_layout_rules_dict
         )
 
     except Exception as e:
         import traceback
         traceback.print_exc()  # Print full traceback to console
         raise HTTPException(status_code=500, detail=str(e))
+
+    finally:
+        # Clean up temporary file - never store uploaded files
+        try:
+            if upload_path.exists():
+                upload_path.unlink()
+                print(f"[API] Cleaned up temp file: {upload_path.name}")
+        except Exception as cleanup_error:
+            print(f"[API] Warning: Could not delete temp file: {cleanup_error}")
 
 
 @app.get("/api/extractions")

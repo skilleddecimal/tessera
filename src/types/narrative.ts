@@ -37,7 +37,9 @@ export type LayoutArchetype =
   | 'porter_five_forces' | 'pestel' | 'risk_matrix'
   | 'bcg_matrix' | 'ansoff_matrix' | 'priority_matrix'
   | 'onion_diagram' | 'hierarchy_vertical' | 'hierarchy_horizontal'
-  | 'screenshot_annotated' | 'mockup_device';
+  | 'screenshot_annotated' | 'mockup_device'
+  // Phase 5: Image & Graph Templates
+  | 'image_text_split' | 'decision_tree' | 'mind_map';
 
 export interface ComparisonSide {
   header: string;
@@ -200,6 +202,10 @@ export interface SlideNarrative {
   contact?: string;
   // New template data
   chartData?: ChartDataPoint[];
+  /** Funnel stages - alias for chartData for clarity */
+  funnelStages?: ChartDataPoint[];
+  /** Funnel stages raw data (backwards compatible) */
+  stages?: Array<{ label: string; value: number | string; description?: string }>;
   swot?: SwotData;
   checklist?: ChecklistItem[];
   bulletItems?: string[];
@@ -219,6 +225,11 @@ export interface SlideNarrative {
   progressMetrics?: ProgressMetric[];
   contactDetails?: ContactDetails;
   sectionNumber?: number;
+  // Image support
+  /** URL or path to image for image-based templates */
+  image_url?: string;
+  /** Position of image in split layouts */
+  image_position?: 'left' | 'right' | 'background' | 'center';
 }
 
 export interface ColorPalette {

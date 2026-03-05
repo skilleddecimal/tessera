@@ -1,93 +1,94 @@
 /**
- * Subtheme System Index
+ * Theme System Index
  *
- * 5 Moods × 4 Themes × 3 Personas = 60 Unique Visual Identities
+ * Themes are extracted from PowerPoint templates and named descriptively
+ * for AI narrator matching based on prompt context/semantics.
  */
 
 export * from './types.js';
-export * from './executive.js';
-export * from './corporate.js';
-export * from './vibrant.js';
-export * from './technical.js';
-export * from './minimal.js';
+export * from './themes.js';
 
-import type { Subtheme, SubthemeRegistry, Mood, Persona } from './types.js';
-import { EXECUTIVE_SUBTHEMES } from './executive.js';
-import { CORPORATE_SUBTHEMES } from './corporate.js';
-import { VIBRANT_SUBTHEMES } from './vibrant.js';
-import { TECHNICAL_SUBTHEMES } from './technical.js';
-import { MINIMAL_SUBTHEMES } from './minimal.js';
+import type { Subtheme, SubthemeRegistry, Mood } from './types.js';
+import { THEME_REGISTRY } from './themes.js';
 
 /**
- * Complete registry of all 60 subthemes
- *
- * 5 Moods × 4 Themes × 3 Personas = 60 Unique Visual Identities
- *
- * Executive (12): midnight_command, obsidian_shield, carbon_slate, royal_ink
- * Corporate (12): arctic_steel, sage_trust, slate_authority, ivory_prestige
- * Vibrant (12): coral_pulse, neon_gradient, sunrise_bloom, electric_mint
- * Technical (12): cyber_dark, terminal_green, blueprint, data_forge
- * Minimal (12): paper_white, warm_ink, mist, charcoal_clean
+ * Theme registry - populated from extracted PowerPoint templates
  */
-export const SUBTHEME_REGISTRY: SubthemeRegistry = {
-  // Executive mood (12 subthemes) - Dark, sophisticated, boardroom-ready
-  ...EXECUTIVE_SUBTHEMES,
-
-  // Corporate mood (12 subthemes) - Light, professional, approachable
-  ...CORPORATE_SUBTHEMES,
-
-  // Vibrant mood (12 subthemes) - Bold, expressive, attention-commanding
-  ...VIBRANT_SUBTHEMES,
-
-  // Technical mood (12 subthemes) - Information-dense, functional, dark themes
-  ...TECHNICAL_SUBTHEMES,
-
-  // Minimal mood (12 subthemes) - Maximum whitespace, typography-driven
-  ...MINIMAL_SUBTHEMES,
-};
+export const SUBTHEME_REGISTRY: SubthemeRegistry = THEME_REGISTRY;
 
 /**
- * Get a subtheme by ID
+ * Get a theme by ID
  */
 export function getSubtheme(id: string): Subtheme | undefined {
   return SUBTHEME_REGISTRY[id];
 }
 
 /**
- * Get all subthemes for a mood
- */
-export function getSubthemesByMood(mood: Mood): Subtheme[] {
-  return Object.values(SUBTHEME_REGISTRY).filter(s => s.mood === mood);
-}
-
-/**
- * Get all subthemes for a persona
- */
-export function getSubthemesByPersona(persona: Persona): Subtheme[] {
-  return Object.values(SUBTHEME_REGISTRY).filter(s => s.persona === persona);
-}
-
-/**
- * Get subtheme by mood, theme name, and persona
- */
-export function getSubthemeByComponents(
-  mood: Mood,
-  theme: string,
-  persona: Persona
-): Subtheme | undefined {
-  const id = `${theme}_${persona.toLowerCase()}`;
-  return SUBTHEME_REGISTRY[id];
-}
-
-/**
- * List all available subtheme IDs
+ * List all available theme IDs
  */
 export function listSubthemeIds(): string[] {
   return Object.keys(SUBTHEME_REGISTRY);
 }
 
 /**
- * Convert subtheme to legacy palette format for backwards compatibility
+ * List all themes with their keywords for selection
+ */
+export function listThemesWithKeywords(): Array<{ id: string; name: string; keywords: string[] }> {
+  return Object.values(SUBTHEME_REGISTRY).map(theme => ({
+    id: theme.id,
+    name: theme.name,
+    keywords: theme.keywords || [],
+  }));
+}
+
+/**
+ * Select best theme based on prompt content
+ * Uses keyword matching and semantic analysis
+ */
+export function selectThemeFromPrompt(prompt: string): Subtheme | undefined {
+  const themes = Object.values(SUBTHEME_REGISTRY);
+  if (themes.length === 0) return undefined;
+
+  const promptLower = prompt.toLowerCase();
+  const words = promptLower.split(/\s+/);
+
+  // Score each theme based on keyword matches
+  const scored = themes.map(theme => {
+    const keywords = theme.keywords || [];
+    let score = 0;
+
+    for (const keyword of keywords) {
+      const keywordLower = keyword.toLowerCase();
+      // Exact word match
+      if (words.includes(keywordLower)) {
+        score += 3;
+      }
+      // Partial match (keyword appears in prompt)
+      else if (promptLower.includes(keywordLower)) {
+        score += 1;
+      }
+    }
+
+    return { theme, score };
+  });
+
+  // Sort by score descending
+  scored.sort((a, b) => b.score - a.score);
+
+  // Return best match, or first theme if no matches
+  return scored[0]?.theme;
+}
+
+/**
+ * Get default theme (first available or undefined)
+ */
+export function getDefaultTheme(): Subtheme | undefined {
+  const ids = listSubthemeIds();
+  return ids.length > 0 ? getSubtheme(ids[0]) : undefined;
+}
+
+/**
+ * Convert theme to legacy palette format for backwards compatibility
  */
 export function subthemeToPalette(subtheme: Subtheme) {
   return {
@@ -105,7 +106,7 @@ export function subthemeToPalette(subtheme: Subtheme) {
 }
 
 /**
- * Convert subtheme to legacy brand tokens for backwards compatibility
+ * Convert theme to legacy brand tokens for backwards compatibility
  */
 export function subthemeToBrandTokens(subtheme: Subtheme): {
   border_radius: 'sharp' | 'soft' | 'rounded';
@@ -140,89 +141,11 @@ export function subthemeToBrandTokens(subtheme: Subtheme): {
 }
 
 /**
- * Convert subtheme to legacy font pairing for backwards compatibility
+ * Convert theme to legacy font pairing for backwards compatibility
  */
 export function subthemeToFonts(subtheme: Subtheme) {
   return {
     header: subtheme.typography.headerFont,
     body: subtheme.typography.bodyFont,
   };
-}
-
-/**
- * Default subtheme for new presentations
- */
-export const DEFAULT_SUBTHEME = 'midnight_command_a';
-
-/**
- * Infer persona from audience context
- */
-export function inferPersona(audienceHints: string[]): Persona {
-  const decisionMakerKeywords = [
-    'board', 'director', 'ceo', 'cfo', 'coo', 'cto', 'executive', 'c-suite',
-    'investor', 'vc', 'pe', 'fund', 'wealth', 'client', 'regulator', 'buyer',
-  ];
-
-  const collaboratorKeywords = [
-    'team', 'internal', 'manager', 'project', 'sprint', 'roadmap', 'sync',
-    'review', 'training', 'onboarding', 'partner', 'peer', 'colleague',
-  ];
-
-  const externalKeywords = [
-    'conference', 'keynote', 'webinar', 'prospect', 'media', 'press',
-    'public', 'social', 'launch', 'demo', 'pitch', 'marketing',
-  ];
-
-  const lower = audienceHints.map(h => h.toLowerCase());
-
-  const aScore = lower.filter(h => decisionMakerKeywords.some(k => h.includes(k))).length;
-  const bScore = lower.filter(h => collaboratorKeywords.some(k => h.includes(k))).length;
-  const cScore = lower.filter(h => externalKeywords.some(k => h.includes(k))).length;
-
-  if (aScore >= bScore && aScore >= cScore) return 'A';
-  if (cScore >= bScore) return 'C';
-  return 'B';
-}
-
-/**
- * Infer mood from narrative content
- */
-export function inferMood(contentHints: string[]): Mood {
-  const executiveKeywords = [
-    'board', 'quarterly', 'earnings', 'strategy', 'governance', 'fiduciary',
-    'acquisition', 'merger', 'ipo', 'valuation', 'capital',
-  ];
-
-  const technicalKeywords = [
-    'architecture', 'system', 'infrastructure', 'security', 'api', 'database',
-    'deployment', 'devops', 'cloud', 'network', 'protocol', 'encryption',
-  ];
-
-  const vibrantKeywords = [
-    'launch', 'campaign', 'brand', 'creative', 'event', 'celebration',
-    'social', 'viral', 'engagement', 'community',
-  ];
-
-  const minimalKeywords = [
-    'research', 'academic', 'whitepaper', 'analysis', 'methodology',
-    'findings', 'hypothesis', 'data', 'study',
-  ];
-
-  const lower = contentHints.map(h => h.toLowerCase());
-
-  const execScore = lower.filter(h => executiveKeywords.some(k => h.includes(k))).length;
-  const techScore = lower.filter(h => technicalKeywords.some(k => h.includes(k))).length;
-  const vibrantScore = lower.filter(h => vibrantKeywords.some(k => h.includes(k))).length;
-  const minimalScore = lower.filter(h => minimalKeywords.some(k => h.includes(k))).length;
-
-  const scores = [
-    { mood: 'executive' as Mood, score: execScore },
-    { mood: 'technical' as Mood, score: techScore },
-    { mood: 'vibrant' as Mood, score: vibrantScore },
-    { mood: 'minimal' as Mood, score: minimalScore },
-  ];
-
-  const max = scores.reduce((a, b) => (b.score > a.score ? b : a));
-  if (max.score > 0) return max.mood;
-  return 'corporate'; // Default
 }
