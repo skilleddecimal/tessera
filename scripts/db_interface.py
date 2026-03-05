@@ -75,7 +75,7 @@ class TemplateRecord:
 
 @dataclass
 class TemplateStyleRecord:
-    """Template style record from database."""
+    """Template style record from database (legacy - for backward compatibility)."""
     id: str
     template_id: str
     style_name: str
@@ -84,6 +84,24 @@ class TemplateStyleRecord:
     source_pptx: Optional[str] = None
     source_slide: Optional[int] = None
     confidence_score: float = 0.0
+
+
+@dataclass
+class UnifiedStyleRecord:
+    """Unified template style record from the new schema."""
+    id: str
+    template_type: str
+    style_name: str
+    config: Dict[str, Any]
+    design_language: Optional[Dict[str, Any]] = None
+    source_pptx: Optional[str] = None
+    source_slide: Optional[int] = None
+    confidence_score: float = 0.0
+    stage_count: Optional[int] = None
+    orientation: Optional[str] = None
+    is_builtin: bool = False
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
 
 
 @dataclass
@@ -391,34 +409,334 @@ class ShapeDB:
         finally:
             conn.close()
 
-    def get_template_styles(self, template_id: str) -> List[TemplateStyleRecord]:
-        """Get all styles for a template."""
+    def get_template_styles(self, template_type: str) -> List[TemplateStyleRecord]:
+        """Get all styles for a template type (e.g., 'funnel', 'timeline')."""
         conn = self._get_conn()
         try:
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT * FROM template_styles WHERE template_id = ?
-            """, (template_id,))
+                SELECT * FROM template_styles WHERE template_type = ?
+            """, (template_type,))
             return [self._row_to_style(row) for row in cursor.fetchall()]
         finally:
             conn.close()
 
     def _row_to_style(self, row: sqlite3.Row) -> TemplateStyleRecord:
-        """Convert database row to TemplateStyleRecord."""
+        """Convert database row to TemplateStyleRecord (legacy)."""
         config = None
         if row['config_json']:
             config = json.loads(row['config_json'])
 
+        # Handle both old and new schema - use template_type as the identifier
+        row_keys = row.keys() if hasattr(row, 'keys') else []
+        template_id = ''
+        if 'template_id' in row_keys:
+            template_id = row['template_id'] or ''
+        elif 'template_type' in row_keys:
+            template_id = row['template_type'] or ''
+        function_name = row['function_name'] if 'function_name' in row_keys else None
+
         return TemplateStyleRecord(
             id=row['id'],
-            template_id=row['template_id'],
+            template_id=template_id,
             style_name=row['style_name'],
-            function_name=row['function_name'],
+            function_name=function_name,
             config=config,
             source_pptx=row['source_pptx'],
             source_slide=row['source_slide'],
             confidence_score=row['confidence_score'] or 0.0
         )
+
+    # ========== UNIFIED Style Operations (New Schema) ==========
+
+    def save_style(
+        self,
+        style_id: str,
+        template_type: str,
+        style_name: str,
+        config: Dict[str, Any],
+        design_language: Optional[Dict[str, Any]] = None,
+        source_pptx: Optional[str] = None,
+        source_slide: Optional[int] = None,
+        confidence_score: float = 0.0,
+        stage_count: Optional[int] = None,
+        orientation: Optional[str] = None,
+        is_builtin: bool = False
+    ) -> bool:
+        """
+        Save a style to the unified template_styles table.
+
+        Args:
+            style_id: Unique ID for the style
+            template_type: Type of template (funnel, pyramid, etc.)
+            style_name: Human-readable name
+            config: Full configuration JSON (LearnedTemplate dict)
+            design_language: Optional design language analysis
+            source_pptx: Source PPTX file path
+            source_slide: Source slide index
+            confidence_score: Confidence from learning (0-1)
+            stage_count: Number of stages
+            orientation: vertical/horizontal
+            is_builtin: Whether this is a built-in style
+
+        Returns:
+            True if successful
+        """
+        conn = self._get_conn()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO template_styles (
+                    id, template_type, style_name, config_json, design_language_json,
+                    source_pptx, source_slide, confidence_score,
+                    stage_count, orientation, is_builtin, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                style_id,
+                template_type,
+                style_name,
+                json.dumps(config),
+                json.dumps(design_language) if design_language else None,
+                source_pptx,
+                source_slide,
+                confidence_score,
+                stage_count,
+                orientation,
+                1 if is_builtin else 0,
+                datetime.now().isoformat()
+            ))
+            conn.commit()
+            print(f"[ShapeDB] Saved style: {style_name} ({template_type})")
+            return True
+        except Exception as e:
+            print(f"[ShapeDB] Failed to save style: {e}")
+            return False
+        finally:
+            conn.close()
+
+    def get_style(self, style_id: str) -> Optional[UnifiedStyleRecord]:
+        """Get a style by ID."""
+        conn = self._get_conn()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM template_styles WHERE id = ?", (style_id,))
+            row = cursor.fetchone()
+            if row:
+                return self._row_to_unified_style(row)
+            return None
+        finally:
+            conn.close()
+
+    def get_styles_by_type(
+        self,
+        template_type: str,
+        include_builtin: bool = True,
+        limit: int = 100
+    ) -> List[UnifiedStyleRecord]:
+        """
+        Get all styles for a template type, sorted by confidence.
+
+        Args:
+            template_type: Type to filter by (funnel, pyramid, etc.)
+            include_builtin: Whether to include built-in styles
+            limit: Maximum number of styles to return
+
+        Returns:
+            List of UnifiedStyleRecord sorted by confidence descending
+        """
+        conn = self._get_conn()
+        try:
+            cursor = conn.cursor()
+            if include_builtin:
+                cursor.execute("""
+                    SELECT * FROM template_styles
+                    WHERE template_type = ?
+                    ORDER BY confidence_score DESC
+                    LIMIT ?
+                """, (template_type, limit))
+            else:
+                cursor.execute("""
+                    SELECT * FROM template_styles
+                    WHERE template_type = ? AND is_builtin = 0
+                    ORDER BY confidence_score DESC
+                    LIMIT ?
+                """, (template_type, limit))
+
+            return [self._row_to_unified_style(row) for row in cursor.fetchall()]
+        finally:
+            conn.close()
+
+    def get_all_styles(
+        self,
+        include_builtin: bool = True,
+        limit: int = 1000
+    ) -> List[UnifiedStyleRecord]:
+        """Get all styles across all template types."""
+        conn = self._get_conn()
+        try:
+            cursor = conn.cursor()
+            if include_builtin:
+                cursor.execute("""
+                    SELECT * FROM template_styles
+                    ORDER BY template_type, confidence_score DESC
+                    LIMIT ?
+                """, (limit,))
+            else:
+                cursor.execute("""
+                    SELECT * FROM template_styles
+                    WHERE is_builtin = 0
+                    ORDER BY template_type, confidence_score DESC
+                    LIMIT ?
+                """, (limit,))
+
+            return [self._row_to_unified_style(row) for row in cursor.fetchall()]
+        finally:
+            conn.close()
+
+    def delete_style(self, style_id: str) -> bool:
+        """Delete a style by ID."""
+        conn = self._get_conn()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM template_styles WHERE id = ?", (style_id,))
+            conn.commit()
+            deleted = cursor.rowcount > 0
+            if deleted:
+                print(f"[ShapeDB] Deleted style: {style_id}")
+            return deleted
+        except Exception as e:
+            print(f"[ShapeDB] Failed to delete style: {e}")
+            return False
+        finally:
+            conn.close()
+
+    def count_styles(self, template_type: Optional[str] = None) -> Dict[str, int]:
+        """
+        Count styles by template type.
+
+        Args:
+            template_type: Optional filter
+
+        Returns:
+            Dict mapping template_type to count
+        """
+        conn = self._get_conn()
+        try:
+            cursor = conn.cursor()
+            if template_type:
+                cursor.execute("""
+                    SELECT template_type, COUNT(*) as count,
+                           SUM(CASE WHEN is_builtin = 1 THEN 1 ELSE 0 END) as builtin_count
+                    FROM template_styles
+                    WHERE template_type = ?
+                    GROUP BY template_type
+                """, (template_type,))
+            else:
+                cursor.execute("""
+                    SELECT template_type, COUNT(*) as count,
+                           SUM(CASE WHEN is_builtin = 1 THEN 1 ELSE 0 END) as builtin_count
+                    FROM template_styles
+                    GROUP BY template_type
+                """)
+
+            result = {}
+            for row in cursor.fetchall():
+                result[row['template_type']] = {
+                    'total': row['count'],
+                    'builtin': row['builtin_count'] or 0,
+                    'learned': row['count'] - (row['builtin_count'] or 0)
+                }
+            return result
+
+        except Exception as e:
+            print(f"[ShapeDB] Count styles query failed: {e}")
+            return {}
+        finally:
+            conn.close()
+
+    def get_style_types(self) -> List[str]:
+        """Get list of all template types that have styles."""
+        conn = self._get_conn()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT DISTINCT template_type FROM template_styles ORDER BY template_type
+            """)
+            return [row['template_type'] for row in cursor.fetchall()]
+        finally:
+            conn.close()
+
+    def update_design_language(
+        self,
+        style_id: str,
+        design_language: Dict[str, Any]
+    ) -> bool:
+        """Update the design language for an existing style."""
+        conn = self._get_conn()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE template_styles
+                SET design_language_json = ?, updated_at = ?
+                WHERE id = ?
+            """, (
+                json.dumps(design_language),
+                datetime.now().isoformat(),
+                style_id
+            ))
+            conn.commit()
+            return cursor.rowcount > 0
+        except Exception as e:
+            print(f"[ShapeDB] Failed to update design language: {e}")
+            return False
+        finally:
+            conn.close()
+
+    def _row_to_unified_style(self, row: sqlite3.Row) -> UnifiedStyleRecord:
+        """Convert database row to UnifiedStyleRecord."""
+        config = {}
+        if row['config_json']:
+            try:
+                config = json.loads(row['config_json'])
+            except json.JSONDecodeError:
+                pass
+
+        design_language = None
+        if row['design_language_json']:
+            try:
+                design_language = json.loads(row['design_language_json'])
+            except json.JSONDecodeError:
+                pass
+
+        return UnifiedStyleRecord(
+            id=row['id'],
+            template_type=row['template_type'],
+            style_name=row['style_name'],
+            config=config,
+            design_language=design_language,
+            source_pptx=row['source_pptx'],
+            source_slide=row['source_slide'],
+            confidence_score=row['confidence_score'] or 0.0,
+            stage_count=row['stage_count'],
+            orientation=row['orientation'],
+            is_builtin=bool(row['is_builtin']),
+            created_at=row['created_at'],
+            updated_at=row['updated_at']
+        )
+
+    def generate_style_id(self, template_type: str, prefix: str = "style") -> str:
+        """Generate a unique style ID for a template type."""
+        conn = self._get_conn()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT COUNT(*) FROM template_styles
+                WHERE id LIKE ?
+            """, (f"{prefix}_{template_type}_%",))
+            count = cursor.fetchone()[0]
+            return f"{prefix}_{template_type}_{count + 1:03d}"
+        finally:
+            conn.close()
 
     # ========== Learning History ==========
 
@@ -603,69 +921,41 @@ class ShapeDB:
 
     # ========== Learned Template Operations ==========
 
-    def save_learned_template(self, template: 'LearnedTemplate') -> bool:
+    def save_learned_template(
+        self,
+        template: 'LearnedTemplate',
+        design_language: Optional[Dict[str, Any]] = None
+    ) -> bool:
         """
-        Save a learned template with all its components.
+        Save a learned template to the unified template_styles table.
 
         Args:
             template: LearnedTemplate object to persist
+            design_language: Optional design language analysis
 
         Returns:
             True if successful, False otherwise
         """
-        conn = self._get_conn()
-        try:
-            cursor = conn.cursor()
+        stage_count = None
+        orientation = None
+        if template.layout_rules:
+            stage_count = template.layout_rules.stage_count
+            orientation = template.layout_rules.orientation
 
-            # First, ensure the template entry exists in templates table
-            cursor.execute("""
-                INSERT OR REPLACE INTO templates (
-                    id, name, description, category, is_builtin, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-            """, (
-                template.id,
-                template.name,
-                f"Learned from {template.source_pptx}",
-                template.template_type,
-                False,
-                datetime.now().isoformat()
-            ))
-
-            # Save full config to template_configs
-            config_json = json.dumps(template.to_dict())
-
-            stage_count = None
-            orientation = None
-            if template.layout_rules:
-                stage_count = template.layout_rules.stage_count
-                orientation = template.layout_rules.orientation
-
-            cursor.execute("""
-                INSERT OR REPLACE INTO template_configs (
-                    template_id, template_type, config_json, source_pptx,
-                    source_slide, confidence_score, stage_count, orientation, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                template.id,
-                template.template_type,
-                config_json,
-                template.source_pptx,
-                template.source_slide,
-                template.confidence,
-                stage_count,
-                orientation,
-                datetime.now().isoformat()
-            ))
-
-            conn.commit()
-            print(f"[ShapeDB] Saved learned template: {template.name} ({template.template_type})")
-            return True
-
-        except Exception as e:
-            print(f"[ShapeDB] Failed to save template: {e}")
-            return False
-        finally:
-            conn.close()
+        # Use the unified save_style method
+        return self.save_style(
+            style_id=template.id,
+            template_type=template.template_type,
+            style_name=template.name,
+            config=template.to_dict(),
+            design_language=design_language,
+            source_pptx=template.source_pptx,
+            source_slide=template.source_slide,
+            confidence_score=template.confidence,
+            stage_count=stage_count,
+            orientation=orientation,
+            is_builtin=False
+        )
 
     def load_learned_template(self, template_id: str) -> Optional[Dict[str, Any]]:
         """
@@ -677,26 +967,14 @@ class ShapeDB:
         Returns:
             Dict containing the template config, or None if not found
         """
-        conn = self._get_conn()
-        try:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT config_json FROM template_configs WHERE template_id = ?",
-                (template_id,)
-            )
-            row = cursor.fetchone()
-            if row:
-                return json.loads(row['config_json'])
-            return None
-        except Exception as e:
-            print(f"[ShapeDB] Failed to load template: {e}")
-            return None
-        finally:
-            conn.close()
+        style = self.get_style(template_id)
+        if style:
+            return style.config
+        return None
 
     def get_templates_by_type(self, template_type: str) -> List[Dict[str, Any]]:
         """
-        Get all learned templates of a specific type.
+        Get all learned templates of a specific type (excludes builtin).
 
         Args:
             template_type: Type to filter by (funnel, pyramid, process, etc.)
@@ -704,62 +982,17 @@ class ShapeDB:
         Returns:
             List of template config dicts
         """
-        conn = self._get_conn()
-        try:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT template_id, template_type, config_json, source_pptx,
-                       source_slide, confidence_score, stage_count, orientation
-                FROM template_configs
-                WHERE template_type = ?
-                ORDER BY confidence_score DESC
-            """, (template_type,))
-
-            templates = []
-            for row in cursor.fetchall():
-                try:
-                    config = json.loads(row['config_json'])
-                    templates.append(config)
-                except json.JSONDecodeError:
-                    continue
-            return templates
-
-        except Exception as e:
-            print(f"[ShapeDB] Failed to get templates: {e}")
-            return []
-        finally:
-            conn.close()
+        styles = self.get_styles_by_type(template_type, include_builtin=False)
+        return [s.config for s in styles]
 
     def get_all_learned_templates(self) -> List[Dict[str, Any]]:
-        """Get all learned templates from database."""
-        conn = self._get_conn()
-        try:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT template_id, template_type, config_json, source_pptx,
-                       source_slide, confidence_score, stage_count, orientation
-                FROM template_configs
-                ORDER BY template_type, confidence_score DESC
-            """)
-
-            templates = []
-            for row in cursor.fetchall():
-                try:
-                    config = json.loads(row['config_json'])
-                    templates.append(config)
-                except json.JSONDecodeError:
-                    continue
-            return templates
-
-        except Exception as e:
-            print(f"[ShapeDB] Failed to get all templates: {e}")
-            return []
-        finally:
-            conn.close()
+        """Get all learned templates from database (excludes builtin)."""
+        styles = self.get_all_styles(include_builtin=False)
+        return [s.config for s in styles]
 
     def count_learned_templates(self, template_type: str = None) -> Dict[str, int]:
         """
-        Count learned templates by type.
+        Count learned templates by type (excludes builtin).
 
         Args:
             template_type: Optional filter
@@ -767,43 +1000,210 @@ class ShapeDB:
         Returns:
             Dict mapping template_type to count
         """
-        conn = self._get_conn()
-        try:
-            cursor = conn.cursor()
-            if template_type:
-                cursor.execute("""
-                    SELECT template_type, COUNT(*) as count
-                    FROM template_configs
-                    WHERE template_type = ?
-                    GROUP BY template_type
-                """, (template_type,))
-            else:
-                cursor.execute("""
-                    SELECT template_type, COUNT(*) as count
-                    FROM template_configs
-                    GROUP BY template_type
-                """)
-
-            return {row['template_type']: row['count'] for row in cursor.fetchall()}
-
-        except Exception as e:
-            print(f"[ShapeDB] Count query failed: {e}")
-            return {}
-        finally:
-            conn.close()
+        counts = self.count_styles(template_type)
+        # Return only learned counts
+        return {t: c['learned'] for t, c in counts.items()}
 
     def delete_learned_template(self, template_id: str) -> bool:
         """Delete a learned template from database."""
+        return self.delete_style(template_id)
+
+    # ========== Text Zone Operations ==========
+
+    def store_text_zones(self, template_id: str, zones: List[Dict[str, Any]]) -> int:
+        """
+        Store text zones for a template.
+
+        Args:
+            template_id: The template ID to associate zones with
+            zones: List of TextZone dictionaries
+
+        Returns:
+            Number of zones stored
+        """
         conn = self._get_conn()
         try:
             cursor = conn.cursor()
-            cursor.execute("DELETE FROM template_configs WHERE template_id = ?", (template_id,))
-            cursor.execute("DELETE FROM templates WHERE id = ? AND is_builtin = 0", (template_id,))
+
+            # Delete existing zones for this template
+            cursor.execute("DELETE FROM text_zones WHERE template_id = ?", (template_id,))
+
+            stored = 0
+            for zone in zones:
+                # Build style_config JSON
+                style_config = json.dumps({
+                    'font_family': zone.get('font_family'),
+                    'font_color': zone.get('font_color'),
+                    'font_weight': zone.get('font_weight'),
+                })
+
+                cursor.execute("""
+                    INSERT INTO text_zones (
+                        template_id, zone_id, zone_type,
+                        x, y, width, height,
+                        rel_x, rel_y, rel_width, rel_height,
+                        stage_index, shape_id,
+                        max_chars, min_font_size, max_font_size, alignment,
+                        style_config, priority, source, original_text
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    template_id,
+                    zone.get('zone_id', f'zone_{stored}'),
+                    zone.get('zone_type', 'freeform'),
+                    zone.get('x', 0),
+                    zone.get('y', 0),
+                    zone.get('width', 1),
+                    zone.get('height', 0.5),
+                    zone.get('rel_x', 0),
+                    zone.get('rel_y', 0),
+                    zone.get('rel_width', 0.1),
+                    zone.get('rel_height', 0.05),
+                    zone.get('stage_index'),
+                    zone.get('shape_id'),
+                    zone.get('max_chars', 100),
+                    zone.get('min_font_size', 10),
+                    zone.get('max_font_size', 24),
+                    zone.get('alignment', 'left'),
+                    style_config,
+                    zone.get('priority', 5),
+                    zone.get('source', 'learned'),
+                    zone.get('original_text', ''),
+                ))
+                stored += 1
+
             conn.commit()
-            return cursor.rowcount > 0
+            print(f"[ShapeDB] Stored {stored} text zones for template {template_id}")
+            return stored
+
         except Exception as e:
-            print(f"[ShapeDB] Failed to delete template: {e}")
+            print(f"[ShapeDB] Failed to store text zones: {e}")
+            return 0
+        finally:
+            conn.close()
+
+    def get_text_zones(self, template_id: str) -> List[Dict[str, Any]]:
+        """
+        Get text zones for a template.
+
+        Args:
+            template_id: The template ID to get zones for
+
+        Returns:
+            List of TextZone dictionaries
+        """
+        conn = self._get_conn()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM text_zones
+                WHERE template_id = ?
+                ORDER BY priority DESC
+            """, (template_id,))
+
+            zones = []
+            for row in cursor.fetchall():
+                # Parse style_config
+                style_config = {}
+                if row['style_config']:
+                    try:
+                        style_config = json.loads(row['style_config'])
+                    except json.JSONDecodeError:
+                        pass
+
+                zone = {
+                    'zone_id': row['zone_id'],
+                    'zone_type': row['zone_type'],
+                    'x': row['x'],
+                    'y': row['y'],
+                    'width': row['width'],
+                    'height': row['height'],
+                    'rel_x': row['rel_x'],
+                    'rel_y': row['rel_y'],
+                    'rel_width': row['rel_width'],
+                    'rel_height': row['rel_height'],
+                    'stage_index': row['stage_index'],
+                    'shape_id': row['shape_id'],
+                    'max_chars': row['max_chars'],
+                    'min_font_size': row['min_font_size'],
+                    'max_font_size': row['max_font_size'],
+                    'alignment': row['alignment'],
+                    'font_family': style_config.get('font_family'),
+                    'font_color': style_config.get('font_color'),
+                    'font_weight': style_config.get('font_weight'),
+                    'priority': row['priority'],
+                    'source': row['source'],
+                    'original_text': row['original_text'],
+                }
+                zones.append(zone)
+
+            return zones
+
+        except Exception as e:
+            print(f"[ShapeDB] Failed to get text zones: {e}")
+            return []
+        finally:
+            conn.close()
+
+    def get_text_zones_by_type(self, template_id: str, zone_type: str) -> List[Dict[str, Any]]:
+        """
+        Get text zones of a specific type for a template.
+
+        Args:
+            template_id: The template ID
+            zone_type: Zone type to filter ('title', 'subtitle', 'label', 'description', 'freeform')
+
+        Returns:
+            List of TextZone dictionaries
+        """
+        all_zones = self.get_text_zones(template_id)
+        return [z for z in all_zones if z['zone_type'] == zone_type]
+
+    def delete_text_zones(self, template_id: str) -> bool:
+        """Delete all text zones for a template."""
+        conn = self._get_conn()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM text_zones WHERE template_id = ?", (template_id,))
+            conn.commit()
+            return True
+        except Exception as e:
+            print(f"[ShapeDB] Failed to delete text zones: {e}")
             return False
+        finally:
+            conn.close()
+
+    def count_text_zones(self, template_id: str = None) -> Dict[str, int]:
+        """
+        Count text zones, optionally by template.
+
+        Args:
+            template_id: Optional template ID to filter
+
+        Returns:
+            Dict mapping zone_type to count
+        """
+        conn = self._get_conn()
+        try:
+            cursor = conn.cursor()
+            if template_id:
+                cursor.execute("""
+                    SELECT zone_type, COUNT(*) as count
+                    FROM text_zones
+                    WHERE template_id = ?
+                    GROUP BY zone_type
+                """, (template_id,))
+            else:
+                cursor.execute("""
+                    SELECT zone_type, COUNT(*) as count
+                    FROM text_zones
+                    GROUP BY zone_type
+                """)
+
+            return {row['zone_type']: row['count'] for row in cursor.fetchall()}
+
+        except Exception as e:
+            print(f"[ShapeDB] Count zones query failed: {e}")
+            return {}
         finally:
             conn.close()
 

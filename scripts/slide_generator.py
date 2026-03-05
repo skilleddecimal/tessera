@@ -711,7 +711,8 @@ class SlideGenerator:
             try:
                 self.registry = TemplateRegistry()
                 template_counts = self.registry.count_templates()
-                total = sum(template_counts.values())
+                # count_templates returns {'type': {'total': n, 'builtin': n, 'learned': n}}
+                total = sum(c.get('total', 0) if isinstance(c, dict) else c for c in template_counts.values())
                 print(f"[SlideGenerator] Template registry enabled ({total} learned templates)")
             except Exception as e:
                 print(f"[SlideGenerator] Registry init failed: {e}")
@@ -2325,8 +2326,8 @@ Keep the same template type: {content.template_type}
             return False
 
         try:
-            # Convert colors to hex strings
-            hex_colors = [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in colors]
+            # Convert colors to hex strings (without # prefix for RGBColor.from_string)
+            hex_colors = [f"{r:02x}{g:02x}{b:02x}" for r, g, b in colors]
 
             # Generate using the learned template
             self.template_generator.generate(
