@@ -179,6 +179,7 @@ class BorderStyle:
     join_type: str = "round"              # 'round', 'bevel', 'miter'
     compound_type: str = "single"         # 'single', 'double', 'thick-thin', 'thin-thick'
     corner_radius: float = 0.0            # For rounded rectangles, in points
+    opacity: float = 1.0                  # Line transparency (0.0 = fully transparent, 1.0 = opaque)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -732,6 +733,8 @@ class ExtractedShapeExtended:
     geometry_hash: str = ""               # For deduplication
     pptx_shape_name: str = ""             # Original PPTX shape name
     has_adjustments: bool = False         # Shape has custom adjustment handles
+    # Curve-aware path data (normalized 0-1 with viewbox)
+    path_data: Optional[Dict[str, Any]] = None  # Full curve-aware path with Bezier control points
 
     # Semantic naming and meta tags
     semantic_name: str = ""               # Human-readable semantic name
@@ -745,6 +748,9 @@ class ExtractedShapeExtended:
 
     # Shape applicability for template compatibility
     applicability: Optional[ShapeApplicability] = None  # Template compatibility info
+
+    # Z-order (layer position from PPTX - higher = on top)
+    z_order: int = 0
 
     def to_fingerprint(self) -> ShapeFingerprint:
         """Convert to fingerprint for matching."""
@@ -803,6 +809,8 @@ class ExtractedShapeExtended:
         # Convert applicability to dict
         if self.applicability:
             d['applicability'] = self.applicability.to_dict()
+        # Include path_data as-is (already dict or None)
+        # path_data contains viewbox and normalized segments with full Bezier curves
         return d
 
 
@@ -1305,29 +1313,54 @@ def extract_color(color_obj) -> str:
             except (AttributeError, TypeError, ValueError):
                 pass
 
-            # Try theme color - map common theme colors to reasonable defaults
+            # Try theme color - use actual theme colors if available, else fallback
             try:
                 from pptx.enum.dml import MSO_THEME_COLOR
                 theme = color_obj.theme_color
                 if theme is not None:
-                    # Map theme colors to reasonable RGB defaults
+                    # Map MSO_THEME_COLOR enum to theme key names
+                    theme_key_map = {
+                        MSO_THEME_COLOR.ACCENT_1: "accent1",
+                        MSO_THEME_COLOR.ACCENT_2: "accent2",
+                        MSO_THEME_COLOR.ACCENT_3: "accent3",
+                        MSO_THEME_COLOR.ACCENT_4: "accent4",
+                        MSO_THEME_COLOR.ACCENT_5: "accent5",
+                        MSO_THEME_COLOR.ACCENT_6: "accent6",
+                        MSO_THEME_COLOR.DARK_1: "dk1",
+                        MSO_THEME_COLOR.DARK_2: "dk2",
+                        MSO_THEME_COLOR.LIGHT_1: "lt1",
+                        MSO_THEME_COLOR.LIGHT_2: "lt2",
+                        MSO_THEME_COLOR.BACKGROUND_1: "bg1",
+                        MSO_THEME_COLOR.BACKGROUND_2: "bg2",
+                        MSO_THEME_COLOR.TEXT_1: "tx1",
+                        MSO_THEME_COLOR.TEXT_2: "tx2",
+                    }
+
+                    theme_key = theme_key_map.get(theme, "")
+                    if theme_key:
+                        # Try to get actual theme color
+                        actual_color = get_theme_color(theme_key)
+                        if actual_color:
+                            return actual_color
+
+                    # Fallback to defaults if theme not loaded
                     theme_defaults = {
-                        MSO_THEME_COLOR.ACCENT_1: "4472C4",  # Blue
-                        MSO_THEME_COLOR.ACCENT_2: "ED7D31",  # Orange
-                        MSO_THEME_COLOR.ACCENT_3: "A5A5A5",  # Gray
-                        MSO_THEME_COLOR.ACCENT_4: "FFC000",  # Gold
-                        MSO_THEME_COLOR.ACCENT_5: "5B9BD5",  # Light blue
-                        MSO_THEME_COLOR.ACCENT_6: "70AD47",  # Green
-                        MSO_THEME_COLOR.DARK_1: "000000",    # Black
-                        MSO_THEME_COLOR.DARK_2: "44546A",    # Dark gray-blue
-                        MSO_THEME_COLOR.LIGHT_1: "FFFFFF",   # White
-                        MSO_THEME_COLOR.LIGHT_2: "E7E6E6",   # Light gray
+                        MSO_THEME_COLOR.ACCENT_1: "4472C4",
+                        MSO_THEME_COLOR.ACCENT_2: "ED7D31",
+                        MSO_THEME_COLOR.ACCENT_3: "A5A5A5",
+                        MSO_THEME_COLOR.ACCENT_4: "FFC000",
+                        MSO_THEME_COLOR.ACCENT_5: "5B9BD5",
+                        MSO_THEME_COLOR.ACCENT_6: "70AD47",
+                        MSO_THEME_COLOR.DARK_1: "000000",
+                        MSO_THEME_COLOR.DARK_2: "44546A",
+                        MSO_THEME_COLOR.LIGHT_1: "FFFFFF",
+                        MSO_THEME_COLOR.LIGHT_2: "E7E6E6",
                         MSO_THEME_COLOR.BACKGROUND_1: "FFFFFF",
                         MSO_THEME_COLOR.BACKGROUND_2: "E7E6E6",
                         MSO_THEME_COLOR.TEXT_1: "000000",
                         MSO_THEME_COLOR.TEXT_2: "44546A",
                     }
-                    return theme_defaults.get(theme, "808080")  # Default gray
+                    return theme_defaults.get(theme, "808080")
             except (AttributeError, ImportError):
                 pass
     except (AttributeError, TypeError, ValueError):
@@ -1367,6 +1400,54 @@ def extract_fill(shape) -> Tuple[str, List[str]]:
             pass
 
     return solid, gradient
+
+
+def _extract_gradient_stop_alphas(xml: str) -> Dict[int, float]:
+    """
+    Extract alpha values specifically from gradient stops (a:gs elements).
+
+    This avoids capturing alpha values from effects (shadows, glows, etc.)
+    by parsing the gradient stop structure directly.
+
+    Args:
+        xml: Shape element XML string
+
+    Returns:
+        Dictionary mapping stop index to alpha value (0.0-1.0)
+    """
+    alphas = {}
+
+    # Find the gradient fill and its stops list
+    # Pattern: <a:gradFill>...<a:gsLst>...<a:gs pos="X">...<a:alpha val="Y"/>...</a:gs>...</a:gsLst>...</a:gradFill>
+    grad_fill_match = re.search(r'<a:gradFill[^>]*>(.*?)</a:gradFill>', xml, re.DOTALL)
+    if not grad_fill_match:
+        return alphas
+
+    grad_fill_xml = grad_fill_match.group(1)
+
+    # Find the gradient stops list
+    gs_lst_match = re.search(r'<a:gsLst>(.*?)</a:gsLst>', grad_fill_xml, re.DOTALL)
+    if not gs_lst_match:
+        return alphas
+
+    gs_lst_xml = gs_lst_match.group(1)
+
+    # Find each gradient stop and extract its alpha
+    # Each stop is: <a:gs pos="...">...<a:srgbClr/schemeClr>...<a:alpha val="..."/>...</a:gs>
+    stop_pattern = r'<a:gs[^>]*>(.*?)</a:gs>'
+    stops = re.findall(stop_pattern, gs_lst_xml, re.DOTALL)
+
+    for idx, stop_xml in enumerate(stops):
+        # Look for alpha within this specific stop's color element
+        # Alpha can be inside <a:srgbClr>, <a:schemeClr>, or <a:sysClr>
+        alpha_match = re.search(r'<a:alpha val="(\d+)"', stop_xml)
+        if alpha_match:
+            # PPTX alpha is in 1/100000 scale (100000 = 100%)
+            alphas[idx] = int(alpha_match.group(1)) / 100000.0
+        else:
+            alphas[idx] = 1.0  # Default to fully opaque
+
+    return alphas
 
 
 def extract_gradient_info(shape) -> Optional[GradientInfo]:
@@ -1419,20 +1500,16 @@ def extract_gradient_info(shape) -> Optional[GradientInfo]:
         # Extract gradient stops with positions
         stops = []
         try:
+            # Parse gradient stops from XML for accurate alpha extraction
+            xml = shape._element.xml
+            gradient_stop_alphas = _extract_gradient_stop_alphas(xml)
+
             for idx, stop in enumerate(fill.gradient_stops):
                 stop_data = {
                     'color': extract_color(stop.color),
                     'position': stop.position if hasattr(stop, 'position') and stop.position else idx / max(len(fill.gradient_stops) - 1, 1),
-                    'alpha': 1.0
+                    'alpha': gradient_stop_alphas.get(idx, 1.0)  # Use extracted alpha or default to 1.0
                 }
-                # Try to get alpha from XML
-                try:
-                    xml = shape._element.xml
-                    alpha_matches = re.findall(r'<a:alpha val="(\d+)"', xml)
-                    if idx < len(alpha_matches):
-                        stop_data['alpha'] = int(alpha_matches[idx]) / 100000.0
-                except:
-                    pass
                 stops.append(stop_data)
         except:
             pass
@@ -1893,6 +1970,20 @@ def extract_border_style(shape) -> Optional[BorderStyle]:
                     emu_to_inches(shape.height) if shape.height else 1
                 ) * 72  # Convert to points
 
+        # Line opacity/transparency
+        # Structure: <a:ln ...><a:solidFill><a:srgbClr val="..."><a:alpha val="..."/></a:srgbClr></a:solidFill></a:ln>
+        ln_match = re.search(r'<a:ln[^>]*>(.*?)</a:ln>', xml, re.DOTALL)
+        if ln_match:
+            ln_xml = ln_match.group(1)
+            # Look for solidFill within the line element
+            solid_fill_match = re.search(r'<a:solidFill>(.*?)</a:solidFill>', ln_xml, re.DOTALL)
+            if solid_fill_match:
+                solid_fill_xml = solid_fill_match.group(1)
+                alpha_match = re.search(r'<a:alpha\s+val="(\d+)"', solid_fill_xml)
+                if alpha_match:
+                    has_border = True
+                    border.opacity = int(alpha_match.group(1)) / 100000.0
+
     except Exception:
         pass
 
@@ -1960,6 +2051,147 @@ def extract_svg_path(shape) -> str:
         pass
 
     return ""
+
+
+def extract_curve_aware_path(shape) -> Optional[Dict[str, Any]]:
+    """
+    Extract full path data with Bezier curves, normalized to 0-1 using viewbox.
+
+    This function properly handles:
+    - Viewbox dimensions from <a:path w="..." h="..."> attributes
+    - Normalization to 0-1 range (not EMU conversion)
+    - Full Bezier curve data including all control points
+
+    Returns:
+        Dict with 'viewbox' and 'segments' keys, or None if not a freeform shape
+
+    Example output:
+        {
+            'viewbox': {'w': 1591, 'h': 183},
+            'segments': [
+                {'type': 'M', 'x': 0.0, 'y': 0.5},
+                {'type': 'C', 'x1': 0.1, 'y1': 0.0, 'x2': 0.2, 'y2': 0.0, 'x': 0.3, 'y': 0.5},
+                {'type': 'L', 'x': 1.0, 'y': 0.5},
+                {'type': 'Z'}
+            ]
+        }
+    """
+    try:
+        xml = shape._element.xml
+        root = ET.fromstring(xml)
+
+        ns = '{http://schemas.openxmlformats.org/drawingml/2006/main}'
+
+        result = None
+
+        for path_elem in root.iter(f'{ns}path'):
+            # Get viewbox dimensions from path element attributes
+            vb_w = int(path_elem.get('w', '1'))
+            vb_h = int(path_elem.get('h', '1'))
+
+            # Avoid division by zero
+            if vb_w == 0:
+                vb_w = 1
+            if vb_h == 0:
+                vb_h = 1
+
+            segments = []
+
+            for child in path_elem:
+                tag = child.tag.split('}')[-1]  # Remove namespace
+
+                if tag == 'moveTo':
+                    pt = child.find(f'{ns}pt')
+                    if pt is not None:
+                        x = int(pt.get('x', 0)) / vb_w
+                        y = int(pt.get('y', 0)) / vb_h
+                        segments.append({
+                            'type': 'M',
+                            'x': round(x, 6),
+                            'y': round(y, 6)
+                        })
+
+                elif tag == 'lnTo':
+                    pt = child.find(f'{ns}pt')
+                    if pt is not None:
+                        x = int(pt.get('x', 0)) / vb_w
+                        y = int(pt.get('y', 0)) / vb_h
+                        segments.append({
+                            'type': 'L',
+                            'x': round(x, 6),
+                            'y': round(y, 6)
+                        })
+
+                elif tag == 'cubicBezTo':
+                    pts = child.findall(f'{ns}pt')
+                    if len(pts) >= 3:
+                        # Control point 1
+                        x1 = int(pts[0].get('x', 0)) / vb_w
+                        y1 = int(pts[0].get('y', 0)) / vb_h
+                        # Control point 2
+                        x2 = int(pts[1].get('x', 0)) / vb_w
+                        y2 = int(pts[1].get('y', 0)) / vb_h
+                        # End point
+                        x = int(pts[2].get('x', 0)) / vb_w
+                        y = int(pts[2].get('y', 0)) / vb_h
+                        segments.append({
+                            'type': 'C',
+                            'x1': round(x1, 6),
+                            'y1': round(y1, 6),
+                            'x2': round(x2, 6),
+                            'y2': round(y2, 6),
+                            'x': round(x, 6),
+                            'y': round(y, 6)
+                        })
+
+                elif tag == 'quadBezTo':
+                    pts = child.findall(f'{ns}pt')
+                    if len(pts) >= 2:
+                        # Control point
+                        x1 = int(pts[0].get('x', 0)) / vb_w
+                        y1 = int(pts[0].get('y', 0)) / vb_h
+                        # End point
+                        x = int(pts[1].get('x', 0)) / vb_w
+                        y = int(pts[1].get('y', 0)) / vb_h
+                        segments.append({
+                            'type': 'Q',
+                            'x1': round(x1, 6),
+                            'y1': round(y1, 6),
+                            'x': round(x, 6),
+                            'y': round(y, 6)
+                        })
+
+                elif tag == 'arcTo':
+                    # Arc segments - extract arc parameters
+                    wr = int(child.get('wR', 0)) / vb_w if vb_w else 0
+                    hr = int(child.get('hR', 0)) / vb_h if vb_h else 0
+                    stAng = int(child.get('stAng', 0)) / 60000  # Convert from 1/60000 degrees
+                    swAng = int(child.get('swAng', 0)) / 60000
+                    segments.append({
+                        'type': 'A',
+                        'wR': round(wr, 6),
+                        'hR': round(hr, 6),
+                        'stAng': round(stAng, 2),
+                        'swAng': round(swAng, 2)
+                    })
+
+                elif tag == 'close':
+                    segments.append({'type': 'Z'})
+
+            if segments:
+                result = {
+                    'viewbox': {'w': vb_w, 'h': vb_h},
+                    'segments': segments
+                }
+                break  # Use first path with segments
+
+        return result
+
+    except Exception as e:
+        # Log but don't fail
+        pass
+
+    return None
 
 
 def extract_polygon_points(shape) -> List[List[float]]:
@@ -2039,12 +2271,12 @@ def extract_flip(shape) -> tuple:
 
 
 def extract_opacity(shape) -> float:
-    """Extract shape opacity/transparency.
+    """Extract shape FILL opacity/transparency, ignoring effect alphas.
 
     PowerPoint stores opacity in multiple places:
-    - Fill alpha (solidFill/gradFill alpha)
+    - Fill alpha (solidFill/gradFill alpha) - THIS IS WHAT WE WANT
+    - Effect alpha (outerShdw, innerShdw, glow, reflection) - IGNORE THESE
     - Shape-level alpha in spPr
-    - blipFill for images
 
     Returns:
         Opacity value from 0.0 (fully transparent) to 1.0 (fully opaque)
@@ -2053,34 +2285,41 @@ def extract_opacity(shape) -> float:
 
     try:
         xml = shape._element.xml
-
-        # Check for fill alpha in solidFill
-        # Format: <a:alpha val="50000"/> means 50% opacity
         import re
 
-        # Shape-level alpha (overall transparency)
-        # <a:outerShdw ... > <a:srgbClr><a:alpha val="50000"/></a:srgbClr>
-        # Or in the fill: <a:solidFill><a:srgbClr val="..."><a:alpha val="..."/></a:srgbClr></a:solidFill>
+        # First, try to find alpha specifically within solidFill
+        # The structure is: <a:solidFill><a:srgbClr val="..."><a:alpha val="..."/></a:srgbClr></a:solidFill>
+        solid_fill_match = re.search(r'<a:solidFill>(.*?)</a:solidFill>', xml, re.DOTALL)
+        if solid_fill_match:
+            solid_fill_xml = solid_fill_match.group(1)
+            alpha_match = re.search(r'<a:alpha\s+val="(\d+)"', solid_fill_xml)
+            if alpha_match:
+                alpha_val = int(alpha_match.group(1))
+                return alpha_val / 100000.0  # PowerPoint uses 0-100000 scale
 
-        # Look for alpha in the fill
-        fill_alpha_match = re.search(r'<a:solidFill>.*?<a:alpha\s+val="(\d+)"', xml, re.DOTALL)
-        if fill_alpha_match:
-            alpha_val = int(fill_alpha_match.group(1))
-            opacity = alpha_val / 100000.0  # PowerPoint uses 0-100000 scale
+        # Check for alpha in gradFill (overall gradient transparency)
+        grad_fill_match = re.search(r'<a:gradFill[^>]*>(.*?)</a:gradFill>', xml, re.DOTALL)
+        if grad_fill_match:
+            grad_fill_xml = grad_fill_match.group(1)
+            # For gradFill, we look at the first stop's alpha as a representative
+            # (per-stop alpha is handled in extract_gradient_info)
+            gs_match = re.search(r'<a:gs[^>]*>(.*?)</a:gs>', grad_fill_xml, re.DOTALL)
+            if gs_match:
+                stop_xml = gs_match.group(1)
+                alpha_match = re.search(r'<a:alpha\s+val="(\d+)"', stop_xml)
+                if alpha_match:
+                    alpha_val = int(alpha_match.group(1))
+                    return alpha_val / 100000.0
 
-        # Also check for alpha in srgbClr directly
-        if opacity == 1.0:
-            srgb_alpha_match = re.search(r'<a:srgbClr[^>]*>.*?<a:alpha\s+val="(\d+)"', xml, re.DOTALL)
-            if srgb_alpha_match:
-                alpha_val = int(srgb_alpha_match.group(1))
-                opacity = alpha_val / 100000.0
-
-        # Check for schemeClr alpha
-        if opacity == 1.0:
-            scheme_alpha_match = re.search(r'<a:schemeClr[^>]*>.*?<a:alpha\s+val="(\d+)"', xml, re.DOTALL)
-            if scheme_alpha_match:
-                alpha_val = int(scheme_alpha_match.group(1))
-                opacity = alpha_val / 100000.0
+        # Check for blipFill alpha (images)
+        blip_fill_match = re.search(r'<a:blipFill>(.*?)</a:blipFill>', xml, re.DOTALL)
+        if blip_fill_match:
+            blip_fill_xml = blip_fill_match.group(1)
+            # Look for alphaModFix or similar
+            alpha_mod_match = re.search(r'<a:alphaModFix\s+amt="(\d+)"', blip_fill_xml)
+            if alpha_mod_match:
+                alpha_val = int(alpha_mod_match.group(1))
+                return alpha_val / 100000.0
 
     except Exception:
         pass
@@ -2097,9 +2336,13 @@ def check_has_adjustments(shape) -> bool:
         return False
 
 
-def extract_shape_extended(shape) -> ExtractedShapeExtended:
+def extract_shape_extended(shape, z_order: int = 0) -> ExtractedShapeExtended:
     """
     Extract a shape with extended properties for learning.
+
+    Args:
+        shape: PPTX shape object
+        z_order: Position in slide.shapes order (0 = bottom, higher = top)
     """
     es = ExtractedShapeExtended(
         shape_type="unknown",
@@ -2108,6 +2351,7 @@ def extract_shape_extended(shape) -> ExtractedShapeExtended:
         w=emu_to_inches(shape.width),
         h=emu_to_inches(shape.height),
         rotation=shape.rotation or 0.0,
+        z_order=z_order,
     )
 
     # Shape type classification
@@ -2125,8 +2369,9 @@ def extract_shape_extended(shape) -> ExtractedShapeExtended:
     elif st == MSO_SHAPE_TYPE.GROUP:
         es.shape_type = "group"
         try:
-            for child in shape.shapes:
-                es.children.append(extract_shape_extended(child))
+            for child_idx, child in enumerate(shape.shapes):
+                # Children have relative z-order within the group
+                es.children.append(extract_shape_extended(child, z_order=child_idx))
         except Exception:
             pass
     elif st == MSO_SHAPE_TYPE.FREEFORM:
@@ -2178,8 +2423,11 @@ def extract_shape_extended(shape) -> ExtractedShapeExtended:
     es.path_points = extract_polygon_points(shape)
     es.has_adjustments = check_has_adjustments(shape)
 
+    # NEW: Extract curve-aware path data (normalized 0-1 with full Bezier curves)
+    es.path_data = extract_curve_aware_path(shape)
+
     # Mark as custom if it has custom geometry
-    if es.svg_path or es.path_points or es.has_adjustments:
+    if es.svg_path or es.path_points or es.has_adjustments or es.path_data:
         es.is_custom = True
 
     # NEW: Enhanced color and theme extraction
@@ -2190,6 +2438,29 @@ def extract_shape_extended(shape) -> ExtractedShapeExtended:
 
     # Extract opacity/transparency
     es.opacity = extract_opacity(shape)
+
+    # Debug logging for visual properties (enable via environment variable)
+    import os
+    if os.environ.get('DEBUG_EXTRACTION'):
+        debug_info = []
+        if es.fill_gradient:
+            debug_info.append(f"gradient_colors={len(es.fill_gradient)}")
+        if es.gradient_info:
+            debug_info.append(f"gradient_type={es.gradient_info.type}")
+        if es.opacity < 1.0:
+            debug_info.append(f"opacity={es.opacity:.2f}")
+        if es.effects:
+            fx = []
+            if es.effects.shadow:
+                fx.append("shadow")
+            if es.effects.glow:
+                fx.append("glow")
+            if es.effects.effect_3d:
+                fx.append("3d")
+            if fx:
+                debug_info.append(f"effects={','.join(fx)}")
+        if debug_info:
+            print(f"        [Extract] {es.pptx_shape_name or es.shape_type}: {' | '.join(debug_info)}")
 
     # Extract flip transforms
     es.flip_h, es.flip_v = extract_flip(shape)
@@ -2262,6 +2533,103 @@ def rgb_to_hsl(r: int, g: int, b: int) -> Tuple[float, float, float]:
         h /= 6.0
 
     return (h * 360, s * 100, l * 100)
+
+
+def hsl_to_rgb(h: float, s: float, l: float) -> Tuple[int, int, int]:
+    """
+    Convert HSL (h=0-360, s=0-100, l=0-100) to RGB (0-255).
+    Inverse of rgb_to_hsl().
+    """
+    h = h % 360
+    s = s / 100.0
+    l = l / 100.0
+
+    if s == 0:
+        # Achromatic (gray)
+        val = int(l * 255)
+        return (val, val, val)
+
+    def hue_to_rgb(p, q, t):
+        if t < 0: t += 1
+        if t > 1: t -= 1
+        if t < 1/6: return p + (q - p) * 6 * t
+        if t < 1/2: return q
+        if t < 2/3: return p + (q - p) * (2/3 - t) * 6
+        return p
+
+    q = l * (1 + s) if l < 0.5 else l + s - l * s
+    p = 2 * l - q
+
+    r = hue_to_rgb(p, q, h / 360 + 1/3)
+    g = hue_to_rgb(p, q, h / 360)
+    b = hue_to_rgb(p, q, h / 360 - 1/3)
+
+    return (int(r * 255), int(g * 255), int(b * 255))
+
+
+def rgb_to_hex(r: int, g: int, b: int) -> str:
+    """Convert RGB (0-255) to hex string (without #)."""
+    return f"{r:02X}{g:02X}{b:02X}"
+
+
+def compute_color_offset(main_hex: str, decorative_hex: str) -> Dict[str, float]:
+    """
+    Compute HSL offset between main and decorative colors.
+
+    This captures the mathematical relationship between a main shape's color
+    and a decorative shape's color, so it can be replicated with any new main color.
+
+    Returns:
+        Dict with 'hue_diff' (degrees), 'sat_ratio', and 'light_ratio'
+    """
+    main_rgb = hex_to_rgb(main_hex)
+    dec_rgb = hex_to_rgb(decorative_hex)
+
+    main_h, main_s, main_l = rgb_to_hsl(*main_rgb)
+    dec_h, dec_s, dec_l = rgb_to_hsl(*dec_rgb)
+
+    # Hue difference (wrap around 360)
+    hue_diff = dec_h - main_h
+    if hue_diff > 180:
+        hue_diff -= 360
+    elif hue_diff < -180:
+        hue_diff += 360
+
+    # Saturation and lightness as ratios (avoid division by zero)
+    sat_ratio = dec_s / max(main_s, 1)
+    light_ratio = dec_l / max(main_l, 1)
+
+    return {
+        'hue_diff': hue_diff,
+        'sat_ratio': sat_ratio,
+        'light_ratio': light_ratio
+    }
+
+
+def apply_color_offset(new_main_hex: str, offset: Dict[str, float]) -> str:
+    """
+    Apply a stored HSL offset to a new main color.
+
+    This transforms a decorative shape's color relative to a new stage color,
+    preserving the original color relationship.
+
+    Args:
+        new_main_hex: The new main/stage color in hex
+        offset: Dict with 'hue_diff', 'sat_ratio', 'light_ratio' from compute_color_offset()
+
+    Returns:
+        Hex color string for the transformed decorative color
+    """
+    rgb = hex_to_rgb(new_main_hex)
+    h, s, l = rgb_to_hsl(*rgb)
+
+    # Apply offset
+    new_h = (h + offset.get('hue_diff', 0)) % 360
+    new_s = min(100, max(0, s * offset.get('sat_ratio', 1.0)))
+    new_l = min(100, max(0, l * offset.get('light_ratio', 1.0)))
+
+    new_rgb = hsl_to_rgb(new_h, new_s, new_l)
+    return rgb_to_hex(*new_rgb)
 
 
 def calculate_luminance(r: int, g: int, b: int) -> float:
@@ -2363,39 +2731,121 @@ def analyze_color_temperature(colors: List[str]) -> str:
         return "mixed"
 
 
+def extract_theme_colors_from_pptx(pptx_path: str) -> Dict[str, str]:
+    """Extract actual theme colors from PPTX theme file.
+
+    Returns a mapping like:
+    {
+        'accent1': 'RRGGBB',
+        'accent2': 'RRGGBB',
+        ...
+        'dk1': 'RRGGBB',  # dark 1 / text 1
+        'lt1': 'RRGGBB',  # light 1 / background 1
+        'tx2': 'RRGGBB',  # text 2 (alias for dk2)
+    }
+    """
+    import zipfile
+    from lxml import etree
+
+    theme_map = {}
+
+    try:
+        with zipfile.ZipFile(pptx_path, 'r') as z:
+            # Read theme file
+            theme_xml = z.read('ppt/theme/theme1.xml')
+            root = etree.fromstring(theme_xml)
+
+            ns = {'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
+
+            # Find clrScheme
+            clrScheme = root.find('.//a:clrScheme', ns)
+            if clrScheme is not None:
+                for child in clrScheme:
+                    tag = child.tag.split('}')[-1]  # e.g., 'accent1', 'dk1', 'lt1'
+
+                    # Get RGB value
+                    srgb = child.find('.//a:srgbClr', ns)
+                    sysClr = child.find('.//a:sysClr', ns)
+
+                    if srgb is not None:
+                        theme_map[tag] = srgb.get('val').upper()
+                    elif sysClr is not None:
+                        # System colors have lastClr attribute with actual color
+                        lastClr = sysClr.get('lastClr')
+                        if lastClr:
+                            theme_map[tag] = lastClr.upper()
+
+                # Add aliases for common references
+                if 'dk1' in theme_map:
+                    theme_map['tx1'] = theme_map['dk1']  # text 1 = dark 1
+                if 'lt1' in theme_map:
+                    theme_map['bg1'] = theme_map['lt1']  # background 1 = light 1
+                if 'dk2' in theme_map:
+                    theme_map['tx2'] = theme_map['dk2']  # text 2 = dark 2
+                if 'lt2' in theme_map:
+                    theme_map['bg2'] = theme_map['lt2']  # background 2 = light 2
+
+    except Exception as e:
+        # Return empty on error, fallback to defaults will be used
+        pass
+
+    return theme_map
+
+
+# Global theme cache to avoid re-reading
+_current_theme_colors: Dict[str, str] = {}
+
+
+def set_current_theme(theme_colors: Dict[str, str]):
+    """Set the current theme colors for color resolution."""
+    global _current_theme_colors
+    _current_theme_colors = theme_colors
+
+
+def get_theme_color(scheme_name: str) -> str:
+    """Get actual RGB value for a theme color scheme name."""
+    global _current_theme_colors
+    if _current_theme_colors and scheme_name in _current_theme_colors:
+        return _current_theme_colors[scheme_name]
+    return ""
+
+
 def extract_theme_colors(prs) -> Dict[str, List[str]]:
-    """Extract theme colors from presentation."""
+    """Extract theme colors from presentation (legacy interface)."""
     theme_colors = {
         'accent_colors': [],
         'background_colors': []
     }
 
-    try:
-        # Access the theme part
-        theme_part = None
-        if hasattr(prs, 'slide_master') and prs.slide_master:
-            # Try to get theme from slide master
-            pass
+    # Use cached theme if available
+    global _current_theme_colors
+    if _current_theme_colors:
+        for i in range(1, 7):
+            key = f'accent{i}'
+            if key in _current_theme_colors:
+                theme_colors['accent_colors'].append(_current_theme_colors[key])
+        for key in ['dk1', 'lt1', 'dk2', 'lt2']:
+            if key in _current_theme_colors:
+                theme_colors['background_colors'].append(_current_theme_colors[key])
+        return theme_colors
 
-        # Fallback: extract from XML
+    # Fallback: try to extract from XML
+    try:
         for slide in prs.slides:
             try:
                 xml = slide._element.xml
-                # Find theme color references
                 accent_matches = re.findall(r'<a:accent(\d)[^>]*>\s*<a:srgbClr val="([0-9A-Fa-f]{6})"', xml)
                 for _, color in accent_matches:
                     if color.upper() not in theme_colors['accent_colors']:
                         theme_colors['accent_colors'].append(color.upper())
 
-                # Background colors
                 bg_matches = re.findall(r'<a:(dk|lt)(\d)[^>]*>\s*<a:srgbClr val="([0-9A-Fa-f]{6})"', xml)
                 for _, _, color in bg_matches:
                     if color.upper() not in theme_colors['background_colors']:
                         theme_colors['background_colors'].append(color.upper())
             except:
                 pass
-            break  # Usually same theme for all slides
-
+            break
     except Exception:
         pass
 
@@ -2489,6 +2939,11 @@ def extract_pptx_extended(pptx_path: str, slide_indices: List[int] = None) -> Li
     """
     Extract all slides with extended shape data for learning.
     """
+    # Load theme colors from PPTX for accurate color extraction
+    theme_colors = extract_theme_colors_from_pptx(pptx_path)
+    if theme_colors:
+        set_current_theme(theme_colors)
+
     prs = Presentation(pptx_path)
     sw = emu_to_inches(prs.slide_width)
     sh = emu_to_inches(prs.slide_height)
@@ -2511,13 +2966,13 @@ def extract_pptx_extended(pptx_path: str, slide_indices: List[int] = None) -> Li
         if not es.bg_color:
             es.bg_color = "E8E8E8"
 
-        # Extract shapes
+        # Extract shapes with z-order (position in slide determines layer order)
         # Note: Group children are extracted recursively but NOT flattened here.
         # Flattening is handled by auto_learn_pipeline.flatten_group_shapes()
         # which properly adjusts coordinates for nested groups.
         geometry_hashes = set()
-        for shape in slide.shapes:
-            extracted = extract_shape_extended(shape)
+        for z_idx, shape in enumerate(slide.shapes):
+            extracted = extract_shape_extended(shape, z_order=z_idx)
             es.shapes.append(extracted)
 
             if extracted.geometry_hash:
@@ -2799,15 +3254,25 @@ def store_learned_shapes(
                     'accent_colors': slide.color_theme.accent_colors,
                 }
 
+            # Extract viewbox dimensions from path_data if available
+            viewbox_width = None
+            viewbox_height = None
+            if shape.path_data and 'viewbox' in shape.path_data:
+                viewbox_width = shape.path_data['viewbox'].get('w')
+                viewbox_height = shape.path_data['viewbox'].get('h')
+
             db.insert_shape(
                 shape_id=shape_id,
                 name=shape_name,
-                shape_type="freeform" if shape.svg_path else "composite",
+                shape_type="freeform" if shape.svg_path or shape.path_data else "composite",
                 fingerprint=fingerprint,
                 svg_path=shape.svg_path or None,
                 points=shape.path_points or None,
                 builder_config=builder_config,
-                category=fingerprint.category
+                category=fingerprint.category,
+                viewbox_width=viewbox_width,
+                viewbox_height=viewbox_height,
+                path_data=shape.path_data  # Full curve-aware path data
             )
             stats['new_shapes'] += 1
 
