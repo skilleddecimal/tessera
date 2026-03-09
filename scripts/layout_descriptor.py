@@ -1,0 +1,1291 @@
+#!/usr/bin/env python3
+"""
+LayoutDescriptor - Shape-agnostic template learning and generation.
+
+Extracts layout rules from ANY PPTX infographic template into a serializable
+descriptor, then uses that descriptor to generate scaled versions.
+
+Two phases:
+  1. LEARN: template XML -> LayoutDescriptor (JSON-serializable)
+  2. GENERATE: LayoutDescriptor + target_count -> scaled XML
+"""
+
+import json
+import math
+from copy import deepcopy
+from dataclasses import dataclass, field, asdict
+from enum import Enum
+from pathlib import Path
+from typing import List, Dict, Optional, Tuple
+
+from lxml import etree
+
+# OOXML namespaces
+NS = {
+    'a': 'http://schemas.openxmlformats.org/drawingml/2006/main',
+    'p': 'http://schemas.openxmlformats.org/presentationml/2006/main',
+}
+
+
+# ---------------------------------------------------------------------------
+# Progression functions
+# ---------------------------------------------------------------------------
+
+class ProgressionKind(str, Enum):
+    CONSTANT = "constant"
+    LINEAR = "linear"
+    GEOMETRIC = "geometric"
+    TWO_CLASS = "two_class"
+    CENTERED = "centered"
+
+
+@dataclass
+class ProgressionFunction:
+    """A fitted function that maps (slot_index, total_count) -> value."""
+    kind: str
+    params: Dict[str, float] = field(default_factory=dict)
+
+    def evaluate(self, i: int, N: int, context: Optional[Dict] = None) -> int:
+        p = self.params
+
+        if self.kind == "constant":
+            return round(p["value"])
+
+        elif self.kind == "linear":
+            return round(p["start"] + i * p["step"])
+
+        elif self.kind == "geometric":
+            fwc_source = int(p.get("full_width_count", 1))
+            source_n = int(p.get("source_N", fwc_source + 1))
+            start = p["start"]
+            last = p["last_value"]
+
+            # Scale full-width count proportionally
+            target_fwc = max(1, round((fwc_source / source_n) * N))
+            target_taper = N - target_fwc
+
+            if i < target_fwc:
+                return round(start)
+
+            if target_taper <= 0:
+                return round(start)
+
+            taper_idx = i - target_fwc + 1
+            ratio = (last / start) ** (1 / target_taper)
+            return round(start * (ratio ** taper_idx))
+
+        elif self.kind == "two_class":
+            # Needs context with region_top, region_bottom, overlap_ratio
+            if context is None:
+                # Fallback: use stored values directly
+                if i == 0:
+                    return round(p["class0_value"])
+                return round(p["classN_value"])
+
+            region_top = context["region_top"]
+            region_bottom = context["region_bottom"]
+            overlap_ratio = context["overlap_ratio"]
+            lid_ratio = p["class0_ratio"]
+            total = region_bottom - region_top
+
+            body_count = N - 1
+            if body_count > 0:
+                denom = lid_ratio + body_count * (1 - overlap_ratio)
+            else:
+                denom = 1.0
+            body_h = total / denom
+            lid_h = body_h * lid_ratio
+
+            if i == 0:
+                return round(lid_h)
+            return round(body_h)
+
+        elif self.kind == "centered":
+            # Needs width at this index from context
+            cx = context["width_at_i"] if context else round(p.get("fallback_width", 0))
+            center = round(p["center_x"])
+            # Use round() instead of // to avoid ±1 EMU error on odd widths
+            return round(center - cx / 2.0)
+
+        return 0
+
+    def to_dict(self) -> Dict:
+        return {"kind": self.kind, "params": self.params}
+
+    @classmethod
+    def from_dict(cls, d: Dict) -> 'ProgressionFunction':
+        return cls(kind=d["kind"], params=d.get("params", {}))
+
+
+# ---------------------------------------------------------------------------
+# Unit roles and info
+# ---------------------------------------------------------------------------
+
+class UnitRole(str, Enum):
+    LID = "lid"
+    BODY = "body"
+
+
+@dataclass
+class UnitInfo:
+    """Observed geometry of a single repeating unit in the source template."""
+    index: int
+    role: str  # "lid" or "body"
+    x: int
+    y: int
+    cx: int
+    cy: int
+    ch_x: int
+    ch_y: int
+    ch_cx: int
+    ch_cy: int
+    child_count: int = 0  # number of child shapes in this unit
+
+    def to_dict(self) -> Dict:
+        return {
+            "index": self.index, "role": self.role,
+            "x": self.x, "y": self.y, "cx": self.cx, "cy": self.cy,
+            "ch_x": self.ch_x, "ch_y": self.ch_y,
+            "ch_cx": self.ch_cx, "ch_cy": self.ch_cy,
+            "child_count": self.child_count,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict) -> 'UnitInfo':
+        return cls(**d)
+
+
+# ---------------------------------------------------------------------------
+# LayoutDescriptor
+# ---------------------------------------------------------------------------
+
+@dataclass
+class LayoutDescriptor:
+    """Shape-agnostic description of how an infographic template is laid out."""
+
+    # Metadata
+    source_template: str = ""
+    source_slide: int = 0
+    source_unit_count: int = 0
+    unit_tag: str = "grpSp"  # "grpSp" or "sp"
+
+    # Layout axis
+    axis: str = "vertical"  # "vertical" or "horizontal"
+
+    # Parent group transform
+    parent_x: int = 0
+    parent_y: int = 0
+    parent_cx: int = 0
+    parent_cy: int = 0
+
+    # Observed units
+    units: List[UnitInfo] = field(default_factory=list)
+
+    # Role detection
+    has_lid: bool = False
+    lid_ratio: float = 1.0
+
+    # Progression functions
+    width_fn: ProgressionFunction = field(default_factory=lambda: ProgressionFunction("constant", {"value": 0}))
+    height_fn: ProgressionFunction = field(default_factory=lambda: ProgressionFunction("constant", {"value": 0}))
+    x_fn: ProgressionFunction = field(default_factory=lambda: ProgressionFunction("constant", {"value": 0}))
+    y_fn: ProgressionFunction = field(default_factory=lambda: ProgressionFunction("constant", {"value": 0}))
+
+    # Overlap
+    overlap_ratio: float = 0.0
+
+    # Bounding region
+    region_top: int = 0
+    region_bottom: int = 0
+
+    # Envelope info (for width taper target)
+    envelope_bottom_width: int = 0
+
+    # Envelope curve: list of (y_fraction, width_fraction) points normalized to [0,1].
+    # y_fraction = (y - region_top) / (region_bottom - region_top)
+    # width_fraction = width / top_width
+    # This defines the continuous taper profile of the infographic's silhouette.
+    envelope_curve: List[Tuple[float, float]] = field(default_factory=list)
+
+    # Cap-to-next-stage relationship
+    # Cap children within each stage wrap the next stage with a small overshoot.
+    # This ratio = (cap_width - next_stage_width) / next_stage_width
+    cap_overshoot_ratio: float = 0.02
+    # Threshold: child width / group width below this = cap child
+    cap_width_threshold: float = 0.95
+
+    def to_dict(self) -> Dict:
+        return {
+            "source_template": self.source_template,
+            "source_slide": self.source_slide,
+            "source_unit_count": self.source_unit_count,
+            "unit_tag": self.unit_tag,
+            "axis": self.axis,
+            "parent_x": self.parent_x, "parent_y": self.parent_y,
+            "parent_cx": self.parent_cx, "parent_cy": self.parent_cy,
+            "units": [u.to_dict() for u in self.units],
+            "has_lid": self.has_lid,
+            "lid_ratio": self.lid_ratio,
+            "width_fn": self.width_fn.to_dict(),
+            "height_fn": self.height_fn.to_dict(),
+            "x_fn": self.x_fn.to_dict(),
+            "y_fn": self.y_fn.to_dict(),
+            "overlap_ratio": self.overlap_ratio,
+            "region_top": self.region_top,
+            "region_bottom": self.region_bottom,
+            "envelope_bottom_width": self.envelope_bottom_width,
+            "envelope_curve": self.envelope_curve,
+            "cap_overshoot_ratio": self.cap_overshoot_ratio,
+            "cap_width_threshold": self.cap_width_threshold,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict) -> 'LayoutDescriptor':
+        desc = cls(
+            source_template=d.get("source_template", ""),
+            source_slide=d.get("source_slide", 0),
+            source_unit_count=d.get("source_unit_count", 0),
+            unit_tag=d.get("unit_tag", "grpSp"),
+            axis=d.get("axis", "vertical"),
+            parent_x=d.get("parent_x", 0),
+            parent_y=d.get("parent_y", 0),
+            parent_cx=d.get("parent_cx", 0),
+            parent_cy=d.get("parent_cy", 0),
+            units=[UnitInfo.from_dict(u) for u in d.get("units", [])],
+            has_lid=d.get("has_lid", False),
+            lid_ratio=d.get("lid_ratio", 1.0),
+            width_fn=ProgressionFunction.from_dict(d.get("width_fn", {"kind": "constant", "params": {"value": 0}})),
+            height_fn=ProgressionFunction.from_dict(d.get("height_fn", {"kind": "constant", "params": {"value": 0}})),
+            x_fn=ProgressionFunction.from_dict(d.get("x_fn", {"kind": "constant", "params": {"value": 0}})),
+            y_fn=ProgressionFunction.from_dict(d.get("y_fn", {"kind": "constant", "params": {"value": 0}})),
+            overlap_ratio=d.get("overlap_ratio", 0.0),
+            region_top=d.get("region_top", 0),
+            region_bottom=d.get("region_bottom", 0),
+            envelope_bottom_width=d.get("envelope_bottom_width", 0),
+            envelope_curve=[tuple(p) for p in d.get("envelope_curve", [])],
+            cap_overshoot_ratio=d.get("cap_overshoot_ratio", 0.02),
+            cap_width_threshold=d.get("cap_width_threshold", 0.95),
+        )
+        return desc
+
+    def to_json(self, path: str):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'w') as f:
+            json.dump(self.to_dict(), f, indent=2)
+
+    @classmethod
+    def from_json(cls, path: str) -> 'LayoutDescriptor':
+        with open(path) as f:
+            return cls.from_dict(json.load(f))
+
+
+# ---------------------------------------------------------------------------
+# Progression fitting
+# ---------------------------------------------------------------------------
+
+def fit_progression(values: List[int], name: str = "") -> ProgressionFunction:
+    """Fit the best ProgressionFunction to a list of observed values."""
+    if not values:
+        return ProgressionFunction("constant", {"value": 0})
+
+    if len(values) == 1:
+        return ProgressionFunction("constant", {"value": values[0]})
+
+    # Check constant (all within 2%)
+    spread = max(values) - min(values)
+    if spread < values[0] * 0.02:
+        return ProgressionFunction("constant", {"value": values[0]})
+
+    # Check two_class (first value is an outlier, rest are uniform)
+    if len(values) >= 3:
+        body = values[1:]
+        body_avg = sum(body) / len(body)
+        body_spread = max(body) - min(body)
+        if body_avg > 0 and body_spread < body_avg * 0.05:
+            ratio = values[0] / body_avg
+            if abs(ratio - 1.0) > 0.10:
+                return ProgressionFunction("two_class", {
+                    "class0_value": values[0],
+                    "classN_value": int(body_avg),
+                    "class0_ratio": ratio,
+                })
+
+    # Check for leading full-width plateau then taper (geometric)
+    full_count = 1
+    for i in range(1, len(values)):
+        if abs(values[i] - values[0]) < values[0] * 0.02:
+            full_count += 1
+        else:
+            break
+
+    taper_values = values[full_count:]
+    if taper_values and values[-1] != values[0]:
+        ratio = (values[-1] / values[0]) ** (1 / max(1, len(taper_values)))
+        return ProgressionFunction("geometric", {
+            "start": values[0],
+            "last_value": values[-1],
+            "ratio": ratio,
+            "full_width_count": full_count,
+            "source_N": len(values),
+        })
+
+    # Check linear
+    deltas = [values[i + 1] - values[i] for i in range(len(values) - 1)]
+    delta_avg = sum(deltas) / len(deltas)
+    return ProgressionFunction("linear", {
+        "start": values[0],
+        "step": int(delta_avg),
+    })
+
+
+# ---------------------------------------------------------------------------
+# Learning: extract LayoutDescriptor from PPTX XML
+# ---------------------------------------------------------------------------
+
+def _read_xfrm(el, tag_prefix: str) -> Optional[Dict]:
+    """Read xfrm transform from a grpSpPr or spPr element."""
+    if tag_prefix == "grpSp":
+        xfrm_path = '{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a'])
+    else:
+        xfrm_path = '{%s}spPr/{%s}xfrm' % (NS['p'], NS['a'])
+
+    xfrm = el.find(xfrm_path)
+    if xfrm is None:
+        return None
+
+    off = xfrm.find('{%s}off' % NS['a'])
+    ext = xfrm.find('{%s}ext' % NS['a'])
+    if off is None or ext is None:
+        return None
+
+    result = {
+        'x': int(off.get('x', 0)), 'y': int(off.get('y', 0)),
+        'cx': int(ext.get('cx', 0)), 'cy': int(ext.get('cy', 0)),
+    }
+
+    # Child offset/extent (only for groups)
+    ch_off = xfrm.find('{%s}chOff' % NS['a'])
+    ch_ext = xfrm.find('{%s}chExt' % NS['a'])
+    if ch_off is not None and ch_ext is not None:
+        result['ch_x'] = int(ch_off.get('x', 0))
+        result['ch_y'] = int(ch_off.get('y', 0))
+        result['ch_cx'] = int(ch_ext.get('cx', 0))
+        result['ch_cy'] = int(ch_ext.get('cy', 0))
+    else:
+        result['ch_x'] = result['x']
+        result['ch_y'] = result['y']
+        result['ch_cx'] = result['cx']
+        result['ch_cy'] = result['cy']
+
+    return result
+
+
+def _count_children(el, unit_tag: str) -> int:
+    """Count child shapes inside a unit."""
+    if unit_tag == "grpSp":
+        return len(el.findall('{%s}sp' % NS['p']))
+    return 0
+
+
+def find_parent_group(sp_tree) -> Optional[etree._Element]:
+    """Find the parent group containing repeating units (nested sub-groups or similar shapes)."""
+    # Strategy 1: Look for a group with nested sub-groups (funnel, complex infographics)
+    for top_el in sp_tree:
+        tag = top_el.tag.split('}')[-1] if '}' in top_el.tag else top_el.tag
+        if tag != 'grpSp':
+            continue
+        sub_groups = top_el.findall('{%s}grpSp' % NS['p'])
+        if sub_groups and len(sub_groups) >= 2:
+            return top_el
+
+    # Strategy 2: Look for a group with multiple similar direct sp children
+    for top_el in sp_tree:
+        tag = top_el.tag.split('}')[-1] if '}' in top_el.tag else top_el.tag
+        if tag != 'grpSp':
+            continue
+        direct_sps = top_el.findall('{%s}sp' % NS['p'])
+        if len(direct_sps) >= 3:
+            return top_el
+
+    return None
+
+
+def detect_unit_tag(parent_grp) -> str:
+    """Detect whether repeating units are grpSp (sub-groups) or sp (direct shapes)."""
+    sub_groups = parent_grp.findall('{%s}grpSp' % NS['p'])
+    if sub_groups and len(sub_groups) >= 2:
+        return "grpSp"
+    return "sp"
+
+
+def learn(parent_grp, source_template: str = "", source_slide: int = 0,
+          envelope_bottom_width: int = 0, verbose: bool = False) -> LayoutDescriptor:
+    """
+    Extract a LayoutDescriptor from a parent group element.
+
+    Args:
+        parent_grp: The XML element of the parent group
+        source_template: Path to source PPTX (for metadata)
+        source_slide: Slide index (for metadata)
+        envelope_bottom_width: True bottom width from outer contour (if known)
+        verbose: Print debug info
+    """
+    desc = LayoutDescriptor()
+    desc.source_template = source_template
+    desc.source_slide = source_slide
+
+    # Detect unit type
+    desc.unit_tag = detect_unit_tag(parent_grp)
+
+    # Read parent transform
+    p_xfrm = _read_xfrm(parent_grp, "grpSp")
+    if p_xfrm:
+        desc.parent_x = p_xfrm['x']
+        desc.parent_y = p_xfrm['y']
+        desc.parent_cx = p_xfrm['cx']
+        desc.parent_cy = p_xfrm['cy']
+
+    # Find repeating units
+    if desc.unit_tag == "grpSp":
+        unit_elements = parent_grp.findall('{%s}grpSp' % NS['p'])
+    else:
+        unit_elements = parent_grp.findall('{%s}sp' % NS['p'])
+
+    desc.source_unit_count = len(unit_elements)
+
+    # Extract geometry for each unit
+    for idx, el in enumerate(unit_elements):
+        xf = _read_xfrm(el, desc.unit_tag)
+        if xf is None:
+            continue
+        child_count = _count_children(el, desc.unit_tag)
+        unit = UnitInfo(
+            index=idx, role="body",
+            x=xf['x'], y=xf['y'], cx=xf['cx'], cy=xf['cy'],
+            ch_x=xf['ch_x'], ch_y=xf['ch_y'],
+            ch_cx=xf['ch_cx'], ch_cy=xf['ch_cy'],
+            child_count=child_count,
+        )
+        desc.units.append(unit)
+
+    if not desc.units:
+        return desc
+
+    # Detect layout axis
+    xs = [u.x for u in desc.units]
+    ys = [u.y for u in desc.units]
+    x_spread = max(xs) - min(xs)
+    y_spread = max(ys) - min(ys)
+    desc.axis = "vertical" if y_spread >= x_spread else "horizontal"
+
+    # Role detection: is unit[0] structurally different?
+    if len(desc.units) >= 3:
+        body_heights = [u.cy for u in desc.units[1:]]
+        body_avg = sum(body_heights) / len(body_heights)
+        if body_avg > 0:
+            ratio = desc.units[0].cy / body_avg
+            if abs(ratio - 1.0) > 0.15:
+                desc.has_lid = True
+                desc.lid_ratio = ratio
+                desc.units[0].role = "lid"
+
+        # Also check child count difference
+        body_child_counts = [u.child_count for u in desc.units[1:]]
+        if body_child_counts:
+            body_cc_avg = sum(body_child_counts) / len(body_child_counts)
+            if body_cc_avg > 0 and desc.units[0].child_count != int(body_cc_avg):
+                desc.has_lid = True
+                desc.units[0].role = "lid"
+                if not (abs(desc.lid_ratio - 1.0) > 0.15):
+                    # Height ratio wasn't different but child count is
+                    desc.lid_ratio = desc.units[0].cy / body_avg if body_avg > 0 else 1.0
+
+    # Region bounds
+    desc.region_top = desc.units[0].y
+    last = desc.units[-1]
+    desc.region_bottom = last.y + last.cy
+
+    # Envelope bottom width
+    if envelope_bottom_width > 0:
+        desc.envelope_bottom_width = envelope_bottom_width
+    else:
+        desc.envelope_bottom_width = desc.units[-1].cx
+
+    # Learn envelope curve: normalized (y_fraction, width_fraction) points
+    # This captures the exact taper profile of the source silhouette.
+    total_h = desc.region_bottom - desc.region_top
+    top_w = desc.units[0].cx
+    if total_h > 0 and top_w > 0:
+        curve = []
+        for u in desc.units:
+            y_frac = (u.y - desc.region_top) / total_h
+            w_frac = u.cx / top_w
+            curve.append((round(y_frac, 6), round(w_frac, 6)))
+        # Add envelope bottom point at y_frac=1.0
+        bottom_frac = desc.envelope_bottom_width / top_w if top_w > 0 else 0
+        curve.append((1.0, round(bottom_frac, 6)))
+        desc.envelope_curve = curve
+
+    # Fit width progression (kept as fallback)
+    widths = [u.cx for u in desc.units]
+    # If we have envelope info, use it as the true last value
+    if desc.envelope_bottom_width > 0 and desc.envelope_bottom_width != widths[-1]:
+        # The last unit's width isn't the true bottom — include envelope width
+        desc.width_fn = _fit_width_with_envelope(widths, desc.envelope_bottom_width)
+    else:
+        desc.width_fn = fit_progression(widths, "width")
+
+    # Fit height progression
+    heights = [u.cy for u in desc.units]
+    desc.height_fn = fit_progression(heights, "height")
+
+    # Fit X progression (usually centered)
+    center_x = desc.units[0].x + desc.units[0].cx // 2
+    desc.x_fn = ProgressionFunction("centered", {"center_x": center_x})
+
+    # Overlap calculation
+    overlaps = []
+    for i in range(len(desc.units) - 1):
+        curr_bottom = desc.units[i].y + desc.units[i].cy
+        next_top = desc.units[i + 1].y
+        overlaps.append(curr_bottom - next_top)
+
+    if overlaps:
+        # Use body stage heights for ratio (not lid)
+        body_units = [u for u in desc.units if u.role == "body"]
+        if body_units:
+            body_h_avg = sum(u.cy for u in body_units) / len(body_units)
+        else:
+            body_h_avg = desc.units[0].cy
+        desc.overlap_ratio = (sum(overlaps) / len(overlaps)) / body_h_avg if body_h_avg > 0 else 0.0
+
+    # Learn cap overshoot: within body stages, cap children are slightly wider
+    # than the next stage's shell. Learn this ratio.
+    _learn_cap_overshoot(desc, parent_grp)
+
+    if verbose:
+        print(f"LayoutDescriptor learned:")
+        print(f"  Units: {desc.source_unit_count} ({desc.unit_tag})")
+        print(f"  Axis: {desc.axis}")
+        print(f"  Has lid: {desc.has_lid} (ratio={desc.lid_ratio:.2f})")
+        print(f"  Width fn: {desc.width_fn.kind} {desc.width_fn.params}")
+        print(f"  Height fn: {desc.height_fn.kind} {desc.height_fn.params}")
+        print(f"  Overlap ratio: {desc.overlap_ratio:.3f}")
+        print(f"  Cap overshoot: {desc.cap_overshoot_ratio:.4f} ({desc.cap_overshoot_ratio*100:.2f}%)")
+        print(f"  Region: {desc.region_top} -> {desc.region_bottom}")
+        print(f"  Envelope bottom: {desc.envelope_bottom_width:,}")
+
+    return desc
+
+
+def _learn_cap_overshoot(desc: LayoutDescriptor, parent_grp):
+    """Learn the cap-to-next-stage overshoot ratio from source stage sub-groups.
+
+    Within each body stage, "cap" children (narrower than the shell) represent the
+    transition zone to the next stage. Their width slightly exceeds the next stage's
+    width. This function measures that overshoot ratio.
+    """
+    if desc.unit_tag != "grpSp" or len(desc.units) < 2:
+        return
+
+    unit_elements = parent_grp.findall('{%s}grpSp' % NS['p'])
+    if len(unit_elements) < 2:
+        return
+
+    overshoot_ratios = []
+    cap_thresholds = []
+
+    for idx in range(len(unit_elements) - 1):
+        grp = unit_elements[idx]
+        unit = desc.units[idx]
+        next_unit = desc.units[idx + 1]
+
+        # Skip lid stages — lid children are all full-width
+        if unit.role == "lid":
+            continue
+
+        # Find cap children (width < threshold * group child width)
+        ch_cx = unit.ch_cx
+        if ch_cx <= 0:
+            continue
+
+        for child in grp.findall('{%s}sp' % NS['p']):
+            sp_pr = child.find('{%s}spPr' % NS['p'])
+            if sp_pr is None:
+                continue
+            child_xfrm = sp_pr.find('{%s}xfrm' % NS['a'])
+            if child_xfrm is None:
+                continue
+            child_ext = child_xfrm.find('{%s}ext' % NS['a'])
+            if child_ext is None:
+                continue
+
+            c_cx = int(child_ext.get('cx', 0))
+            width_ratio = c_cx / ch_cx if ch_cx > 0 else 1.0
+
+            if width_ratio < 0.95:
+                # This is a cap child — compute overshoot vs next stage width
+                cap_thresholds.append(width_ratio)
+                if next_unit.cx > 0:
+                    overshoot = (c_cx - next_unit.cx) / next_unit.cx
+                    overshoot_ratios.append(overshoot)
+
+    if overshoot_ratios:
+        desc.cap_overshoot_ratio = sum(overshoot_ratios) / len(overshoot_ratios)
+
+    if cap_thresholds:
+        # Set threshold just above the max cap ratio observed
+        max_cap_ratio = max(cap_thresholds)
+        desc.cap_width_threshold = min(0.95, max_cap_ratio + 0.03)
+
+
+def _fit_width_with_envelope(widths: List[int], envelope_bottom: int) -> ProgressionFunction:
+    """Fit width progression using envelope's true bottom width as the taper target."""
+    # Count leading full-width
+    full_count = 1
+    for i in range(1, len(widths)):
+        if abs(widths[i] - widths[0]) < widths[0] * 0.02:
+            full_count += 1
+        else:
+            break
+
+    return ProgressionFunction("geometric", {
+        "start": widths[0],
+        "last_value": envelope_bottom,
+        "ratio": (envelope_bottom / widths[0]) ** (1 / max(1, len(widths) - full_count)),
+        "full_width_count": full_count,
+        "source_N": len(widths),
+    })
+
+
+# ---------------------------------------------------------------------------
+# Generation: LayoutDescriptor + target_count -> scaled XML
+# ---------------------------------------------------------------------------
+
+def _envelope_width_at_y(curve: List[Tuple[float, float]], y_frac: float, top_w: int) -> int:
+    """Interpolate the envelope curve to get width at a given y_fraction.
+
+    Args:
+        curve: List of (y_fraction, width_fraction) control points, sorted by y.
+        y_frac: The normalized y position [0.0 = top, 1.0 = bottom].
+        top_w: The top width in EMU (used to denormalize width_fraction).
+
+    Returns:
+        Width in EMU at the given y position.
+    """
+    if not curve:
+        return top_w
+
+    # Clamp
+    y_frac = max(0.0, min(1.0, y_frac))
+
+    # Find bracketing points
+    for j in range(len(curve) - 1):
+        y0, w0 = curve[j]
+        y1, w1 = curve[j + 1]
+        if y0 <= y_frac <= y1:
+            if y1 == y0:
+                return round(w0 * top_w)
+            t = (y_frac - y0) / (y1 - y0)
+            return round((w0 + (w1 - w0) * t) * top_w)
+
+    # Beyond range: use nearest endpoint
+    if y_frac <= curve[0][0]:
+        return round(curve[0][1] * top_w)
+    return round(curve[-1][1] * top_w)
+
+
+def compute_target_geometry(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
+    """Evaluate the descriptor's progression functions to get target slot geometry."""
+
+    # === EXACT ROUNDTRIP: when target == source count, use exact source values ===
+    if target_count == desc.source_unit_count and desc.units:
+        targets = []
+        for u in desc.units:
+            targets.append({"x": u.x, "y": u.y, "cx": u.cx, "cy": u.cy})
+        return targets
+
+    targets = []
+
+    # Height context for two_class evaluation
+    height_context = {
+        "region_top": desc.region_top,
+        "region_bottom": desc.region_bottom,
+        "overlap_ratio": desc.overlap_ratio,
+    }
+
+    # Pre-compute heights (needed for Y positioning)
+    heights = []
+    for i in range(target_count):
+        h = desc.height_fn.evaluate(i, target_count, context=height_context)
+        heights.append(h)
+
+    # Compute overlap in EMU
+    body_heights = heights[1:] if desc.has_lid and len(heights) > 1 else heights
+    body_h = body_heights[0] if body_heights else heights[0]
+    overlap = round(body_h * desc.overlap_ratio)
+
+    # Compute Y positions
+    y_positions = []
+    for i in range(target_count):
+        if i == 0:
+            y_positions.append(desc.region_top)
+        else:
+            if desc.has_lid and i == 1:
+                # First body stage: top + lid_height - overlap
+                y_positions.append(y_positions[0] + heights[0] - overlap)
+            else:
+                y_positions.append(y_positions[i - 1] + heights[i - 1] - overlap)
+
+    # Build full geometry
+    # Use envelope curve for widths (Y-position based) when available,
+    # falling back to index-based progression.
+    total_h = desc.region_bottom - desc.region_top
+    top_w = desc.units[0].cx if desc.units else 0
+    use_envelope = bool(desc.envelope_curve) and total_h > 0 and top_w > 0
+
+    for i in range(target_count):
+        if use_envelope:
+            y_frac = (y_positions[i] - desc.region_top) / total_h
+            cx = _envelope_width_at_y(desc.envelope_curve, y_frac, top_w)
+        else:
+            cx = desc.width_fn.evaluate(i, target_count)
+        cy = heights[i]
+        x = desc.x_fn.evaluate(i, target_count, context={"width_at_i": cx})
+        y = y_positions[i]
+        targets.append({"x": x, "y": y, "cx": cx, "cy": cy})
+
+    return targets
+
+
+def _rescale_children(group_el, old_ch_x, old_ch_y, old_ch_cx, old_ch_cy,
+                      new_ch_x, new_ch_y, new_ch_cx, new_ch_cy):
+    """Rescale all child shape positions/sizes when changing the group's child coordinate space.
+
+    Maps each child from (old_ch_x, old_ch_y, old_ch_cx, old_ch_cy) to
+    (new_ch_x, new_ch_y, new_ch_cx, new_ch_cy) proportionally.
+    Uses round() for sub-EMU precision (max 1 EMU error per value).
+    """
+    if old_ch_cx == 0 or old_ch_cy == 0:
+        return
+
+    sx = new_ch_cx / old_ch_cx
+    sy = new_ch_cy / old_ch_cy
+
+    # Rescale direct child shapes (sp)
+    for child in group_el.findall('{%s}sp' % NS['p']):
+        sp_pr = child.find('{%s}spPr' % NS['p'])
+        if sp_pr is None:
+            continue
+        child_xfrm = sp_pr.find('{%s}xfrm' % NS['a'])
+        if child_xfrm is None:
+            continue
+        child_off = child_xfrm.find('{%s}off' % NS['a'])
+        child_ext = child_xfrm.find('{%s}ext' % NS['a'])
+        if child_off is not None:
+            cx_val = int(child_off.get('x', 0))
+            cy_val = int(child_off.get('y', 0))
+            # Map from old child space to new child space
+            child_off.set('x', str(round(new_ch_x + (cx_val - old_ch_x) * sx)))
+            child_off.set('y', str(round(new_ch_y + (cy_val - old_ch_y) * sy)))
+        if child_ext is not None:
+            child_ext.set('cx', str(round(int(child_ext.get('cx', 0)) * sx)))
+            child_ext.set('cy', str(round(int(child_ext.get('cy', 0)) * sy)))
+
+
+def _get_shell_bottom_width(unit_el, ext_cx, cap_width_threshold):
+    """Extract the rendered bottom width of the shell shape in a stage group.
+
+    After _adjust_shell_taper() has run, reads the shell's freeform path
+    vertices to determine the actual bottom width in EMU.
+
+    Identifies the shell as the widest shape in the group (rather than using
+    a fixed threshold), which handles cases where cap width approaches shell
+    width (e.g., bottom stages of many-stage funnels).
+
+    Returns:
+        The rendered bottom width in EMU, or None if no shell path found.
+    """
+    # First pass: find the widest shape cx to identify the shell
+    max_cx = 0
+    for child in unit_el.findall('{%s}sp' % NS['p']):
+        sp_pr = child.find('{%s}spPr' % NS['p'])
+        if sp_pr is None:
+            continue
+        child_xfrm = sp_pr.find('{%s}xfrm' % NS['a'])
+        if child_xfrm is None:
+            continue
+        child_ext = child_xfrm.find('{%s}ext' % NS['a'])
+        if child_ext is None:
+            continue
+        c_cx = int(child_ext.get('cx', 0))
+        if c_cx > max_cx:
+            max_cx = c_cx
+
+    if max_cx == 0:
+        return None
+
+    # Second pass: read freeform path from the widest (shell) shape
+    for child in unit_el.findall('{%s}sp' % NS['p']):
+        sp_pr = child.find('{%s}spPr' % NS['p'])
+        if sp_pr is None:
+            continue
+        child_xfrm = sp_pr.find('{%s}xfrm' % NS['a'])
+        if child_xfrm is None:
+            continue
+        child_ext = child_xfrm.find('{%s}ext' % NS['a'])
+        if child_ext is None:
+            continue
+
+        c_cx = int(child_ext.get('cx', 0))
+        if c_cx < max_cx:
+            continue  # Skip non-shell shapes
+
+        cust_geom = sp_pr.find('{%s}custGeom' % NS['a'])
+        if cust_geom is None:
+            continue
+
+        for path_el in cust_geom.findall('.//{%s}path' % NS['a']):
+            pw = int(path_el.get('w', 0))
+            ph = int(path_el.get('h', 0))
+            if pw == 0 or ph == 0:
+                continue
+
+            # Collect X coordinates of vertices in the bottom region (y > 85% of height)
+            bottom_pts_x = []
+            for cmd in path_el:
+                for pt in cmd.findall('{%s}pt' % NS['a']):
+                    py = int(pt.get('y', 0))
+                    if py > ph * 0.85:
+                        bottom_pts_x.append(int(pt.get('x', 0)))
+
+            if len(bottom_pts_x) < 2:
+                continue
+
+            # Bottom width in path coordinates → convert to EMU
+            path_bottom_width = max(bottom_pts_x) - min(bottom_pts_x)
+            if path_bottom_width <= 0:
+                continue
+
+            rendered_bottom_cx = round(c_cx * path_bottom_width / pw)
+            return rendered_bottom_cx
+
+    return None
+
+
+def _adjust_caps_to_next_stage(unit_el, current_target, next_target, center_x,
+                               cap_overshoot_ratio, cap_width_threshold,
+                               shell_bottom_cx=None):
+    """Adjust cap children within a stage to properly wrap the next stage.
+
+    Cap children are those narrower than cap_width_threshold * group width.
+
+    If shell_bottom_cx is provided (from _get_shell_bottom_width), cap width
+    is derived from the shell's actual bottom width — this ensures the cap
+    matches the shell's opening exactly at the visual boundary.
+
+    Falls back to next_stage_width * (1 + overshoot) if shell_bottom_cx
+    is not available.
+
+    With identity transforms (ext == chExt), children are directly in the
+    group's coordinate space. No inverse transform is needed.
+    """
+    group_cx = current_target['cx']
+    if group_cx <= 0:
+        return
+
+    # Derive cap width from shell bottom (preferred) or next stage (fallback)
+    if shell_bottom_cx is not None and shell_bottom_cx > 0:
+        # Shell bottom is the authoritative boundary — match it with small margin
+        cap_cx = round(shell_bottom_cx * (1.0 + 0.002))
+    else:
+        # Fallback: use next stage width + overshoot
+        next_cx = next_target['cx']
+        cap_cx = round(next_cx * (1.0 + cap_overshoot_ratio))
+    cap_x = round(center_x - cap_cx / 2.0)
+
+    # Identify caps: collect all shape widths, widest is the shell, rest are caps
+    shapes_with_cx = []
+    for child in unit_el.findall('{%s}sp' % NS['p']):
+        sp_pr = child.find('{%s}spPr' % NS['p'])
+        if sp_pr is None:
+            continue
+        child_xfrm = sp_pr.find('{%s}xfrm' % NS['a'])
+        if child_xfrm is None:
+            continue
+        child_off = child_xfrm.find('{%s}off' % NS['a'])
+        child_ext = child_xfrm.find('{%s}ext' % NS['a'])
+        if child_off is None or child_ext is None:
+            continue
+        c_cx = int(child_ext.get('cx', 0))
+        shapes_with_cx.append((c_cx, child_off, child_ext))
+
+    if not shapes_with_cx:
+        return
+
+    max_shape_cx = max(s[0] for s in shapes_with_cx)
+    for c_cx, child_off, child_ext in shapes_with_cx:
+        if c_cx < max_shape_cx:
+            # This is a cap child — set width and center directly
+            child_off.set('x', str(cap_x))
+            child_ext.set('cx', str(cap_cx))
+
+
+def _adjust_shell_taper(unit_el, ext_cx, desired_bottom_cx, cap_width_threshold):
+    """Adjust freeform path vertices in shell shapes so the bottom width matches
+    the next stage's width.
+
+    The freeform path inside a shell shape has a baked-in taper ratio from the
+    source template. When we change the stage width, that ratio becomes wrong.
+    This function progressively scales path x-coordinates by y-position to
+    achieve the correct bottom width.
+
+    With identity transforms (ext == chExt), children are directly in group
+    coordinate space. Shell shapes have cx close to ext_cx.
+
+    Args:
+        unit_el: The group element containing child shapes
+        ext_cx: The group's width (ext.cx == chExt.cx with identity)
+        desired_bottom_cx: The desired bottom width
+        cap_width_threshold: Ratio to distinguish shell from cap shapes
+    """
+    if ext_cx <= 0:
+        return
+
+    for child in unit_el.findall('{%s}sp' % NS['p']):
+        sp_pr = child.find('{%s}spPr' % NS['p'])
+        if sp_pr is None:
+            continue
+        child_xfrm = sp_pr.find('{%s}xfrm' % NS['a'])
+        if child_xfrm is None:
+            continue
+        child_ext = child_xfrm.find('{%s}ext' % NS['a'])
+        if child_ext is None:
+            continue
+
+        c_cx = int(child_ext.get('cx', 0))
+        # Shell shapes are full-width (>= threshold * group width)
+        if c_cx < ext_cx * cap_width_threshold:
+            continue
+
+        cust_geom = sp_pr.find('{%s}custGeom' % NS['a'])
+        if cust_geom is None:
+            continue
+
+        for path_el in cust_geom.findall('.//{%s}path' % NS['a']):
+            pw = int(path_el.get('w', 0))
+            ph = int(path_el.get('h', 0))
+            if pw == 0 or ph == 0:
+                continue
+
+            # Current baked-in bottom width ratio
+            all_pts = []
+            for cmd in path_el:
+                for pt in cmd.findall('{%s}pt' % NS['a']):
+                    all_pts.append((int(pt.get('x', 0)), int(pt.get('y', 0)), pt))
+
+            if not all_pts:
+                continue
+
+            # Find baked-in bottom width from path
+            bottom_pts = [(px, py) for px, py, _ in all_pts if py > ph * 0.85]
+            top_pts = [(px, py) for px, py, _ in all_pts if py < ph * 0.15]
+
+            if not bottom_pts or not top_pts:
+                continue
+
+            top_width = max(p[0] for p in top_pts) - min(p[0] for p in top_pts)
+            bottom_min_x = min(p[0] for p in bottom_pts)
+            bottom_max_x = max(p[0] for p in bottom_pts)
+            baked_bottom_width = bottom_max_x - bottom_min_x
+
+            if top_width == 0 or baked_bottom_width == 0:
+                continue
+
+            # Desired bottom width in path coordinates.
+            # Path coords map to child ext via (path_x / pw) * c_cx.
+            # Child ext maps to slide via (c_cx / ch_ext_cx) * ext_cx... but
+            # since c_cx == ch_ext_cx for full-width shells, slide_width of
+            # the path = (path_w_range / pw) * ext_cx.
+            # So: desired_path_bottom = pw * desired_bottom_cx / ext_cx
+            desired_bottom_path_width = round(pw * desired_bottom_cx / ext_cx)
+
+            if desired_bottom_path_width == baked_bottom_width:
+                continue  # No adjustment needed
+
+            # Apply progressive x-scaling: vertices at y=0 stay, y=ph get full adjustment
+            path_center_x = pw / 2.0
+
+            for px, py, pt_el in all_pts:
+                y_frac = py / ph  # 0 at top, 1 at bottom
+
+                # At this y level, what's the current width and desired width?
+                current_half_w = path_center_x * (1 - y_frac) + (baked_bottom_width / 2.0) * y_frac
+                desired_half_w = path_center_x * (1 - y_frac) + (desired_bottom_path_width / 2.0) * y_frac
+
+                if current_half_w == 0:
+                    continue
+
+                # Scale the x offset from center
+                dx = px - path_center_x
+                new_dx = dx * (desired_half_w / current_half_w)
+                new_px = round(path_center_x + new_dx)
+
+                # Clamp to valid range
+                new_px = max(0, min(pw, new_px))
+                pt_el.set('x', str(new_px))
+
+
+def generate(desc: LayoutDescriptor, target_count: int,
+             source_units: List, parent_grp,
+             verbose: bool = False):
+    """
+    Generate a scaled parent group from the descriptor.
+
+    Args:
+        desc: The LayoutDescriptor
+        target_count: Number of units to generate
+        source_units: List of source XML elements (the original units)
+        parent_grp: The original parent group XML element
+        verbose: Print debug info
+
+    Returns:
+        New parent group XML element with scaled units
+    """
+    targets = compute_target_geometry(desc, target_count)
+    is_roundtrip = (target_count == desc.source_unit_count)
+
+    if verbose:
+        if is_roundtrip:
+            print(f"\n  ROUNDTRIP MODE: target_count == source_count ({target_count}), using exact source geometry")
+        body_heights = [t['cy'] for t in targets[1:]] if desc.has_lid else [t['cy'] for t in targets]
+        body_h = body_heights[0] if body_heights else targets[0]['cy']
+        overlap = round(body_h * desc.overlap_ratio)
+        lid_h = targets[0]['cy'] if desc.has_lid else body_h
+        print(f"\n  Target stages (overlap={overlap:,}, lid_h={lid_h:,}, body_h={body_h:,}):")
+        for i, ts in enumerate(targets):
+            print(f"    Stage {i + 1}: pos=({ts['x']:,}, {ts['y']:,}) size=({ts['cx']:,} x {ts['cy']:,})")
+
+    # Clone parent group
+    new_parent = deepcopy(parent_grp)
+
+    # Remove all existing units from clone
+    if desc.unit_tag == "grpSp":
+        old_units = new_parent.findall('{%s}grpSp' % NS['p'])
+    else:
+        old_units = new_parent.findall('{%s}sp' % NS['p'])
+    for old in old_units:
+        new_parent.remove(old)
+
+    # If units are grpSp, also remove direct sp children (labels/decorations)
+    if desc.unit_tag == "grpSp":
+        old_labels = new_parent.findall('{%s}sp' % NS['p'])
+        for old_lbl in old_labels:
+            new_parent.remove(old_lbl)
+
+    # === EXACT ROUNDTRIP: clone each source stage 1:1, no rescaling ===
+    if is_roundtrip:
+        for i in range(target_count):
+            new_unit = deepcopy(source_units[i])
+            new_parent.append(new_unit)
+
+        # Update parent group bounds (unchanged for roundtrip, but be safe)
+        if targets:
+            last_target = targets[-1]
+            new_bottom = last_target['y'] + last_target['cy']
+            new_parent_cy = new_bottom - desc.parent_y
+
+            np_xfrm = new_parent.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
+            if np_xfrm is not None:
+                np_ext = np_xfrm.find('{%s}ext' % NS['a'])
+                np_ch_ext = np_xfrm.find('{%s}chExt' % NS['a'])
+                if desc.axis == "vertical":
+                    if np_ext is not None:
+                        np_ext.set('cy', str(new_parent_cy))
+                    if np_ch_ext is not None:
+                        np_ch_ext.set('cy', str(new_parent_cy))
+
+        return new_parent
+
+    # Add target units (non-roundtrip: identity transform + explicit rescaling)
+    source_count = len(source_units)
+    for i in range(target_count):
+        ts = targets[i]
+
+        # Pick clone source by role + size
+        if i == 0 and desc.has_lid:
+            best_src = 0
+        else:
+            # Body: match from body sources (index 1+) by closest width
+            body_start = 1 if desc.has_lid else 0
+            candidates = range(body_start, source_count)
+            if not list(candidates):
+                candidates = range(source_count)
+            best_src = min(candidates,
+                           key=lambda j: abs(desc.units[j].cx - ts['cx']))
+
+        # Clone
+        new_unit = deepcopy(source_units[best_src])
+        src_info = desc.units[best_src]
+
+        # IDENTITY TRANSFORM approach:
+        # 1. Read source child coordinate space (chOff, chExt)
+        # 2. Set off = target position, ext = target size
+        # 3. Set chOff = off, chExt = ext (identity: scale = 1.0)
+        # 4. Rescale all children from source space to target space
+        #
+        # This ensures PowerPoint applies NO hidden scaling. All children
+        # are positioned explicitly with max 1 EMU rounding error per value.
+        if desc.unit_tag == "grpSp":
+            xfrm_path = '{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a'])
+        else:
+            xfrm_path = '{%s}spPr/{%s}xfrm' % (NS['p'], NS['a'])
+
+        unit_xfrm = new_unit.find(xfrm_path)
+        if unit_xfrm is not None:
+            # Read source child coordinate space
+            old_ch_off = unit_xfrm.find('{%s}chOff' % NS['a'])
+            old_ch_ext = unit_xfrm.find('{%s}chExt' % NS['a'])
+            old_ch_x = int(old_ch_off.get('x', 0)) if old_ch_off is not None else src_info.x
+            old_ch_y = int(old_ch_off.get('y', 0)) if old_ch_off is not None else src_info.y
+            old_ch_cx = int(old_ch_ext.get('cx', 0)) if old_ch_ext is not None else src_info.cx
+            old_ch_cy = int(old_ch_ext.get('cy', 0)) if old_ch_ext is not None else src_info.cy
+
+            # Set position and size
+            off = unit_xfrm.find('{%s}off' % NS['a'])
+            ext = unit_xfrm.find('{%s}ext' % NS['a'])
+            if off is not None:
+                off.set('x', str(ts['x']))
+                off.set('y', str(ts['y']))
+            if ext is not None:
+                ext.set('cx', str(ts['cx']))
+                ext.set('cy', str(ts['cy']))
+
+            # Set identity transform: chOff = off, chExt = ext
+            if old_ch_off is not None:
+                old_ch_off.set('x', str(ts['x']))
+                old_ch_off.set('y', str(ts['y']))
+            if old_ch_ext is not None:
+                old_ch_ext.set('cx', str(ts['cx']))
+                old_ch_ext.set('cy', str(ts['cy']))
+
+            # Rescale all children from source child space to target child space
+            if desc.unit_tag == "grpSp":
+                _rescale_children(
+                    new_unit,
+                    old_ch_x, old_ch_y, old_ch_cx, old_ch_cy,
+                    ts['x'], ts['y'], ts['cx'], ts['cy'],
+                )
+
+        new_parent.append(new_unit)
+
+    # Post-process: adjust shell taper and cap alignment.
+    # Two-pass approach:
+    #   Pass 1: Adjust shell tapers (freeform path vertices)
+    #   Pass 2: Read shell bottom widths, then adjust caps to match
+    # This ensures caps derive their width from the shell's actual rendered
+    # bottom — the authoritative visual boundary.
+    if desc.unit_tag == "grpSp" and target_count >= 2:
+        center_x = desc.x_fn.params.get("center_x", targets[0]['x'] + targets[0]['cx'] // 2)
+        new_units = new_parent.findall('{%s}grpSp' % NS['p'])
+
+        # Precompute next_t for each stage (used by both passes)
+        next_targets = []
+        for i in range(target_count):
+            if i < target_count - 1:
+                next_t = targets[i + 1]
+            else:
+                last_cx = targets[i]['cx']
+                if i >= 2:
+                    ratio = targets[i]['cx'] / targets[i - 1]['cx'] if targets[i - 1]['cx'] > 0 else 1.0
+                    virtual_next_cx = round(last_cx * ratio)
+                else:
+                    virtual_next_cx = desc.envelope_bottom_width if desc.envelope_bottom_width > 0 else last_cx
+                next_t = {"cx": virtual_next_cx, "x": round(center_x - virtual_next_cx / 2.0)}
+            next_targets.append(next_t)
+
+        # Pass 1: Adjust shell tapers first
+        for i in range(target_count):
+            if i == 0 and desc.has_lid:
+                continue
+            if i < len(new_units):
+                _adjust_shell_taper(
+                    new_units[i], targets[i]['cx'], next_targets[i]['cx'],
+                    desc.cap_width_threshold,
+                )
+
+        # Pass 2: Read shell bottom widths, then adjust caps to match
+        for i in range(target_count):
+            if i == 0 and desc.has_lid:
+                continue
+            if i < len(new_units):
+                # Extract the shell's actual rendered bottom width
+                shell_bottom_cx = _get_shell_bottom_width(
+                    new_units[i], targets[i]['cx'], desc.cap_width_threshold,
+                )
+                _adjust_caps_to_next_stage(
+                    new_units[i], targets[i], next_targets[i], center_x,
+                    desc.cap_overshoot_ratio, desc.cap_width_threshold,
+                    shell_bottom_cx,
+                )
+
+        if verbose:
+            print(f"\n  Seam alignment (shell-bottom-derived cap widths):")
+            for i, nu in enumerate(new_units):
+                grp_cx = targets[i]['cx'] if i < len(targets) else 0
+                shell_bot = _get_shell_bottom_width(nu, grp_cx, desc.cap_width_threshold)
+                # Collect all shape widths to identify shell (widest) vs caps
+                shape_info = []
+                for child in nu.findall('{%s}sp' % NS['p']):
+                    sp_pr = child.find('{%s}spPr' % NS['p'])
+                    if sp_pr is None:
+                        continue
+                    cxf = sp_pr.find('{%s}xfrm' % NS['a'])
+                    if cxf is None:
+                        continue
+                    ce = cxf.find('{%s}ext' % NS['a'])
+                    if ce is None:
+                        continue
+                    ccx = int(ce.get('cx', 0))
+                    nv = child.find('{%s}nvSpPr' % NS['p'])
+                    nm = ''
+                    if nv is not None:
+                        cnv = nv.find('{%s}cNvPr' % NS['p'])
+                        if cnv is not None:
+                            nm = cnv.get('name', '')
+                    shape_info.append((ccx, nm))
+                if not shape_info:
+                    continue
+                max_cx = max(s[0] for s in shape_info)
+                for ccx, nm in shape_info:
+                    if ccx < max_cx:
+                        margin = ccx - shell_bot if shell_bot else 0
+                        print(f"    Stage {i+1} {nm}: cx={ccx} shell_bottom={shell_bot} margin={margin:+}")
+
+    # Update parent group bounds
+    if targets:
+        last_target = targets[-1]
+        new_bottom = last_target['y'] + last_target['cy']
+        new_parent_cy = new_bottom - desc.parent_y
+
+        np_xfrm = new_parent.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
+        if np_xfrm is not None:
+            np_ext = np_xfrm.find('{%s}ext' % NS['a'])
+            np_ch_ext = np_xfrm.find('{%s}chExt' % NS['a'])
+
+            if desc.axis == "vertical":
+                if np_ext is not None:
+                    np_ext.set('cy', str(new_parent_cy))
+                if np_ch_ext is not None:
+                    np_ch_ext.set('cy', str(new_parent_cy))
+            else:
+                # Horizontal: update cx instead
+                first_target = targets[0]
+                new_right = last_target['x'] + last_target['cx']
+                new_parent_cx = new_right - desc.parent_x
+                if np_ext is not None:
+                    np_ext.set('cx', str(new_parent_cx))
+                if np_ch_ext is not None:
+                    np_ch_ext.set('cx', str(new_parent_cx))
+
+    return new_parent
