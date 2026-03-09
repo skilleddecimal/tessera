@@ -56,6 +56,12 @@ class Template:
     layout_descriptor_json: str = ""
     parent_group_xml: str = ""
 
+    # Semantic Search
+    search_description: str = ""
+    embedding_blob: bytes = b""
+    embedding_model: str = ""
+    embedding_dim: int = 0
+
     # Metadata
     confidence_score: float = 1.0
     created_at: str = ""
@@ -190,6 +196,12 @@ class TemplateDB:
                 layout_descriptor_json TEXT,
                 parent_group_xml TEXT,
 
+                -- Semantic Search
+                search_description TEXT DEFAULT '',
+                embedding_blob BLOB,
+                embedding_model TEXT DEFAULT '',
+                embedding_dim INTEGER DEFAULT 0,
+
                 -- Metadata
                 confidence_score REAL DEFAULT 1.0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -298,9 +310,13 @@ class TemplateDB:
     # -------------------------------------------------------------------------
 
     def save_template(self, template: Template) -> None:
-        """Save a template."""
+        """Save a template (replaces existing, including its elements)."""
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
+
+        # Clear old elements when re-learning a template
+        cursor.execute("DELETE FROM shape_elements WHERE template_id = ?",
+                       (template.id,))
 
         now = datetime.now().isoformat()
 
@@ -312,8 +328,9 @@ class TemplateDB:
                 color_palette, accent_colors,
                 title_font, title_size, body_font, body_size,
                 layout_descriptor_json, parent_group_xml,
+                search_description, embedding_blob, embedding_model, embedding_dim,
                 confidence_score, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             template.id, template.name, template.template_type,
             json.dumps(template.tags), json.dumps(template.use_cases),
@@ -323,6 +340,9 @@ class TemplateDB:
             json.dumps(template.color_palette), json.dumps(template.accent_colors),
             template.title_font, template.title_size, template.body_font, template.body_size,
             template.layout_descriptor_json, template.parent_group_xml,
+            template.search_description,
+            template.embedding_blob if template.embedding_blob else None,
+            template.embedding_model, template.embedding_dim,
             template.confidence_score, template.created_at or now, now
         ))
 
@@ -364,6 +384,10 @@ class TemplateDB:
             body_size=row['body_size'] or 14,
             layout_descriptor_json=row['layout_descriptor_json'] or '',
             parent_group_xml=row['parent_group_xml'] or '',
+            search_description=row['search_description'] or '',
+            embedding_blob=row['embedding_blob'] or b'',
+            embedding_model=row['embedding_model'] or '',
+            embedding_dim=row['embedding_dim'] or 0,
             confidence_score=row['confidence_score'],
             created_at=row['created_at'],
             updated_at=row['updated_at']
@@ -386,6 +410,39 @@ class TemplateDB:
             return None
 
         return self.get_template(row['id'])
+
+    def update_embedding(self, template_id: str, search_description: str,
+                         embedding_blob: bytes, model: str, dim: int) -> None:
+        """Update only the embedding fields for a template."""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE templates
+            SET search_description = ?, embedding_blob = ?,
+                embedding_model = ?, embedding_dim = ?,
+                updated_at = ?
+            WHERE id = ?
+        """, (search_description, embedding_blob, model, dim,
+              datetime.now().isoformat(), template_id))
+        conn.commit()
+        conn.close()
+
+    def get_all_embeddings(self) -> List[dict]:
+        """Get all templates with their embeddings for search."""
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT id, name, template_type, tags, use_cases, industry,
+                   description, stage_count, min_stages, max_stages,
+                   orientation, search_description,
+                   embedding_blob, embedding_model, embedding_dim
+            FROM templates
+            WHERE embedding_blob IS NOT NULL AND embedding_dim > 0
+        """)
+        rows = cursor.fetchall()
+        conn.close()
+        return [dict(row) for row in rows]
 
     def list_templates(self, template_type: str = None) -> List[Template]:
         """List all templates."""

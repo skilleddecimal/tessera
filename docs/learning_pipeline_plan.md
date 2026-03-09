@@ -2891,3 +2891,58 @@ scripts/pattern_detector.py:
 
 **Plan File:**
 - `C:\Users\raymo\.claude\plans\clever-foraging-bonbon.md` - detailed analysis
+
+---
+
+### Session: March 9, 2026 - Phase 1, 2, 3 Implementation
+
+#### What Was Implemented
+
+**Phase 1: Core Storage & Name Parsing** -- COMPLETE
+- `scripts/template_learner.py` — learns annotated PPTX, parses shape names, stores 32 elements + layout descriptor + parent group XML in SQLite
+- `scripts/name_parser.py` — parses annotation naming convention (Stage N ElementType SubType)
+- `scripts/db_schema_v2.py` — SQLite storage layer with Template and ShapeElement dataclasses
+- `scripts/schema.sql` — schema definition
+
+**Phase 2: DB-Only Generation** -- COMPLETE
+- `scripts/template_generator.py` — generates scaled PPTX variants (3/4/5/7 stages) purely from database, no source file required
+- Callout/connector repositioning with learned L/R alternation, Y ratios, X gap offsets
+- Roundtrip (4->4) matches source exactly; scaled variants produce correct shape counts
+
+**Phase 3: Semantic Search** -- COMPLETE
+- `scripts/embedding_generator.py` — generates rich text descriptions from template metadata + creates vector embeddings
+- `scripts/semantic_search.py` — searches templates by natural language query with cosine similarity ranking
+- Three-tier search: OpenAI text-embedding-3-small -> sentence-transformers local -> keyword fallback
+- Embeddings stored as BLOB in SQLite (no ChromaDB dependency — simpler than planned)
+- 9/9 search quality tests pass (funnel queries score high, unrelated queries score low)
+
+**Bugs Fixed:**
+- `save_template()` now clears old elements on re-learn (was accumulating duplicates)
+- Duplicate Title and callout elements in output resolved
+
+#### What Comes Next
+
+**Phase 3.5: Programmatic Freeform Path Generation**
+- Generate mathematically correct shell geometry instead of cloning/transforming source shapes
+- Guarantees perfect alignment for any stage count
+
+**Phase 4: Content Extraction**
+- LLM-based parsing of user prompts into stage labels/values
+- e.g. "5-stage sales funnel: Awareness, Interest, Decision, Action, Loyalty" -> structured content
+
+**Phase 5: User API**
+- CLI/REST endpoint: user prompt -> search template -> extract content -> generate PPTX
+- End-to-end flow without manual intervention
+
+**Phase 6: Scale & Polish**
+- Additional template types (timeline, pyramid, comparison, cycle)
+- Search quality optimization with more templates
+
+#### Key Requirement: Template Annotation
+New templates MUST follow the naming convention for the learner to parse them:
+- Parent group: any descriptive name (e.g. "Full Infographic")
+- Stage sub-groups: "Stage N Shape" (or similar with Stage + number)
+- Callouts: "Stage N Callout Text"
+- Connectors: "Stage N Decorative Connector"
+- Fixed elements: "Title", "Subtitle"
+The learner uses `find_parent_group()` which looks for a top-level grpSp containing nested grpSp children.
