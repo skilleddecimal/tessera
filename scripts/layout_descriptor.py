@@ -210,7 +210,7 @@ class LayoutDescriptor:
     # Cap-to-next-stage relationship
     # Cap children within each stage wrap the next stage with a small overshoot.
     # This ratio = (cap_width - next_stage_width) / next_stage_width
-    cap_overshoot_ratio: float = 0.02
+    cap_transition_ratio: float = 1.005
     # Threshold: child width / group width below this = cap child
     cap_width_threshold: float = 0.95
 
@@ -235,7 +235,7 @@ class LayoutDescriptor:
             "region_bottom": self.region_bottom,
             "envelope_bottom_width": self.envelope_bottom_width,
             "envelope_curve": self.envelope_curve,
-            "cap_overshoot_ratio": self.cap_overshoot_ratio,
+            "cap_transition_ratio": self.cap_transition_ratio,
             "cap_width_threshold": self.cap_width_threshold,
         }
 
@@ -263,7 +263,7 @@ class LayoutDescriptor:
             region_bottom=d.get("region_bottom", 0),
             envelope_bottom_width=d.get("envelope_bottom_width", 0),
             envelope_curve=[tuple(p) for p in d.get("envelope_curve", [])],
-            cap_overshoot_ratio=d.get("cap_overshoot_ratio", 0.02),
+            cap_transition_ratio=d.get("cap_transition_ratio", 1.005),
             cap_width_threshold=d.get("cap_width_threshold", 0.95),
         )
         return desc
@@ -559,9 +559,9 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
             body_h_avg = desc.units[0].cy
         desc.overlap_ratio = (sum(overlaps) / len(overlaps)) / body_h_avg if body_h_avg > 0 else 0.0
 
-    # Learn cap overshoot: within body stages, cap children are slightly wider
-    # than the next stage's shell. Learn this ratio.
-    _learn_cap_overshoot(desc, parent_grp)
+    # Learn cap transition ratio: cap_cx / next_group_cx.
+    # This cross-group invariant defines how cap widths relate to the next stage.
+    _learn_cap_transition_ratio(desc, parent_grp)
 
     if verbose:
         print(f"LayoutDescriptor learned:")
@@ -571,19 +571,24 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
         print(f"  Width fn: {desc.width_fn.kind} {desc.width_fn.params}")
         print(f"  Height fn: {desc.height_fn.kind} {desc.height_fn.params}")
         print(f"  Overlap ratio: {desc.overlap_ratio:.3f}")
-        print(f"  Cap overshoot: {desc.cap_overshoot_ratio:.4f} ({desc.cap_overshoot_ratio*100:.2f}%)")
+        print(f"  Cap transition ratio: {desc.cap_transition_ratio:.4f} (cap_cx / next_group_cx)")
         print(f"  Region: {desc.region_top} -> {desc.region_bottom}")
         print(f"  Envelope bottom: {desc.envelope_bottom_width:,}")
 
     return desc
 
 
-def _learn_cap_overshoot(desc: LayoutDescriptor, parent_grp):
-    """Learn the cap-to-next-stage overshoot ratio from source stage sub-groups.
+def _learn_cap_transition_ratio(desc: LayoutDescriptor, parent_grp):
+    """Learn the cross-group transition ratio: cap_cx / next_group_cx.
 
-    Within each body stage, "cap" children (narrower than the shell) represent the
-    transition zone to the next stage. Their width slightly exceeds the next stage's
-    width. This function measures that overshoot ratio.
+    This ratio defines how cap widths in one stage relate to the next stage's
+    group width. It's a stable cross-group invariant (~1.005 for typical funnels)
+    that replaces the shell-bottom-derived cap width approach.
+
+    By learning this as a direct ratio rather than an overshoot percentage,
+    cap widths are computed simply as: next_stage_cx * transition_ratio.
+    This generalizes to any template where one group's children visually
+    connect to the next group.
     """
     if desc.unit_tag != "grpSp" or len(desc.units) < 2:
         return
@@ -592,7 +597,7 @@ def _learn_cap_overshoot(desc: LayoutDescriptor, parent_grp):
     if len(unit_elements) < 2:
         return
 
-    overshoot_ratios = []
+    ratios = []
     cap_thresholds = []
 
     for idx in range(len(unit_elements) - 1):
@@ -600,13 +605,11 @@ def _learn_cap_overshoot(desc: LayoutDescriptor, parent_grp):
         unit = desc.units[idx]
         next_unit = desc.units[idx + 1]
 
-        # Skip lid stages — lid children are all full-width
         if unit.role == "lid":
             continue
 
-        # Find cap children (width < threshold * group child width)
         ch_cx = unit.ch_cx
-        if ch_cx <= 0:
+        if ch_cx <= 0 or next_unit.cx <= 0:
             continue
 
         for child in grp.findall('{%s}sp' % NS['p']):
@@ -624,14 +627,12 @@ def _learn_cap_overshoot(desc: LayoutDescriptor, parent_grp):
             width_ratio = c_cx / ch_cx if ch_cx > 0 else 1.0
 
             if width_ratio < 0.95:
-                # This is a cap child — compute overshoot vs next stage width
                 cap_thresholds.append(width_ratio)
-                if next_unit.cx > 0:
-                    overshoot = (c_cx - next_unit.cx) / next_unit.cx
-                    overshoot_ratios.append(overshoot)
+                # cap_cx / next_group_cx
+                ratios.append(c_cx / next_unit.cx)
 
-    if overshoot_ratios:
-        desc.cap_overshoot_ratio = sum(overshoot_ratios) / len(overshoot_ratios)
+    if ratios:
+        desc.cap_transition_ratio = sum(ratios) / len(ratios)
 
     if cap_thresholds:
         # Set threshold just above the max cap ratio observed
@@ -793,115 +794,22 @@ def _rescale_children(group_el, old_ch_x, old_ch_y, old_ch_cx, old_ch_cy,
             child_ext.set('cy', str(round(int(child_ext.get('cy', 0)) * sy)))
 
 
-def _get_shell_bottom_width(unit_el, ext_cx, cap_width_threshold):
-    """Extract the rendered bottom width of the shell shape in a stage group.
 
-    After _adjust_shell_taper() has run, reads the shell's freeform path
-    vertices to determine the actual bottom width in EMU.
 
-    Identifies the shell as the widest shape in the group (rather than using
-    a fixed threshold), which handles cases where cap width approaches shell
-    width (e.g., bottom stages of many-stage funnels).
+def _adjust_caps_to_next_stage(unit_el, next_group_cx, center_x,
+                               cap_transition_ratio):
+    """Adjust cap children within a stage to match the next stage's width.
 
-    Returns:
-        The rendered bottom width in EMU, or None if no shell path found.
+    Uses the learned cross-group transition ratio to compute cap width
+    directly from the next stage's group width:
+        cap_cx = next_group_cx * cap_transition_ratio
+
+    This replaces the shell-bottom-vertex-derived approach with a simple
+    ratio that generalizes across stage counts and template types.
+
+    Caps are identified as non-widest shapes within the group.
     """
-    # First pass: find the widest shape cx to identify the shell
-    max_cx = 0
-    for child in unit_el.findall('{%s}sp' % NS['p']):
-        sp_pr = child.find('{%s}spPr' % NS['p'])
-        if sp_pr is None:
-            continue
-        child_xfrm = sp_pr.find('{%s}xfrm' % NS['a'])
-        if child_xfrm is None:
-            continue
-        child_ext = child_xfrm.find('{%s}ext' % NS['a'])
-        if child_ext is None:
-            continue
-        c_cx = int(child_ext.get('cx', 0))
-        if c_cx > max_cx:
-            max_cx = c_cx
-
-    if max_cx == 0:
-        return None
-
-    # Second pass: read freeform path from the widest (shell) shape
-    for child in unit_el.findall('{%s}sp' % NS['p']):
-        sp_pr = child.find('{%s}spPr' % NS['p'])
-        if sp_pr is None:
-            continue
-        child_xfrm = sp_pr.find('{%s}xfrm' % NS['a'])
-        if child_xfrm is None:
-            continue
-        child_ext = child_xfrm.find('{%s}ext' % NS['a'])
-        if child_ext is None:
-            continue
-
-        c_cx = int(child_ext.get('cx', 0))
-        if c_cx < max_cx:
-            continue  # Skip non-shell shapes
-
-        cust_geom = sp_pr.find('{%s}custGeom' % NS['a'])
-        if cust_geom is None:
-            continue
-
-        for path_el in cust_geom.findall('.//{%s}path' % NS['a']):
-            pw = int(path_el.get('w', 0))
-            ph = int(path_el.get('h', 0))
-            if pw == 0 or ph == 0:
-                continue
-
-            # Collect X coordinates of vertices in the bottom region (y > 85% of height)
-            bottom_pts_x = []
-            for cmd in path_el:
-                for pt in cmd.findall('{%s}pt' % NS['a']):
-                    py = int(pt.get('y', 0))
-                    if py > ph * 0.85:
-                        bottom_pts_x.append(int(pt.get('x', 0)))
-
-            if len(bottom_pts_x) < 2:
-                continue
-
-            # Bottom width in path coordinates → convert to EMU
-            path_bottom_width = max(bottom_pts_x) - min(bottom_pts_x)
-            if path_bottom_width <= 0:
-                continue
-
-            rendered_bottom_cx = round(c_cx * path_bottom_width / pw)
-            return rendered_bottom_cx
-
-    return None
-
-
-def _adjust_caps_to_next_stage(unit_el, current_target, next_target, center_x,
-                               cap_overshoot_ratio, cap_width_threshold,
-                               shell_bottom_cx=None):
-    """Adjust cap children within a stage to properly wrap the next stage.
-
-    Cap children are those narrower than cap_width_threshold * group width.
-
-    If shell_bottom_cx is provided (from _get_shell_bottom_width), cap width
-    is derived from the shell's actual bottom width — this ensures the cap
-    matches the shell's opening exactly at the visual boundary.
-
-    Falls back to next_stage_width * (1 + overshoot) if shell_bottom_cx
-    is not available.
-
-    With identity transforms (ext == chExt), children are directly in the
-    group's coordinate space. No inverse transform is needed.
-    """
-    group_cx = current_target['cx']
-    if group_cx <= 0:
-        return
-
-    # Derive cap width from shell bottom (preferred) or next stage (fallback)
-    if shell_bottom_cx is not None and shell_bottom_cx > 0:
-        # Shell bottom is the authoritative boundary — match it with small margin
-        cap_cx = round(shell_bottom_cx * (1.0 + 0.002))
-    else:
-        # Fallback: use next stage width + overshoot
-        next_cx = next_target['cx']
-        cap_cx = round(next_cx * (1.0 + cap_overshoot_ratio))
+    cap_cx = round(next_group_cx * cap_transition_ratio)
     cap_x = round(center_x - cap_cx / 2.0)
 
     # Identify caps: collect all shape widths, widest is the shell, rest are caps
@@ -926,7 +834,6 @@ def _adjust_caps_to_next_stage(unit_el, current_target, next_target, center_x,
     max_shape_cx = max(s[0] for s in shapes_with_cx)
     for c_cx, child_off, child_ext in shapes_with_cx:
         if c_cx < max_shape_cx:
-            # This is a cap child — set width and center directly
             child_off.set('x', str(cap_x))
             child_ext.set('cx', str(cap_cx))
 
@@ -1204,7 +1111,7 @@ def generate(desc: LayoutDescriptor, target_count: int,
                 next_t = {"cx": virtual_next_cx, "x": round(center_x - virtual_next_cx / 2.0)}
             next_targets.append(next_t)
 
-        # Pass 1: Adjust shell tapers first
+        # Pass 1: Adjust shell tapers (freeform path vertices)
         for i in range(target_count):
             if i == 0 and desc.has_lid:
                 continue
@@ -1214,27 +1121,19 @@ def generate(desc: LayoutDescriptor, target_count: int,
                     desc.cap_width_threshold,
                 )
 
-        # Pass 2: Read shell bottom widths, then adjust caps to match
+        # Pass 2: Adjust cap widths using cross-group transition ratio
         for i in range(target_count):
             if i == 0 and desc.has_lid:
                 continue
             if i < len(new_units):
-                # Extract the shell's actual rendered bottom width
-                shell_bottom_cx = _get_shell_bottom_width(
-                    new_units[i], targets[i]['cx'], desc.cap_width_threshold,
-                )
                 _adjust_caps_to_next_stage(
-                    new_units[i], targets[i], next_targets[i], center_x,
-                    desc.cap_overshoot_ratio, desc.cap_width_threshold,
-                    shell_bottom_cx,
+                    new_units[i], next_targets[i]['cx'], center_x,
+                    desc.cap_transition_ratio,
                 )
 
         if verbose:
-            print(f"\n  Seam alignment (shell-bottom-derived cap widths):")
+            print(f"\n  Seam alignment (transition ratio={desc.cap_transition_ratio:.4f}):")
             for i, nu in enumerate(new_units):
-                grp_cx = targets[i]['cx'] if i < len(targets) else 0
-                shell_bot = _get_shell_bottom_width(nu, grp_cx, desc.cap_width_threshold)
-                # Collect all shape widths to identify shell (widest) vs caps
                 shape_info = []
                 for child in nu.findall('{%s}sp' % NS['p']):
                     sp_pr = child.find('{%s}spPr' % NS['p'])
@@ -1257,10 +1156,11 @@ def generate(desc: LayoutDescriptor, target_count: int,
                 if not shape_info:
                     continue
                 max_cx = max(s[0] for s in shape_info)
+                next_cx = next_targets[i]['cx'] if i < len(next_targets) else 0
                 for ccx, nm in shape_info:
                     if ccx < max_cx:
-                        margin = ccx - shell_bot if shell_bot else 0
-                        print(f"    Stage {i+1} {nm}: cx={ccx} shell_bottom={shell_bot} margin={margin:+}")
+                        expected = round(next_cx * desc.cap_transition_ratio)
+                        print(f"    Stage {i+1} {nm}: cx={ccx} expected={expected} next_group={next_cx}")
 
     # Update parent group bounds
     if targets:
