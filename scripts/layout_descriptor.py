@@ -223,6 +223,15 @@ class LayoutDescriptor:
     # (chExt != ext). Generate only changes off/ext, never children.
     is_opaque: bool = False
 
+    # Grid layout: when axis == "grid", units are arranged in a 2D grid
+    # (e.g., 2×2 cards around a central diagram).
+    grid_cols: int = 0
+    grid_rows: int = 0
+    grid_col_positions: List[int] = field(default_factory=list)  # X position per column
+    grid_row_positions: List[int] = field(default_factory=list)  # Y position per row
+    grid_cell_cx: int = 0   # uniform cell width
+    grid_cell_cy: int = 0   # uniform cell height
+
     # Cap-to-next-stage relationship
     # Cap children within each stage wrap the next stage with a small overshoot.
     # This ratio = (cap_width - next_stage_width) / next_stage_width
@@ -257,6 +266,12 @@ class LayoutDescriptor:
             "cap_transition_ratio": self.cap_transition_ratio,
             "cap_width_threshold": self.cap_width_threshold,
             "is_opaque": self.is_opaque,
+            "grid_cols": self.grid_cols,
+            "grid_rows": self.grid_rows,
+            "grid_col_positions": self.grid_col_positions,
+            "grid_row_positions": self.grid_row_positions,
+            "grid_cell_cx": self.grid_cell_cx,
+            "grid_cell_cy": self.grid_cell_cy,
         }
 
     @classmethod
@@ -289,6 +304,12 @@ class LayoutDescriptor:
             cap_transition_ratio=d.get("cap_transition_ratio", 1.005),
             cap_width_threshold=d.get("cap_width_threshold", 0.95),
             is_opaque=d.get("is_opaque", False),
+            grid_cols=d.get("grid_cols", 0),
+            grid_rows=d.get("grid_rows", 0),
+            grid_col_positions=d.get("grid_col_positions", []),
+            grid_row_positions=d.get("grid_row_positions", []),
+            grid_cell_cx=d.get("grid_cell_cx", 0),
+            grid_cell_cy=d.get("grid_cell_cy", 0),
         )
         return desc
 
@@ -605,6 +626,77 @@ def _detect_repeating_pattern(values: List[int], tolerance: float = 0.03) -> boo
     return False
 
 
+def _detect_grid(units: List[UnitInfo], tolerance_emu: int = 300000) -> Tuple[bool, int, int, List[int], List[int]]:
+    """Detect if units form a 2D grid layout.
+
+    Buckets X and Y positions with tolerance, then checks if
+    n_cols × n_rows == n_units (or close to it, for partially-filled grids).
+
+    Args:
+        units: List of UnitInfo
+        tolerance_emu: Max EMU difference to consider two positions the same column/row
+                       (~0.33 inches, handles slight misalignment)
+
+    Returns:
+        (is_grid, n_cols, n_rows, col_positions, row_positions)
+        col_positions and row_positions are sorted representative X/Y values.
+    """
+    if len(units) < 4:
+        return False, 0, 0, [], []
+
+    # Bucket X positions
+    xs = sorted(u.x for u in units)
+    col_buckets = []
+    for x in xs:
+        placed = False
+        for bucket in col_buckets:
+            if abs(x - bucket[0]) <= tolerance_emu:
+                bucket.append(x)
+                placed = True
+                break
+        if not placed:
+            col_buckets.append([x])
+
+    # Bucket Y positions
+    ys = sorted(u.y for u in units)
+    row_buckets = []
+    for y in ys:
+        placed = False
+        for bucket in row_buckets:
+            if abs(y - bucket[0]) <= tolerance_emu:
+                bucket.append(y)
+                placed = True
+                break
+        if not placed:
+            row_buckets.append([y])
+
+    n_cols = len(col_buckets)
+    n_rows = len(row_buckets)
+    n_units = len(units)
+
+    # Grid requires at least 2 columns AND 2 rows
+    if n_cols < 2 or n_rows < 2:
+        return False, 0, 0, [], []
+
+    # Check if grid can explain the unit count:
+    # Perfect grid: cols × rows == units
+    # Partial grid: cols × rows >= units AND units > max(cols, rows)
+    # (i.e., not just a single row or column)
+    if n_cols * n_rows < n_units:
+        return False, 0, 0, [], []
+
+    # Make sure it's genuinely 2D, not just a slightly-misaligned row/column
+    # Each column should have at least 1 unit, each row at least 1 unit
+    if any(len(b) == 0 for b in col_buckets) or any(len(b) == 0 for b in row_buckets):
+        return False, 0, 0, [], []
+
+    # Representative positions (average of each bucket)
+    col_positions = [round(sum(b) / len(b)) for b in col_buckets]
+    row_positions = [round(sum(b) / len(b)) for b in row_buckets]
+
+    return True, n_cols, n_rows, sorted(col_positions), sorted(row_positions)
+
+
 def learn(parent_grp, source_template: str = "", source_slide: int = 0,
           envelope_bottom_width: int = 0, verbose: bool = False) -> LayoutDescriptor:
     """
@@ -666,12 +758,45 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
         for u in desc.units
     )
 
-    # Detect layout axis
+    # Detect layout axis — check for grid layout first
     xs = [u.x for u in desc.units]
     ys = [u.y for u in desc.units]
     x_spread = max(xs) - min(xs)
     y_spread = max(ys) - min(ys)
-    desc.axis = "vertical" if y_spread >= x_spread else "horizontal"
+
+    # Grid detection: bucket X and Y positions, check if cols × rows ≈ unit count
+    grid_detected = False
+    if len(desc.units) >= 4:
+        grid_detected, g_cols, g_rows, col_pos, row_pos = _detect_grid(desc.units)
+        if grid_detected:
+            desc.axis = "grid"
+            desc.grid_cols = g_cols
+            desc.grid_rows = g_rows
+            desc.grid_col_positions = col_pos
+            desc.grid_row_positions = row_pos
+            # Cell size: average of all units
+            desc.grid_cell_cx = round(sum(u.cx for u in desc.units) / len(desc.units))
+            desc.grid_cell_cy = round(sum(u.cy for u in desc.units) / len(desc.units))
+            if verbose:
+                print(f"  Grid detected: {g_cols}×{g_rows} = {g_cols*g_rows} cells")
+                print(f"  Col positions: {col_pos}")
+                print(f"  Row positions: {row_pos}")
+
+            # Grid path: store XML order and return early.
+            # Grid layouts don't use progression functions/overlap/regions.
+            desc.unit_xml_order = list(range(len(desc.units)))
+
+            if verbose:
+                print(f"LayoutDescriptor learned:")
+                print(f"  Units: {desc.source_unit_count} ({desc.unit_tag})")
+                print(f"  Axis: grid ({g_cols}×{g_rows})")
+                print(f"  Cell size: {desc.grid_cell_cx}×{desc.grid_cell_cy}")
+                print(f"  Opaque: {desc.is_opaque}")
+
+            return desc
+
+    if not grid_detected:
+        desc.axis = "vertical" if y_spread >= x_spread else "horizontal"
 
     # Sort units by progression-axis position so spatial order matches index order.
     # Store the XML→spatial mapping for source unit lookup.
@@ -987,6 +1112,76 @@ def _compute_opaque_geometry(desc: LayoutDescriptor, target_count: int) -> List[
     return targets
 
 
+def _compute_grid_geometry(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
+    """Compute target geometry for a grid layout.
+
+    Distributes target_count items into a grid, filling positions in
+    column-major order (top-left → bottom-left → top-right → bottom-right).
+
+    Scaling strategy:
+    - Keep source grid dimensions (col/row positions, cell size)
+    - For subtractive (fewer items): fill existing positions, skip extras
+    - For additive (more items): add columns if needed, interpolating X positions
+
+    The grid is balanced: tries to maintain the source aspect ratio (cols:rows).
+    """
+    src_cols = desc.grid_cols
+    src_rows = desc.grid_rows
+    col_pos = list(desc.grid_col_positions)
+    row_pos = list(desc.grid_row_positions)
+    cx = desc.grid_cell_cx
+    cy = desc.grid_cell_cy
+
+    # Determine target grid dimensions
+    if target_count <= src_cols * src_rows:
+        # Subtractive or exact: fit into existing grid, filling column-by-column
+        t_cols = src_cols
+        t_rows = src_rows
+    else:
+        # Additive: expand grid to accommodate more items.
+        # Try to maintain the source aspect ratio.
+        import math
+        ratio = src_cols / src_rows if src_rows > 0 else 1.0
+        t_rows = max(src_rows, math.ceil(math.sqrt(target_count / ratio)))
+        t_cols = math.ceil(target_count / t_rows)
+
+    # Generate column positions for any new columns
+    while len(col_pos) < t_cols:
+        if len(col_pos) >= 2:
+            step = col_pos[-1] - col_pos[-2]
+        else:
+            step = cx + 100000  # default gap
+        col_pos.append(col_pos[-1] + step)
+
+    # Generate row positions for any new rows
+    while len(row_pos) < t_rows:
+        if len(row_pos) >= 2:
+            step = row_pos[-1] - row_pos[-2]
+        else:
+            step = cy + 100000
+        row_pos.append(row_pos[-1] + step)
+
+    # Fill grid positions: column-major order
+    # (fills left column top-to-bottom, then right column, etc.)
+    targets = []
+    filled = 0
+    for col_idx in range(t_cols):
+        for row_idx in range(t_rows):
+            if filled >= target_count:
+                break
+            targets.append({
+                "x": col_pos[col_idx],
+                "y": row_pos[row_idx],
+                "cx": cx,
+                "cy": cy,
+            })
+            filled += 1
+        if filled >= target_count:
+            break
+
+    return targets
+
+
 def compute_target_geometry(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
     """Evaluate the descriptor's progression functions to get target slot geometry."""
 
@@ -996,6 +1191,10 @@ def compute_target_geometry(desc: LayoutDescriptor, target_count: int) -> List[D
         for u in desc.units:
             targets.append({"x": u.x, "y": u.y, "cx": u.cx, "cy": u.cy})
         return targets
+
+    # Grid layout: distribute into rows × columns
+    if desc.axis == "grid":
+        return _compute_grid_geometry(desc, target_count)
 
     # Opaque units: interpolate/extrapolate from source positions directly
     if desc.is_opaque:
@@ -1502,6 +1701,76 @@ def generate(desc: LayoutDescriptor, target_count: int,
                     np_ext.set(_sk, str(_new_extent))
                 if np_ch_ext is not None:
                     np_ch_ext.set(_sk, str(_new_extent))
+
+        return new_parent
+
+    # === GRID PATH: distribute units into a 2D grid ===
+    if desc.axis == "grid":
+        source_count = len(source_units)
+
+        for i in range(target_count):
+            ts = targets[i]
+            # Pick source unit: cycle through available sources
+            src_idx = i % source_count
+            new_unit = deepcopy(source_units[src_idx])
+
+            # Set position (keep original cell size — grid cells are uniform)
+            if desc.unit_tag == "grpSp":
+                xfrm_path = '{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a'])
+            else:
+                xfrm_path = '{%s}spPr/{%s}xfrm' % (NS['p'], NS['a'])
+
+            unit_xfrm = new_unit.find(xfrm_path)
+            if unit_xfrm is not None:
+                off = unit_xfrm.find('{%s}off' % NS['a'])
+                ext = unit_xfrm.find('{%s}ext' % NS['a'])
+                if off is not None:
+                    off.set('x', str(ts['x']))
+                    off.set('y', str(ts['y']))
+                if ext is not None:
+                    ext.set('cx', str(ts['cx']))
+                    ext.set('cy', str(ts['cy']))
+                # For identity transforms, also update chOff/chExt
+                ch_off = unit_xfrm.find('{%s}chOff' % NS['a'])
+                ch_ext = unit_xfrm.find('{%s}chExt' % NS['a'])
+                if ch_off is not None and ch_ext is not None:
+                    # Check if this was identity transform
+                    orig_off = unit_xfrm.find('{%s}off' % NS['a'])
+                    if ch_off.get('x') == orig_off.get('x'):
+                        ch_off.set('x', str(ts['x']))
+                        ch_off.set('y', str(ts['y']))
+
+            new_parent.append(new_unit)
+
+        # Update parent bounds to span all grid cells
+        if targets:
+            all_right = max(t['x'] + t['cx'] for t in targets)
+            all_bottom = max(t['y'] + t['cy'] for t in targets)
+            min_x = min(t['x'] for t in targets)
+            min_y = min(t['y'] for t in targets)
+
+            np_xfrm = new_parent.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
+            if np_xfrm is not None:
+                np_off = np_xfrm.find('{%s}off' % NS['a'])
+                np_ext = np_xfrm.find('{%s}ext' % NS['a'])
+                np_ch_off = np_xfrm.find('{%s}chOff' % NS['a'])
+                np_ch_ext = np_xfrm.find('{%s}chExt' % NS['a'])
+                if np_off is not None:
+                    np_off.set('x', str(min_x))
+                    np_off.set('y', str(min_y))
+                if np_ext is not None:
+                    np_ext.set('cx', str(all_right - min_x))
+                    np_ext.set('cy', str(all_bottom - min_y))
+                if np_ch_off is not None:
+                    np_ch_off.set('x', str(min_x))
+                    np_ch_off.set('y', str(min_y))
+                if np_ch_ext is not None:
+                    np_ch_ext.set('cx', str(all_right - min_x))
+                    np_ch_ext.set('cy', str(all_bottom - min_y))
+
+        if verbose:
+            print(f"\n  GRID MODE: {desc.grid_cols}×{desc.grid_rows} -> "
+                  f"{target_count} items")
 
         return new_parent
 
