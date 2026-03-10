@@ -567,10 +567,8 @@ class AutoScaler:
         # Detect all repeat families (companions to the primary family)
         family_analysis = detect_families(sp_tree, verbose=self.verbose)
 
-        # Build map: element identity -> generated companion elements
-        # (for companion families, not the primary one)
-        companion_replacements = {}  # id(original_el) -> [generated_elements]
-        companion_inserted = {}     # id(original_el) -> bool (already inserted)
+        # Build companion replacement list (checked via `is` identity, not id())
+        companion_replacements = []  # list of {first, rest, generated, inserted}
 
         if family_analysis.consensus_n > 0 and len(family_analysis.families) > 1:
             # Identify primary family elements (handled by main generate())
@@ -580,25 +578,25 @@ class AutoScaler:
                     for el in fam.elements:
                         primary_el_ids.add(id(el))
 
-            # Build set of element ids that belong to the primary structure
-            # (handled by find_repeating_structure + learn/generate)
-            primary_structure_ids = set()
+            # Build list of elements that belong to the primary structure
+            # (handled by find_repeating_structure + learn/generate).
+            # IMPORTANT: Use `is` identity checks, NOT id() — lxml proxy
+            # objects reuse id() values across different elements.
+            primary_structure_els = []
             if is_virtual:
-                # Virtual wrapper: original_elements are the primary stages
-                for el in original_elements:
-                    primary_structure_ids.add(id(el))
+                primary_structure_els = list(original_elements)
             elif parent_grp is not None:
-                # Real wrapper: children of parent_grp are primary
-                for child in parent_grp:
-                    primary_structure_ids.add(id(child))
+                primary_structure_els = list(parent_grp)
 
             # Scale each companion family
             for fam in family_analysis.families:
-                if fam.is_primary:
-                    continue
-                # Skip families whose elements overlap with the primary structure
+                # Skip families whose elements are inside the primary structure
+                # (handled by find_repeating_structure + learn/generate).
+                # NOTE: Don't use fam.is_primary — that's the family detector's
+                # notion of "primary" (largest area), not the layout engine's.
                 overlaps_primary = any(
-                    id(el) in primary_structure_ids for el in fam.elements
+                    any(el is prim for prim in primary_structure_els)
+                    for el in fam.elements
                 )
                 if overlaps_primary:
                     if self.verbose:
@@ -616,13 +614,15 @@ class AutoScaler:
                     fam, fam_target, verbose=self.verbose
                 )
 
-                # Map first element in family to the full replacement set
-                first_id = id(fam.elements[0])
-                companion_replacements[first_id] = generated
-                companion_inserted[first_id] = False
-                for el in fam.elements[1:]:
-                    companion_replacements[id(el)] = None  # mark as skip
-                    companion_inserted[id(el)] = False
+                # Store replacement: first element gets the generated set,
+                # rest are marked for skip. Using element references directly
+                # (checked via `is`) instead of id() due to lxml proxy issues.
+                companion_replacements.append({
+                    'first': fam.elements[0],
+                    'rest': fam.elements[1:],
+                    'generated': generated,
+                    'inserted': False,
+                })
 
         # Build output PPTX
         output_prs = Presentation()
@@ -636,6 +636,16 @@ class AutoScaler:
         blank_layout = output_prs.slide_layouts[6]
         out_slide = output_prs.slides.add_slide(blank_layout)
         out_sp_tree = out_slide.shapes._spTree
+
+        # Helper: check if element is a companion family member (using `is`)
+        def _check_companion(el):
+            """Returns ('first', replacement) or ('skip',) or None."""
+            for rep in companion_replacements:
+                if el is rep['first']:
+                    return 'first', rep
+                if any(el is r for r in rep['rest']):
+                    return 'skip', rep
+            return None
 
         if is_virtual:
             # Virtual wrapper: extract generated units and insert them
@@ -652,16 +662,17 @@ class AutoScaler:
                 if tag in ('nvGrpSpPr', 'grpSpPr'):
                     continue
 
-                el_id = id(top_el)
-
                 # Check if this is a companion family element
-                if el_id in companion_replacements:
-                    replacement = companion_replacements[el_id]
-                    if replacement is not None and not companion_inserted[el_id]:
-                        companion_inserted[el_id] = True
-                        for gen_el in replacement:
-                            out_sp_tree.append(gen_el)
-                    # Skip original (replaced or subsequent member)
+                comp = _check_companion(top_el)
+                if comp is not None:
+                    action = comp[0]
+                    if action == 'first':
+                        rep = comp[1]
+                        if not rep['inserted']:
+                            rep['inserted'] = True
+                            for gen_el in rep['generated']:
+                                out_sp_tree.append(gen_el)
+                    # 'skip' or already-inserted 'first': skip the original
                     continue
 
                 # Check if this is one of the original stage groups
@@ -671,7 +682,6 @@ class AutoScaler:
                         inserted = True
                         for gu in generated_units:
                             out_sp_tree.append(gu)
-                    # Skip all original stage elements (replaced by generated ones)
                     continue
                 else:
                     out_sp_tree.append(deepcopy(top_el))
@@ -682,16 +692,16 @@ class AutoScaler:
                 if tag in ('nvGrpSpPr', 'grpSpPr'):
                     continue
 
-                el_id = id(top_el)
-
                 # Check if this is a companion family element
-                if el_id in companion_replacements:
-                    replacement = companion_replacements[el_id]
-                    if replacement is not None and not companion_inserted[el_id]:
-                        companion_inserted[el_id] = True
-                        for gen_el in replacement:
-                            out_sp_tree.append(gen_el)
-                    # Skip original
+                comp = _check_companion(top_el)
+                if comp is not None:
+                    action = comp[0]
+                    if action == 'first':
+                        rep = comp[1]
+                        if not rep['inserted']:
+                            rep['inserted'] = True
+                            for gen_el in rep['generated']:
+                                out_sp_tree.append(gen_el)
                     continue
 
                 if top_el is parent_grp:
