@@ -31,6 +31,9 @@ from layout_descriptor import (
     LayoutDescriptor, learn as ld_learn, generate as ld_generate,
     find_parent_group, find_repeating_structure, detect_unit_tag
 )
+from repeat_family_detector import (
+    detect_families, compute_family_target_count, scale_companion_family
+)
 
 # OOXML namespaces
 NS = {
@@ -560,6 +563,54 @@ class AutoScaler:
             verbose=self.verbose,
         )
 
+        # --- Multi-family detection and scaling ---
+        # Detect all repeat families (companions to the primary family)
+        family_analysis = detect_families(sp_tree, verbose=self.verbose)
+
+        # Build map: element identity -> generated companion elements
+        # (for companion families, not the primary one)
+        companion_replacements = {}  # id(original_el) -> [generated_elements]
+        companion_inserted = {}     # id(original_el) -> bool (already inserted)
+
+        if family_analysis.consensus_n > 0 and len(family_analysis.families) > 1:
+            # Identify primary family elements (handled by main generate())
+            primary_el_ids = set()
+            for fam in family_analysis.families:
+                if fam.is_primary:
+                    for el in fam.elements:
+                        primary_el_ids.add(id(el))
+
+            # Scale each companion family
+            for fam in family_analysis.families:
+                if fam.is_primary:
+                    continue
+                # Skip families whose elements are inside the primary
+                # parent group (they're already scaled by generate())
+                if not is_virtual and parent_grp is not None:
+                    inside_primary = all(
+                        any(el is child for child in parent_grp)
+                        for el in fam.elements
+                    )
+                    if inside_primary:
+                        continue
+
+                fam_target = compute_family_target_count(fam, target_count)
+                if self.verbose:
+                    print(f"  Companion family: {fam.signature.tag} x{fam.count} "
+                          f"({fam.relationship}) -> {fam_target}")
+
+                generated = scale_companion_family(
+                    fam, fam_target, verbose=self.verbose
+                )
+
+                # Map first element in family to the full replacement set
+                first_id = id(fam.elements[0])
+                companion_replacements[first_id] = generated
+                companion_inserted[first_id] = False
+                for el in fam.elements[1:]:
+                    companion_replacements[id(el)] = None  # mark as skip
+                    companion_inserted[id(el)] = False
+
         # Build output PPTX
         output_prs = Presentation()
         output_prs.slide_width = self.slide_width
@@ -588,6 +639,18 @@ class AutoScaler:
                 if tag in ('nvGrpSpPr', 'grpSpPr'):
                     continue
 
+                el_id = id(top_el)
+
+                # Check if this is a companion family element
+                if el_id in companion_replacements:
+                    replacement = companion_replacements[el_id]
+                    if replacement is not None and not companion_inserted[el_id]:
+                        companion_inserted[el_id] = True
+                        for gen_el in replacement:
+                            out_sp_tree.append(gen_el)
+                    # Skip original (replaced or subsequent member)
+                    continue
+
                 # Check if this is one of the original stage groups
                 is_stage = any(top_el is orig for orig in original_elements)
                 if is_stage:
@@ -605,6 +668,19 @@ class AutoScaler:
                 tag = top_el.tag.split('}')[-1] if '}' in top_el.tag else top_el.tag
                 if tag in ('nvGrpSpPr', 'grpSpPr'):
                     continue
+
+                el_id = id(top_el)
+
+                # Check if this is a companion family element
+                if el_id in companion_replacements:
+                    replacement = companion_replacements[el_id]
+                    if replacement is not None and not companion_inserted[el_id]:
+                        companion_inserted[el_id] = True
+                        for gen_el in replacement:
+                            out_sp_tree.append(gen_el)
+                    # Skip original
+                    continue
+
                 if top_el is parent_grp:
                     out_sp_tree.append(new_parent)
                 else:
