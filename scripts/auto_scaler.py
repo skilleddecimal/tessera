@@ -29,7 +29,7 @@ from rule_inferencer import RuleInferencer, ScalingRules, ScalingMethod
 from shape_transformer import ShapeTransformer
 from layout_descriptor import (
     LayoutDescriptor, learn as ld_learn, generate as ld_generate,
-    find_parent_group, detect_unit_tag
+    find_parent_group, find_repeating_structure, detect_unit_tag
 )
 
 # OOXML namespaces
@@ -508,14 +508,16 @@ class AutoScaler:
             '{%s}cSld/{%s}spTree' % (NS['p'], NS['p'])
         )
 
+        # Find repeating structure (supports both real wrapper groups and
+        # top-level sibling groups via virtual wrapper)
+        parent_grp, is_virtual, original_elements = find_repeating_structure(sp_tree)
+
         if load_descriptor:
             # Load pre-computed descriptor
             desc = LayoutDescriptor.from_json(load_descriptor)
             if self.verbose:
                 print(f"Loaded descriptor from {load_descriptor}")
         else:
-            # Find parent group
-            parent_grp = find_parent_group(sp_tree)
             if parent_grp is None:
                 raise ValueError("No repeating group structure found in template")
 
@@ -539,8 +541,7 @@ class AutoScaler:
             if self.verbose:
                 print(f"Saved descriptor to {save_descriptor}")
 
-        # Find parent group and source units for generation
-        parent_grp = find_parent_group(sp_tree)
+        # Get source units for generation
         if desc.unit_tag == "grpSp":
             source_units = parent_grp.findall('{%s}grpSp' % NS['p'])
         else:
@@ -548,6 +549,10 @@ class AutoScaler:
 
         if self.verbose:
             print(f"\nDescriptor-based scaling: {desc.source_unit_count} -> {target_count} units")
+            if is_virtual:
+                print(f"  Virtual wrapper: {len(original_elements)} top-level stage groups")
+            if desc.is_opaque:
+                print(f"  Opaque mode: non-identity transforms detected")
 
         # Generate
         new_parent = ld_generate(
@@ -559,18 +564,51 @@ class AutoScaler:
         output_prs = Presentation()
         output_prs.slide_width = self.slide_width
         output_prs.slide_height = self.slide_height
+
+        # Copy theme from source so scheme colors (accent1, accent2, etc.)
+        # resolve to the correct actual colors.
+        self._copy_theme(self.prs, output_prs)
+
         blank_layout = output_prs.slide_layouts[6]
         out_slide = output_prs.slides.add_slide(blank_layout)
         out_sp_tree = out_slide.shapes._spTree
 
-        for top_el in sp_tree:
-            tag = top_el.tag.split('}')[-1] if '}' in top_el.tag else top_el.tag
-            if tag in ('nvGrpSpPr', 'grpSpPr'):
-                continue
-            if top_el is parent_grp:
-                out_sp_tree.append(new_parent)
-            else:
-                out_sp_tree.append(deepcopy(top_el))
+        if is_virtual:
+            # Virtual wrapper: extract generated units and insert them
+            # directly into sp_tree, replacing the original stage groups.
+            generated_units = [
+                u for u in new_parent
+                if (u.tag.split('}')[-1] if '}' in u.tag else u.tag)
+                not in ('nvGrpSpPr', 'grpSpPr')
+            ]
+            inserted = False
+
+            for top_el in sp_tree:
+                tag = top_el.tag.split('}')[-1] if '}' in top_el.tag else top_el.tag
+                if tag in ('nvGrpSpPr', 'grpSpPr'):
+                    continue
+
+                # Check if this is one of the original stage groups
+                is_stage = any(top_el is orig for orig in original_elements)
+                if is_stage:
+                    if not inserted:
+                        inserted = True
+                        for gu in generated_units:
+                            out_sp_tree.append(gu)
+                    # Skip all original stage elements (replaced by generated ones)
+                    continue
+                else:
+                    out_sp_tree.append(deepcopy(top_el))
+        else:
+            # Real parent group: replace it in the output
+            for top_el in sp_tree:
+                tag = top_el.tag.split('}')[-1] if '}' in top_el.tag else top_el.tag
+                if tag in ('nvGrpSpPr', 'grpSpPr'):
+                    continue
+                if top_el is parent_grp:
+                    out_sp_tree.append(new_parent)
+                else:
+                    out_sp_tree.append(deepcopy(top_el))
 
         # Save
         output_path = Path(output_path)
@@ -596,6 +634,7 @@ class AutoScaler:
         output_prs = Presentation()
         output_prs.slide_width = self.slide_width
         output_prs.slide_height = self.slide_height
+        self._copy_theme(self.prs, output_prs)
 
         # Add blank slide
         blank_layout = output_prs.slide_layouts[6]  # Blank layout
@@ -666,6 +705,26 @@ class AutoScaler:
             used_id += 1
 
             target_sp_tree.append(shape_xml)
+
+    @staticmethod
+    def _copy_theme(src_prs, dst_prs):
+        """Copy the theme from source presentation to destination.
+
+        This ensures scheme colors (accent1, accent2, etc.) resolve to
+        the same actual colors as the original template.
+        """
+        src_theme = None
+        dst_theme = None
+        for rel in src_prs.slide_masters[0].part.rels.values():
+            if 'theme' in rel.reltype:
+                src_theme = rel.target_part
+                break
+        for rel in dst_prs.slide_masters[0].part.rels.values():
+            if 'theme' in rel.reltype:
+                dst_theme = rel.target_part
+                break
+        if src_theme is not None and dst_theme is not None:
+            dst_theme._blob = src_theme.blob
 
     def _update_shape_id(self, shape_xml: etree._Element, new_id: int):
         """Update the shape ID to avoid conflicts."""

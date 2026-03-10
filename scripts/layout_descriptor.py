@@ -219,6 +219,10 @@ class LayoutDescriptor:
     # Paired height pattern for horizontal layouts (matches cross_axis_positions).
     cross_axis_heights: List[int] = field(default_factory=list)
 
+    # Opaque unit mode: when True, units have non-identity transforms
+    # (chExt != ext). Generate only changes off/ext, never children.
+    is_opaque: bool = False
+
     # Cap-to-next-stage relationship
     # Cap children within each stage wrap the next stage with a small overshoot.
     # This ratio = (cap_width - next_stage_width) / next_stage_width
@@ -252,6 +256,7 @@ class LayoutDescriptor:
             "cross_axis_heights": self.cross_axis_heights,
             "cap_transition_ratio": self.cap_transition_ratio,
             "cap_width_threshold": self.cap_width_threshold,
+            "is_opaque": self.is_opaque,
         }
 
     @classmethod
@@ -283,6 +288,7 @@ class LayoutDescriptor:
             cross_axis_heights=d.get("cross_axis_heights", []),
             cap_transition_ratio=d.get("cap_transition_ratio", 1.005),
             cap_width_threshold=d.get("cap_width_threshold", 0.95),
+            is_opaque=d.get("is_opaque", False),
         )
         return desc
 
@@ -438,6 +444,129 @@ def find_parent_group(sp_tree) -> Optional[etree._Element]:
     return None
 
 
+def _are_similar_groups(groups) -> bool:
+    """Check if groups have the same structural signature (child counts by type)."""
+    if len(groups) < 2:
+        return False
+    signatures = []
+    for g in groups:
+        n_grp = len(g.findall('{%s}grpSp' % NS['p']))
+        n_sp = len(g.findall('{%s}sp' % NS['p']))
+        signatures.append((n_grp, n_sp))
+    # All must share the same signature
+    return len(set(signatures)) == 1
+
+
+def _make_virtual_wrapper(stage_groups):
+    """Create a virtual wrapper group containing deep copies of the stage groups.
+
+    The wrapper has an identity transform (chOff=off, chExt=ext) that spans
+    the bounding box of all stage groups. This lets learn() and generate()
+    treat top-level siblings as children of a single parent.
+    """
+    min_x = min_y = float('inf')
+    max_r = max_b = 0
+    for g in stage_groups:
+        xf = _read_xfrm(g, "grpSp")
+        if xf:
+            min_x = min(min_x, xf['x'])
+            min_y = min(min_y, xf['y'])
+            max_r = max(max_r, xf['x'] + xf['cx'])
+            max_b = max(max_b, xf['y'] + xf['cy'])
+
+    x, y = int(min_x), int(min_y)
+    cx, cy = int(max_r - min_x), int(max_b - min_y)
+
+    P, A = NS['p'], NS['a']
+    wrapper = etree.Element('{%s}grpSp' % P)
+
+    nv = etree.SubElement(wrapper, '{%s}nvGrpSpPr' % P)
+    cnv = etree.SubElement(nv, '{%s}cNvPr' % P)
+    cnv.set('id', '99999')
+    cnv.set('name', '_VirtualWrapper')
+    etree.SubElement(nv, '{%s}cNvGrpSpPr' % P)
+    etree.SubElement(nv, '{%s}nvPr' % P)
+
+    grp_sp_pr = etree.SubElement(wrapper, '{%s}grpSpPr' % P)
+    xfrm = etree.SubElement(grp_sp_pr, '{%s}xfrm' % A)
+    off = etree.SubElement(xfrm, '{%s}off' % A)
+    off.set('x', str(x)); off.set('y', str(y))
+    ext = etree.SubElement(xfrm, '{%s}ext' % A)
+    ext.set('cx', str(cx)); ext.set('cy', str(cy))
+    ch_off = etree.SubElement(xfrm, '{%s}chOff' % A)
+    ch_off.set('x', str(x)); ch_off.set('y', str(y))
+    ch_ext = etree.SubElement(xfrm, '{%s}chExt' % A)
+    ch_ext.set('cx', str(cx)); ch_ext.set('cy', str(cy))
+
+    for g in stage_groups:
+        wrapper.append(deepcopy(g))
+
+    return wrapper
+
+
+def find_repeating_structure(sp_tree):
+    """Find repeating units in the slide tree.
+
+    Tries strategies in order:
+    1. Real wrapper group (existing find_parent_group logic)
+    2. Virtual wrapper for top-level sibling groups
+
+    Strategy 1 is preferred because if a template has an explicit wrapper
+    group (e.g., "Full Infographic"), that's the correct parent. Strategy 2
+    only fires when no real wrapper exists (stages are direct sp_tree children).
+
+    Returns:
+        (parent_grp, is_virtual, original_elements)
+        - parent_grp: Group containing repeating units (real or virtual wrapper)
+        - is_virtual: True if parent_grp is a synthetic wrapper over top-level siblings
+        - original_elements: List of original sp_tree children that were wrapped (empty if not virtual)
+    """
+    # Collect all top-level grpSp elements and their structural signatures
+    top_groups = []
+    sig_map = {}
+    for el in sp_tree:
+        tag = el.tag.split('}')[-1] if '}' in el.tag else el.tag
+        if tag == 'grpSp':
+            top_groups.append(el)
+            n_grp = len(el.findall('{%s}grpSp' % NS['p']))
+            n_sp = len(el.findall('{%s}sp' % NS['p']))
+            sig = (n_grp, n_sp)
+            if sig not in sig_map:
+                sig_map[sig] = []
+            sig_map[sig].append(el)
+
+    # Strategy 1 & 2: try existing logic first (real wrapper groups)
+    parent = find_parent_group(sp_tree)
+
+    if parent is not None:
+        # Check: is this "parent" actually one of several similar top-level
+        # siblings? If so, it's a STAGE not a container. The virtual wrapper
+        # with all similar siblings is the correct grouping.
+        is_top_level = any(parent is g for g in top_groups)
+        if is_top_level and sig_map:
+            parent_n_grp = len(parent.findall('{%s}grpSp' % NS['p']))
+            parent_n_sp = len(parent.findall('{%s}sp' % NS['p']))
+            parent_sig = (parent_n_grp, parent_n_sp)
+            similar_siblings = sig_map.get(parent_sig, [])
+            # If there are more similar siblings than sub-groups inside
+            # the parent, the siblings ARE the stages, not the parent's children
+            if len(similar_siblings) > parent_n_grp and len(similar_siblings) >= 2:
+                wrapper = _make_virtual_wrapper(similar_siblings)
+                return wrapper, True, similar_siblings
+
+        return parent, False, []
+
+    # Strategy 3: Virtual wrapper for top-level sibling groups.
+    # Only fires when no real wrapper group exists.
+    if sig_map:
+        best_cluster = max(sig_map.values(), key=len)
+        if len(best_cluster) >= 2:
+            wrapper = _make_virtual_wrapper(best_cluster)
+            return wrapper, True, best_cluster
+
+    return None, False, []
+
+
 def detect_unit_tag(parent_grp) -> str:
     """Detect whether repeating units are grpSp (sub-groups) or sp (direct shapes)."""
     sub_groups = parent_grp.findall('{%s}grpSp' % NS['p'])
@@ -528,6 +657,14 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
 
     if not desc.units:
         return desc
+
+    # Detect non-identity transforms (chExt != ext).
+    # When present, generate() uses the opaque path: only change off/ext,
+    # never touch children. PowerPoint handles scaling via ext:chExt ratio.
+    desc.is_opaque = any(
+        u.ch_cx != u.cx or u.ch_cy != u.cy
+        for u in desc.units
+    )
 
     # Detect layout axis
     xs = [u.x for u in desc.units]
@@ -804,6 +941,52 @@ def _envelope_width_at_y(curve: List[Tuple[float, float]], y_frac: float, top_w:
     return round(curve[-1][1] * top_w)
 
 
+def _compute_opaque_geometry(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
+    """Compute target geometry by interpolating/extrapolating source unit transforms.
+
+    For opaque units (non-identity transforms), we preserve the geometric
+    relationships between units. Positions and sizes are sampled from
+    the source array rather than computed from progression functions.
+
+    Subtractive: evenly sample from source positions.
+    Additive: keep all source + extrapolate using last-step deltas.
+    """
+    src = desc.units
+    M = len(src)
+
+    if target_count <= M:
+        # Subtractive: select evenly-spaced stages from source
+        if target_count == 1:
+            indices = [0]
+        else:
+            indices = [round(i * (M - 1) / (target_count - 1)) for i in range(target_count)]
+        return [{"x": src[j].x, "y": src[j].y, "cx": src[j].cx, "cy": src[j].cy}
+                for j in indices]
+
+    # Additive: keep all source units + extrapolate additional ones
+    targets = [{"x": u.x, "y": u.y, "cx": u.cx, "cy": u.cy} for u in src]
+
+    if M >= 2:
+        # Use last-step delta for extrapolation
+        dx = src[-1].x - src[-2].x
+        dy = src[-1].y - src[-2].y
+        dcx = src[-1].cx - src[-2].cx
+        dcy = src[-1].cy - src[-2].cy
+
+        for j in range(target_count - M):
+            targets.append({
+                "x": round(targets[-1]["x"] + dx),
+                "y": round(targets[-1]["y"] + dy),
+                "cx": max(1, round(targets[-1]["cx"] + dcx)),
+                "cy": max(1, round(targets[-1]["cy"] + dcy)),
+            })
+    else:
+        for j in range(target_count - M):
+            targets.append(targets[0].copy())
+
+    return targets
+
+
 def compute_target_geometry(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
     """Evaluate the descriptor's progression functions to get target slot geometry."""
 
@@ -813,6 +996,10 @@ def compute_target_geometry(desc: LayoutDescriptor, target_count: int) -> List[D
         for u in desc.units:
             targets.append({"x": u.x, "y": u.y, "cx": u.cx, "cy": u.cy})
         return targets
+
+    # Opaque units: interpolate/extrapolate from source positions directly
+    if desc.is_opaque:
+        return _compute_opaque_geometry(desc, target_count)
 
     return _compute_geometry_unified(desc, target_count)
 
@@ -1248,6 +1435,9 @@ def generate(desc: LayoutDescriptor, target_count: int,
     targets = compute_target_geometry(desc, target_count)
     is_roundtrip = (target_count == desc.source_unit_count)
 
+    # Keep original XML-ordered units for roundtrip z-order preservation
+    source_units_xml_order = list(source_units)
+
     # Reorder source_units to match descriptor's spatial order.
     # For horizontal layouts, XML order may differ from left-to-right order.
     if desc.unit_xml_order and len(desc.unit_xml_order) == len(source_units):
@@ -1291,10 +1481,9 @@ def generate(desc: LayoutDescriptor, target_count: int,
 
     # === EXACT ROUNDTRIP: clone each source stage 1:1, no rescaling ===
     if is_roundtrip:
-        append_order = list(reversed(range(target_count))) if _reverse_z else list(range(target_count))
-        for i in append_order:
-            new_unit = deepcopy(source_units[i])
-            new_parent.append(new_unit)
+        # Use original XML order to preserve exact z-ordering from source
+        for unit in source_units_xml_order:
+            new_parent.append(deepcopy(unit))
 
         # Update parent group bounds along progression axis (roundtrip)
         if targets:
@@ -1315,6 +1504,83 @@ def generate(desc: LayoutDescriptor, target_count: int,
                     np_ch_ext.set(_sk, str(_new_extent))
 
         return new_parent
+
+    # === OPAQUE PATH: only change position/display size, never touch internals ===
+    if desc.is_opaque:
+        source_count = len(source_units)
+        # Build (xml_index, unit_element) pairs so we can sort by original z-order
+        built_pairs = []
+
+        for i in range(target_count):
+            ts = targets[i]
+
+            # Select source unit to clone
+            if target_count <= source_count:
+                # Subtractive: evenly sample from source (spatial indices)
+                if target_count == 1:
+                    best_src = 0
+                else:
+                    best_src = round(i * (source_count - 1) / (target_count - 1))
+            else:
+                # Additive: use source units then clone last for extras
+                best_src = min(i, source_count - 1)
+
+            new_unit = deepcopy(source_units[best_src])
+
+            # Recover original XML index for z-order sorting
+            xml_idx = desc.unit_xml_order[best_src] if desc.unit_xml_order else best_src
+
+            # Only set off (position) and ext (display size).
+            # Leave chOff and chExt UNTOUCHED — PowerPoint scales
+            # children via the ext:chExt ratio automatically.
+            if desc.unit_tag == "grpSp":
+                xfrm_path = '{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a'])
+            else:
+                xfrm_path = '{%s}spPr/{%s}xfrm' % (NS['p'], NS['a'])
+
+            unit_xfrm = new_unit.find(xfrm_path)
+            if unit_xfrm is not None:
+                off = unit_xfrm.find('{%s}off' % NS['a'])
+                ext = unit_xfrm.find('{%s}ext' % NS['a'])
+                if off is not None:
+                    off.set('x', str(ts['x']))
+                    off.set('y', str(ts['y']))
+                if ext is not None:
+                    ext.set('cx', str(ts['cx']))
+                    ext.set('cy', str(ts['cy']))
+
+            built_pairs.append((xml_idx, new_unit))
+
+        # Append in original XML order to preserve z-ordering
+        built_pairs.sort(key=lambda p: p[0])
+        for _, u in built_pairs:
+            new_parent.append(u)
+
+        # Update parent group bounds
+        if targets:
+            last_target = targets[-1]
+            _is_vert = (desc.axis == "vertical")
+            _pk = 'y' if _is_vert else 'x'
+            _sk = 'cy' if _is_vert else 'cx'
+            _origin = desc.parent_y if _is_vert else desc.parent_x
+            _new_extent = (last_target[_pk] + last_target[_sk]) - _origin
+
+            np_xfrm = new_parent.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
+            if np_xfrm is not None:
+                np_ext = np_xfrm.find('{%s}ext' % NS['a'])
+                np_ch_ext = np_xfrm.find('{%s}chExt' % NS['a'])
+                if np_ext is not None:
+                    np_ext.set(_sk, str(_new_extent))
+                if np_ch_ext is not None:
+                    np_ch_ext.set(_sk, str(_new_extent))
+
+        if verbose:
+            print(f"\n  OPAQUE MODE: Preserved internal transforms, only changed off/ext")
+
+        return new_parent
+
+    # === IDENTITY PATH: identity transform + explicit child rescaling ===
+    # (For templates where chOff=off, chExt=ext)
 
     # Add target units (non-roundtrip: identity transform + explicit rescaling)
     # Build all units first, then append in correct z-order.
