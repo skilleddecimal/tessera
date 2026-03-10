@@ -580,19 +580,32 @@ class AutoScaler:
                     for el in fam.elements:
                         primary_el_ids.add(id(el))
 
+            # Build set of element ids that belong to the primary structure
+            # (handled by find_repeating_structure + learn/generate)
+            primary_structure_ids = set()
+            if is_virtual:
+                # Virtual wrapper: original_elements are the primary stages
+                for el in original_elements:
+                    primary_structure_ids.add(id(el))
+            elif parent_grp is not None:
+                # Real wrapper: children of parent_grp are primary
+                for child in parent_grp:
+                    primary_structure_ids.add(id(child))
+
             # Scale each companion family
             for fam in family_analysis.families:
                 if fam.is_primary:
                     continue
-                # Skip families whose elements are inside the primary
-                # parent group (they're already scaled by generate())
-                if not is_virtual and parent_grp is not None:
-                    inside_primary = all(
-                        any(el is child for child in parent_grp)
-                        for el in fam.elements
-                    )
-                    if inside_primary:
-                        continue
+                # Skip families whose elements overlap with the primary structure
+                overlaps_primary = any(
+                    id(el) in primary_structure_ids for el in fam.elements
+                )
+                if overlaps_primary:
+                    if self.verbose:
+                        print(f"  Skipping family {fam.family_id} "
+                              f"({fam.signature.tag} x{fam.count}): "
+                              f"overlaps primary structure")
+                    continue
 
                 fam_target = compute_family_target_count(fam, target_count)
                 if self.verbose:
