@@ -27,7 +27,8 @@ ELEMENT_TYPES = {
     'Shape', 'Label', 'Value', 'Icon', 'Callout', 'Container',
     'Connector', 'Decorative', 'Body', 'Card', 'Panel', 'Row',
     'Column', 'Cell', 'Bracket', 'Divider', 'Frame', 'Photo',
-    'Screenshot', 'Logo', 'Avatar', 'Thumbnail'
+    'Screenshot', 'Logo', 'Avatar', 'Thumbnail',
+    'Description', 'Date',
 }
 
 # Sub-types
@@ -60,7 +61,7 @@ def classify_category(element_type: Optional[str], modifier: Optional[str]) -> s
         return 'structural'
     if element_type in {'Icon', 'Avatar', 'Thumbnail', 'Photo', 'Screenshot', 'Logo'}:
         return 'visual'
-    if element_type in {'Label', 'Value', 'Title', 'Description', 'Text'}:
+    if element_type in {'Label', 'Value', 'Title', 'Description', 'Date', 'Text'}:
         return 'content'
     if element_type in {'Connector', 'Bracket', 'Divider'}:
         return 'structural'
@@ -223,15 +224,15 @@ def parse_shape_name(name: str) -> Dict[str, Any]:
 
 
 def get_stage_number(parsed: Dict[str, Any]) -> Optional[int]:
-    """Extract stage number from parsed name if it's a stage element."""
-    if parsed.get('item_keyword') == 'Stage' and parsed.get('item_index'):
+    """Extract stage number from parsed name if it's a repeating element."""
+    if parsed.get('is_repeating') and parsed.get('item_index'):
         return parsed['item_index']
     return None
 
 
 def is_stage_element(parsed: Dict[str, Any]) -> bool:
-    """Check if this is a stage-related element."""
-    return parsed.get('item_keyword') == 'Stage' and parsed.get('item_index') is not None
+    """Check if this is a stage-related element (any item keyword with index)."""
+    return parsed.get('is_repeating', False) and parsed.get('item_index') is not None
 
 
 def is_content_element(parsed: Dict[str, Any]) -> bool:

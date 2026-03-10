@@ -172,6 +172,11 @@ class LayoutDescriptor:
     # Layout axis
     axis: str = "vertical"  # "vertical" or "horizontal"
 
+    # Spatial ordering: maps spatial index → XML index.
+    # For vertical: same as XML order. For horizontal: sorted by X ascending.
+    # This allows generate() to pick the right source unit for each target slot.
+    unit_xml_order: List[int] = field(default_factory=list)
+
     # Parent group transform
     parent_x: int = 0
     parent_y: int = 0
@@ -207,6 +212,13 @@ class LayoutDescriptor:
     # This defines the continuous taper profile of the infographic's silhouette.
     envelope_curve: List[Tuple[float, float]] = field(default_factory=list)
 
+    # Cross-axis position pattern for horizontal layouts.
+    # Stores the Y positions of source units to capture alternating patterns
+    # (e.g., chevrons alternating above/below a centerline).
+    cross_axis_positions: List[int] = field(default_factory=list)
+    # Paired height pattern for horizontal layouts (matches cross_axis_positions).
+    cross_axis_heights: List[int] = field(default_factory=list)
+
     # Cap-to-next-stage relationship
     # Cap children within each stage wrap the next stage with a small overshoot.
     # This ratio = (cap_width - next_stage_width) / next_stage_width
@@ -221,6 +233,7 @@ class LayoutDescriptor:
             "source_unit_count": self.source_unit_count,
             "unit_tag": self.unit_tag,
             "axis": self.axis,
+            "unit_xml_order": self.unit_xml_order,
             "parent_x": self.parent_x, "parent_y": self.parent_y,
             "parent_cx": self.parent_cx, "parent_cy": self.parent_cy,
             "units": [u.to_dict() for u in self.units],
@@ -235,6 +248,8 @@ class LayoutDescriptor:
             "region_bottom": self.region_bottom,
             "envelope_bottom_width": self.envelope_bottom_width,
             "envelope_curve": self.envelope_curve,
+            "cross_axis_positions": self.cross_axis_positions,
+            "cross_axis_heights": self.cross_axis_heights,
             "cap_transition_ratio": self.cap_transition_ratio,
             "cap_width_threshold": self.cap_width_threshold,
         }
@@ -247,6 +262,7 @@ class LayoutDescriptor:
             source_unit_count=d.get("source_unit_count", 0),
             unit_tag=d.get("unit_tag", "grpSp"),
             axis=d.get("axis", "vertical"),
+            unit_xml_order=d.get("unit_xml_order", []),
             parent_x=d.get("parent_x", 0),
             parent_y=d.get("parent_y", 0),
             parent_cx=d.get("parent_cx", 0),
@@ -263,6 +279,8 @@ class LayoutDescriptor:
             region_bottom=d.get("region_bottom", 0),
             envelope_bottom_width=d.get("envelope_bottom_width", 0),
             envelope_curve=[tuple(p) for p in d.get("envelope_curve", [])],
+            cross_axis_positions=d.get("cross_axis_positions", []),
+            cross_axis_heights=d.get("cross_axis_heights", []),
             cap_transition_ratio=d.get("cap_transition_ratio", 1.005),
             cap_width_threshold=d.get("cap_width_threshold", 0.95),
         )
@@ -388,15 +406,25 @@ def _count_children(el, unit_tag: str) -> int:
 
 
 def find_parent_group(sp_tree) -> Optional[etree._Element]:
-    """Find the parent group containing repeating units (nested sub-groups or similar shapes)."""
-    # Strategy 1: Look for a group with nested sub-groups (funnel, complex infographics)
+    """Find the parent group containing repeating units (nested sub-groups or similar shapes).
+
+    Prefers the group with the MOST sub-groups to correctly identify the main
+    infographic container (e.g., "Full Infographic" with 8 event shapes) over
+    auxiliary groups with fewer sub-groups.
+    """
+    # Strategy 1: Find the group with the most nested sub-groups (>= 2)
+    best_grp = None
+    best_count = 0
     for top_el in sp_tree:
         tag = top_el.tag.split('}')[-1] if '}' in top_el.tag else top_el.tag
         if tag != 'grpSp':
             continue
         sub_groups = top_el.findall('{%s}grpSp' % NS['p'])
-        if sub_groups and len(sub_groups) >= 2:
-            return top_el
+        if sub_groups and len(sub_groups) >= 2 and len(sub_groups) > best_count:
+            best_grp = top_el
+            best_count = len(sub_groups)
+    if best_grp is not None:
+        return best_grp
 
     # Strategy 2: Look for a group with multiple similar direct sp children
     for top_el in sp_tree:
@@ -416,6 +444,36 @@ def detect_unit_tag(parent_grp) -> str:
     if sub_groups and len(sub_groups) >= 2:
         return "grpSp"
     return "sp"
+
+
+def _detect_repeating_pattern(values: List[int], tolerance: float = 0.03) -> bool:
+    """Detect if values follow a repeating pattern (e.g., [A, B, A, B, ...])
+    rather than a monotonic progression (e.g., [100, 90, 80, 70, ...]).
+
+    Returns True if the values repeat with a period of 1 or 2,
+    False if they vary monotonically or irregularly.
+    """
+    if len(values) <= 2:
+        return False
+
+    # Check period-1: all same (within tolerance)
+    avg = sum(values) / len(values)
+    if avg > 0 and all(abs(v - avg) / avg < tolerance for v in values):
+        return False  # Constant is not a "pattern", it's just constant
+
+    # Check period-2: alternating between two values
+    evens = values[0::2]
+    odds = values[1::2]
+    if evens and odds:
+        even_avg = sum(evens) / len(evens)
+        odd_avg = sum(odds) / len(odds)
+        if even_avg > 0 and odd_avg > 0:
+            even_ok = all(abs(v - even_avg) / even_avg < tolerance for v in evens)
+            odd_ok = all(abs(v - odd_avg) / odd_avg < tolerance for v in odds)
+            if even_ok and odd_ok and abs(even_avg - odd_avg) / max(even_avg, odd_avg) > tolerance:
+                return True  # Alternating pattern detected
+
+    return False
 
 
 def learn(parent_grp, source_template: str = "", source_slide: int = 0,
@@ -478,12 +536,29 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
     y_spread = max(ys) - min(ys)
     desc.axis = "vertical" if y_spread >= x_spread else "horizontal"
 
+    # Sort units by progression-axis position so spatial order matches index order.
+    # Store the XML→spatial mapping for source unit lookup.
+    sort_key = (lambda u: u.y) if desc.axis == "vertical" else (lambda u: u.x)
+    indexed = [(u.index, u) for u in desc.units]
+    indexed.sort(key=lambda pair: sort_key(pair[1]))
+    desc.unit_xml_order = [pair[0] for pair in indexed]
+    # Check if sorting changed anything (skip reindex if already in order)
+    if desc.unit_xml_order != list(range(len(desc.units))):
+        desc.units = []
+        for new_idx, (_, u) in enumerate(indexed):
+            u.index = new_idx
+            desc.units.append(u)
+    else:
+        desc.unit_xml_order = list(range(len(desc.units)))
+
     # Role detection: is unit[0] structurally different?
+    # Use the primary-axis size (cy for vertical, cx for horizontal)
+    _primary_sizes = [u.cy if desc.axis == "vertical" else u.cx for u in desc.units]
     if len(desc.units) >= 3:
-        body_heights = [u.cy for u in desc.units[1:]]
-        body_avg = sum(body_heights) / len(body_heights)
+        body_sizes = _primary_sizes[1:]
+        body_avg = sum(body_sizes) / len(body_sizes)
         if body_avg > 0:
-            ratio = desc.units[0].cy / body_avg
+            ratio = _primary_sizes[0] / body_avg
             if abs(ratio - 1.0) > 0.15:
                 desc.has_lid = True
                 desc.lid_ratio = ratio
@@ -497,71 +572,100 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
                 desc.has_lid = True
                 desc.units[0].role = "lid"
                 if not (abs(desc.lid_ratio - 1.0) > 0.15):
-                    # Height ratio wasn't different but child count is
-                    desc.lid_ratio = desc.units[0].cy / body_avg if body_avg > 0 else 1.0
+                    desc.lid_ratio = _primary_sizes[0] / body_avg if body_avg > 0 else 1.0
 
-    # Region bounds
-    desc.region_top = desc.units[0].y
+    # --- AXIS-NEUTRAL LEARNING ---
+    # Use accessor functions so all logic works for any axis.
+    # progress_dim: the dimension units are laid out along (Y for vertical, X for horizontal)
+    # cross_dim: the perpendicular dimension (X for vertical, Y for horizontal)
+    if desc.axis == "vertical":
+        _p_pos = lambda u: u.y      # progression position
+        _p_size = lambda u: u.cy    # progression size
+        _c_pos = lambda u: u.x      # cross-axis position
+        _c_size = lambda u: u.cx    # cross-axis size
+    else:
+        _p_pos = lambda u: u.x
+        _p_size = lambda u: u.cx
+        _c_pos = lambda u: u.y
+        _c_size = lambda u: u.cy
+
+    # Region bounds (along progression axis)
+    desc.region_top = _p_pos(desc.units[0])
     last = desc.units[-1]
-    desc.region_bottom = last.y + last.cy
+    desc.region_bottom = _p_pos(last) + _p_size(last)
 
-    # Envelope bottom width
-    if envelope_bottom_width > 0:
-        desc.envelope_bottom_width = envelope_bottom_width
+    # Cross-axis sizes and positions
+    cross_sizes = [_c_size(u) for u in desc.units]
+    cross_positions = [_c_pos(u) for u in desc.units]
+    progress_sizes = [_p_size(u) for u in desc.units]
+
+    # Detect cross-axis behavior: PATTERN (alternating/repeating) vs TAPER (monotonic change)
+    # A pattern cycles when scaling; a taper interpolates.
+    _is_cross_pattern = _detect_repeating_pattern(cross_sizes)
+    _is_cross_pos_pattern = _detect_repeating_pattern(cross_positions)
+
+    # Always store cross-axis positions and sizes for pattern cycling
+    desc.cross_axis_positions = cross_positions
+    desc.cross_axis_heights = cross_sizes
+
+    # Envelope curve: only if cross-axis sizes vary monotonically (taper, not pattern)
+    if not _is_cross_pattern:
+        total_span = desc.region_bottom - desc.region_top
+        top_cross = cross_sizes[0]
+        if total_span > 0 and top_cross > 0:
+            curve = []
+            for u in desc.units:
+                frac = (_p_pos(u) - desc.region_top) / total_span
+                s_frac = _c_size(u) / top_cross
+                curve.append((round(frac, 6), round(s_frac, 6)))
+            # Envelope bottom
+            if envelope_bottom_width > 0:
+                desc.envelope_bottom_width = envelope_bottom_width
+            else:
+                desc.envelope_bottom_width = cross_sizes[-1]
+            bottom_frac = desc.envelope_bottom_width / top_cross if top_cross > 0 else 0
+            curve.append((1.0, round(bottom_frac, 6)))
+            desc.envelope_curve = curve
     else:
-        desc.envelope_bottom_width = desc.units[-1].cx
+        desc.envelope_bottom_width = 0
+        desc.envelope_curve = []
 
-    # Learn envelope curve: normalized (y_fraction, width_fraction) points
-    # This captures the exact taper profile of the source silhouette.
-    total_h = desc.region_bottom - desc.region_top
-    top_w = desc.units[0].cx
-    if total_h > 0 and top_w > 0:
-        curve = []
-        for u in desc.units:
-            y_frac = (u.y - desc.region_top) / total_h
-            w_frac = u.cx / top_w
-            curve.append((round(y_frac, 6), round(w_frac, 6)))
-        # Add envelope bottom point at y_frac=1.0
-        bottom_frac = desc.envelope_bottom_width / top_w if top_w > 0 else 0
-        curve.append((1.0, round(bottom_frac, 6)))
-        desc.envelope_curve = curve
+    # Fit progression-axis size function (height for vertical, width for horizontal)
+    desc.height_fn = fit_progression(progress_sizes, "progress_size")
 
-    # Fit width progression (kept as fallback)
-    widths = [u.cx for u in desc.units]
-    # If we have envelope info, use it as the true last value
-    if desc.envelope_bottom_width > 0 and desc.envelope_bottom_width != widths[-1]:
-        # The last unit's width isn't the true bottom — include envelope width
-        desc.width_fn = _fit_width_with_envelope(widths, desc.envelope_bottom_width)
+    # Fit cross-axis size function (width for vertical, height for horizontal)
+    if not _is_cross_pattern:
+        if desc.envelope_bottom_width > 0 and desc.envelope_bottom_width != cross_sizes[-1]:
+            desc.width_fn = _fit_width_with_envelope(cross_sizes, desc.envelope_bottom_width)
+        else:
+            desc.width_fn = fit_progression(cross_sizes, "cross_size")
     else:
-        desc.width_fn = fit_progression(widths, "width")
+        desc.width_fn = fit_progression(cross_sizes, "cross_size")
 
-    # Fit height progression
-    heights = [u.cy for u in desc.units]
-    desc.height_fn = fit_progression(heights, "height")
+    # Cross-axis centering
+    center_cross = _c_pos(desc.units[0]) + _c_size(desc.units[0]) // 2
+    desc.x_fn = ProgressionFunction("centered", {"center_x": center_cross})
 
-    # Fit X progression (usually centered)
-    center_x = desc.units[0].x + desc.units[0].cx // 2
-    desc.x_fn = ProgressionFunction("centered", {"center_x": center_x})
-
-    # Overlap calculation
+    # Overlap calculation (along progression axis)
     overlaps = []
     for i in range(len(desc.units) - 1):
-        curr_bottom = desc.units[i].y + desc.units[i].cy
-        next_top = desc.units[i + 1].y
-        overlaps.append(curr_bottom - next_top)
+        curr_end = _p_pos(desc.units[i]) + _p_size(desc.units[i])
+        next_start = _p_pos(desc.units[i + 1])
+        overlaps.append(curr_end - next_start)
 
     if overlaps:
-        # Use body stage heights for ratio (not lid)
         body_units = [u for u in desc.units if u.role == "body"]
         if body_units:
-            body_h_avg = sum(u.cy for u in body_units) / len(body_units)
+            body_p_avg = sum(_p_size(u) for u in body_units) / len(body_units)
         else:
-            body_h_avg = desc.units[0].cy
-        desc.overlap_ratio = (sum(overlaps) / len(overlaps)) / body_h_avg if body_h_avg > 0 else 0.0
+            body_p_avg = _p_size(desc.units[0])
+        desc.overlap_ratio = (sum(overlaps) / len(overlaps)) / body_p_avg if body_p_avg > 0 else 0.0
 
-    # Learn cap transition ratio: cap_cx / next_group_cx.
-    # This cross-group invariant defines how cap widths relate to the next stage.
-    _learn_cap_transition_ratio(desc, parent_grp)
+    # Cap transition ratio: only learn if cross-axis has taper (not pattern)
+    if not _is_cross_pattern:
+        _learn_cap_transition_ratio(desc, parent_grp)
+    else:
+        desc.cap_transition_ratio = 1.0
 
     if verbose:
         print(f"LayoutDescriptor learned:")
@@ -571,9 +675,13 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
         print(f"  Width fn: {desc.width_fn.kind} {desc.width_fn.params}")
         print(f"  Height fn: {desc.height_fn.kind} {desc.height_fn.params}")
         print(f"  Overlap ratio: {desc.overlap_ratio:.3f}")
-        print(f"  Cap transition ratio: {desc.cap_transition_ratio:.4f} (cap_cx / next_group_cx)")
+        if desc.cap_transition_ratio and desc.cap_transition_ratio != 1.0:
+            print(f"  Cap transition ratio: {desc.cap_transition_ratio:.4f}")
         print(f"  Region: {desc.region_top} -> {desc.region_bottom}")
-        print(f"  Envelope bottom: {desc.envelope_bottom_width:,}")
+        if desc.envelope_bottom_width:
+            print(f"  Envelope bottom: {desc.envelope_bottom_width:,}")
+        if desc.cross_axis_positions:
+            print(f"  Cross-axis pattern: {desc.cross_axis_positions}")
 
     return desc
 
@@ -706,55 +814,127 @@ def compute_target_geometry(desc: LayoutDescriptor, target_count: int) -> List[D
             targets.append({"x": u.x, "y": u.y, "cx": u.cx, "cy": u.cy})
         return targets
 
-    targets = []
+    return _compute_geometry_unified(desc, target_count)
 
-    # Height context for two_class evaluation
-    height_context = {
+
+def _compute_geometry_unified(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
+    """Axis-neutral geometry computation. Works for any orientation.
+
+    Uses two dimensions:
+    - progress_dim: the dimension along which units are laid out (Y for vertical, X for horizontal)
+    - cross_dim: the perpendicular dimension (X for vertical, Y for horizontal)
+
+    Detects from data whether cross-axis values should be interpolated (taper)
+    or cycled (repeating pattern). No axis-specific branching.
+    """
+    is_vertical = (desc.axis == "vertical")
+
+    # --- PROGRESSION AXIS (the axis units are laid out along) ---
+    # height_fn = progression-axis size, region_top/bottom = progression-axis bounds
+
+    progress_context = {
         "region_top": desc.region_top,
         "region_bottom": desc.region_bottom,
         "overlap_ratio": desc.overlap_ratio,
     }
 
-    # Pre-compute heights (needed for Y positioning)
-    heights = []
+    # Compute progression-axis sizes
+    progress_sizes = []
     for i in range(target_count):
-        h = desc.height_fn.evaluate(i, target_count, context=height_context)
-        heights.append(h)
+        s = desc.height_fn.evaluate(i, target_count, context=progress_context)
+        progress_sizes.append(s)
 
-    # Compute overlap in EMU
-    body_heights = heights[1:] if desc.has_lid and len(heights) > 1 else heights
-    body_h = body_heights[0] if body_heights else heights[0]
-    overlap = round(body_h * desc.overlap_ratio)
+    # Overlap (along progression axis)
+    body_sizes = progress_sizes[1:] if desc.has_lid and len(progress_sizes) > 1 else progress_sizes
+    body_s = body_sizes[0] if body_sizes else progress_sizes[0]
+    overlap = round(body_s * desc.overlap_ratio)
 
-    # Compute Y positions
-    y_positions = []
+    # Progression-axis positions
+    progress_positions = []
     for i in range(target_count):
         if i == 0:
-            y_positions.append(desc.region_top)
+            progress_positions.append(desc.region_top)
+        elif desc.has_lid and i == 1:
+            progress_positions.append(progress_positions[0] + progress_sizes[0] - overlap)
         else:
-            if desc.has_lid and i == 1:
-                # First body stage: top + lid_height - overlap
-                y_positions.append(y_positions[0] + heights[0] - overlap)
+            progress_positions.append(progress_positions[i - 1] + progress_sizes[i - 1] - overlap)
+
+    # --- CROSS AXIS (the perpendicular dimension) ---
+    # Detect behavior: pattern (cycle) vs taper (interpolate from envelope or progression)
+
+    cross_pattern = desc.cross_axis_heights  # stored cross-axis sizes from source
+    cross_pos_pattern = desc.cross_axis_positions  # stored cross-axis positions
+
+    has_cross_pattern = bool(cross_pattern) and _detect_repeating_pattern(cross_pattern)
+    has_cross_pos_pattern = bool(cross_pos_pattern) and _detect_repeating_pattern(cross_pos_pattern)
+
+    # Cross-axis sizes
+    if has_cross_pattern:
+        cross_sizes = [cross_pattern[i % len(cross_pattern)] for i in range(target_count)]
+    else:
+        # Use envelope interpolation if available, otherwise width_fn progression
+        total_span = desc.region_bottom - desc.region_top
+        first_cross = cross_pattern[0] if cross_pattern else (
+            desc.units[0].cx if is_vertical else desc.units[0].cy) if desc.units else 0
+        use_envelope = bool(desc.envelope_curve) and total_span > 0 and first_cross > 0
+
+        cross_sizes = []
+        for i in range(target_count):
+            if use_envelope:
+                frac = (progress_positions[i] - desc.region_top) / total_span
+                cross_sizes.append(_envelope_width_at_y(desc.envelope_curve, frac, first_cross))
             else:
-                y_positions.append(y_positions[i - 1] + heights[i - 1] - overlap)
+                cross_sizes.append(desc.width_fn.evaluate(i, target_count))
 
-    # Build full geometry
-    # Use envelope curve for widths (Y-position based) when available,
-    # falling back to index-based progression.
-    total_h = desc.region_bottom - desc.region_top
-    top_w = desc.units[0].cx if desc.units else 0
-    use_envelope = bool(desc.envelope_curve) and total_h > 0 and top_w > 0
+    # Cross-axis positions
+    if has_cross_pos_pattern:
+        cross_positions = [cross_pos_pattern[i % len(cross_pos_pattern)] for i in range(target_count)]
+    else:
+        # Center each unit on the cross axis
+        cross_positions = []
+        for i in range(target_count):
+            pos = desc.x_fn.evaluate(i, target_count, context={"width_at_i": cross_sizes[i]})
+            cross_positions.append(pos)
 
+    # --- REGION STRETCH ---
+    # If the computed units don't fill the learned region, scale progression-axis
+    # sizes uniformly so they do.  This handles e.g. 8→5 chevrons where constant-
+    # size units would leave half the slide empty.
+    if target_count >= 1:
+        region_span = desc.region_bottom - desc.region_top
+        last_end = progress_positions[-1] + progress_sizes[-1]
+        actual_span = last_end - desc.region_top
+        if region_span > 0 and actual_span > 0 and abs(actual_span - region_span) / region_span > 0.02:
+            stretch = region_span / actual_span
+            # Scale each progression size
+            progress_sizes = [round(s * stretch) for s in progress_sizes]
+            # Recompute overlap with new body size (using adaptive ratio)
+            body_sizes = progress_sizes[1:] if desc.has_lid and len(progress_sizes) > 1 else progress_sizes
+            body_s = body_sizes[0] if body_sizes else progress_sizes[0]
+            overlap = round(body_s * desc.overlap_ratio)
+            # Recompute positions
+            progress_positions = []
+            for i in range(target_count):
+                if i == 0:
+                    progress_positions.append(desc.region_top)
+                elif desc.has_lid and i == 1:
+                    progress_positions.append(progress_positions[0] + progress_sizes[0] - overlap)
+                else:
+                    progress_positions.append(progress_positions[i - 1] + progress_sizes[i - 1] - overlap)
+
+    # --- ASSEMBLE OUTPUT ---
+    targets = []
     for i in range(target_count):
-        if use_envelope:
-            y_frac = (y_positions[i] - desc.region_top) / total_h
-            cx = _envelope_width_at_y(desc.envelope_curve, y_frac, top_w)
+        if is_vertical:
+            targets.append({
+                "x": cross_positions[i], "y": progress_positions[i],
+                "cx": cross_sizes[i], "cy": progress_sizes[i],
+            })
         else:
-            cx = desc.width_fn.evaluate(i, target_count)
-        cy = heights[i]
-        x = desc.x_fn.evaluate(i, target_count, context={"width_at_i": cx})
-        y = y_positions[i]
-        targets.append({"x": x, "y": y, "cx": cx, "cy": cy})
+            targets.append({
+                "x": progress_positions[i], "y": cross_positions[i],
+                "cx": progress_sizes[i], "cy": cross_sizes[i],
+            })
 
     return targets
 
@@ -765,6 +945,7 @@ def _rescale_children(group_el, old_ch_x, old_ch_y, old_ch_cx, old_ch_cy,
 
     Maps each child from (old_ch_x, old_ch_y, old_ch_cx, old_ch_cy) to
     (new_ch_x, new_ch_y, new_ch_cx, new_ch_cy) proportionally.
+    Handles sp, cxnSp, pic, and grpSp children recursively.
     Uses round() for sub-EMU precision (max 1 EMU error per value).
     """
     if old_ch_cx == 0 or old_ch_cy == 0:
@@ -773,25 +954,130 @@ def _rescale_children(group_el, old_ch_x, old_ch_y, old_ch_cx, old_ch_cy,
     sx = new_ch_cx / old_ch_cx
     sy = new_ch_cy / old_ch_cy
 
-    # Rescale direct child shapes (sp)
-    for child in group_el.findall('{%s}sp' % NS['p']):
-        sp_pr = child.find('{%s}spPr' % NS['p'])
-        if sp_pr is None:
-            continue
+    def _remap(old_x, old_y):
+        return (round(new_ch_x + (old_x - old_ch_x) * sx),
+                round(new_ch_y + (old_y - old_ch_y) * sy))
+
+    def _rescale_sp(child):
+        """Rescale a shape (sp, cxnSp, pic) child."""
+        for pr_tag in ['spPr', 'cxnSpPr', 'picPr']:
+            sp_pr = child.find('{%s}%s' % (NS['p'], pr_tag))
+            if sp_pr is not None:
+                break
+        else:
+            return
         child_xfrm = sp_pr.find('{%s}xfrm' % NS['a'])
         if child_xfrm is None:
-            continue
+            return
         child_off = child_xfrm.find('{%s}off' % NS['a'])
         child_ext = child_xfrm.find('{%s}ext' % NS['a'])
         if child_off is not None:
-            cx_val = int(child_off.get('x', 0))
-            cy_val = int(child_off.get('y', 0))
-            # Map from old child space to new child space
-            child_off.set('x', str(round(new_ch_x + (cx_val - old_ch_x) * sx)))
-            child_off.set('y', str(round(new_ch_y + (cy_val - old_ch_y) * sy)))
+            nx, ny = _remap(int(child_off.get('x', 0)), int(child_off.get('y', 0)))
+            child_off.set('x', str(nx))
+            child_off.set('y', str(ny))
         if child_ext is not None:
-            child_ext.set('cx', str(round(int(child_ext.get('cx', 0)) * sx)))
-            child_ext.set('cy', str(round(int(child_ext.get('cy', 0)) * sy)))
+            old_cx = int(child_ext.get('cx', 0))
+            old_cy = int(child_ext.get('cy', 0))
+            new_cx = round(old_cx * sx)
+            new_cy = round(old_cy * sy)
+            child_ext.set('cx', str(new_cx))
+            child_ext.set('cy', str(new_cy))
+
+            # Strategy C: Scale adj guides for preset geometry shapes.
+            # When a chevron/arrow gets wider, the notch point depth should
+            # increase proportionally to maintain visual balance.
+            if old_cx > 0 and new_cx != old_cx:
+                prst_geom = sp_pr.find('{%s}prstGeom' % NS['a'])
+                if prst_geom is not None:
+                    av_lst = prst_geom.find('{%s}avLst' % NS['a'])
+                    if av_lst is not None:
+                        for gd in av_lst.findall('{%s}gd' % NS['a']):
+                            adj_name = gd.get('name', '')
+                            fmla = gd.get('fmla', '')
+                            # adj values use "val N" format where N is in
+                            # 1/50000th units relative to shape width
+                            if fmla.startswith('val '):
+                                try:
+                                    old_val = int(fmla.split()[1])
+                                    # Scale by width ratio to maintain
+                                    # proportional notch depth
+                                    new_val = round(old_val * (old_cx / new_cx))
+                                    gd.set('fmla', f'val {new_val}')
+                                except (ValueError, IndexError):
+                                    pass
+
+    def _rescale_grp(child):
+        """Rescale a sub-group (grpSp) child adaptively.
+
+        Uses SIZE RATIO to decide strategy:
+        - Large sub-groups (>40% of parent in either axis): structural,
+          scale fully with (sx, sy) and recurse into children.
+        - Small sub-groups (<=40%): decorative accents, reposition only
+          and preserve original dimensions to avoid distortion.
+        """
+        grp_xfrm = child.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
+        if grp_xfrm is None:
+            return
+        g_off = grp_xfrm.find('{%s}off' % NS['a'])
+        g_ext = grp_xfrm.find('{%s}ext' % NS['a'])
+        g_ch_off = grp_xfrm.find('{%s}chOff' % NS['a'])
+        g_ch_ext = grp_xfrm.find('{%s}chExt' % NS['a'])
+
+        if g_off is None or g_ext is None:
+            return
+
+        old_gx = int(g_off.get('x', 0))
+        old_gy = int(g_off.get('y', 0))
+        old_gcx = int(g_ext.get('cx', 0))
+        old_gcy = int(g_ext.get('cy', 0))
+
+        # Compute size ratio relative to parent child-space
+        ratio_x = old_gcx / old_ch_cx if old_ch_cx > 0 else 0
+        ratio_y = old_gcy / old_ch_cy if old_ch_cy > 0 else 0
+        is_structural = (ratio_x > 0.4 or ratio_y > 0.4)
+
+        if is_structural:
+            # Full scale: remap position AND size, recurse into children
+            new_gx, new_gy = _remap(old_gx, old_gy)
+            new_gcx = round(old_gcx * sx)
+            new_gcy = round(old_gcy * sy)
+
+            g_off.set('x', str(new_gx))
+            g_off.set('y', str(new_gy))
+            g_ext.set('cx', str(new_gcx))
+            g_ext.set('cy', str(new_gcy))
+
+            if g_ch_off is not None and g_ch_ext is not None:
+                old_sub_ch_x = int(g_ch_off.get('x', 0))
+                old_sub_ch_y = int(g_ch_off.get('y', 0))
+                old_sub_ch_cx = int(g_ch_ext.get('cx', 0))
+                old_sub_ch_cy = int(g_ch_ext.get('cy', 0))
+
+                new_sub_ch_x = new_gx
+                new_sub_ch_y = new_gy
+                new_sub_ch_cx = new_gcx
+                new_sub_ch_cy = new_gcy
+                g_ch_off.set('x', str(new_sub_ch_x))
+                g_ch_off.set('y', str(new_sub_ch_y))
+                g_ch_ext.set('cx', str(new_sub_ch_cx))
+                g_ch_ext.set('cy', str(new_sub_ch_cy))
+
+                _rescale_children(child,
+                                  old_sub_ch_x, old_sub_ch_y, old_sub_ch_cx, old_sub_ch_cy,
+                                  new_sub_ch_x, new_sub_ch_y, new_sub_ch_cx, new_sub_ch_cy)
+        else:
+            # Decorative: reposition only, preserve original dimensions
+            new_gx, new_gy = _remap(old_gx, old_gy)
+            g_off.set('x', str(new_gx))
+            g_off.set('y', str(new_gy))
+
+    # Process all direct children
+    for child in list(group_el):
+        tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+        if tag == 'sp' or tag == 'cxnSp' or tag == 'pic':
+            _rescale_sp(child)
+        elif tag == 'grpSp':
+            _rescale_grp(child)
 
 
 
@@ -962,6 +1248,11 @@ def generate(desc: LayoutDescriptor, target_count: int,
     targets = compute_target_geometry(desc, target_count)
     is_roundtrip = (target_count == desc.source_unit_count)
 
+    # Reorder source_units to match descriptor's spatial order.
+    # For horizontal layouts, XML order may differ from left-to-right order.
+    if desc.unit_xml_order and len(desc.unit_xml_order) == len(source_units):
+        source_units = [source_units[xml_idx] for xml_idx in desc.unit_xml_order]
+
     if verbose:
         if is_roundtrip:
             print(f"\n  ROUNDTRIP MODE: target_count == source_count ({target_count}), using exact source geometry")
@@ -990,32 +1281,45 @@ def generate(desc: LayoutDescriptor, target_count: int,
         for old_lbl in old_labels:
             new_parent.remove(old_lbl)
 
+    # Detect if source XML had stages in reverse spatial order (e.g., chevron:
+    # XML order 8→1 so that leftmost/first stage is LAST child = front in z-order).
+    # When true, we append generated stages in reverse spatial order to preserve
+    # the overlap z-ordering (earlier stages render on top at overlap junctions).
+    _reverse_z = False
+    if desc.unit_xml_order and len(desc.unit_xml_order) >= 2:
+        _reverse_z = desc.unit_xml_order[0] > desc.unit_xml_order[-1]
+
     # === EXACT ROUNDTRIP: clone each source stage 1:1, no rescaling ===
     if is_roundtrip:
-        for i in range(target_count):
+        append_order = list(reversed(range(target_count))) if _reverse_z else list(range(target_count))
+        for i in append_order:
             new_unit = deepcopy(source_units[i])
             new_parent.append(new_unit)
 
-        # Update parent group bounds (unchanged for roundtrip, but be safe)
+        # Update parent group bounds along progression axis (roundtrip)
         if targets:
             last_target = targets[-1]
-            new_bottom = last_target['y'] + last_target['cy']
-            new_parent_cy = new_bottom - desc.parent_y
+            _is_vert = (desc.axis == "vertical")
+            _pk = 'y' if _is_vert else 'x'
+            _sk = 'cy' if _is_vert else 'cx'
+            _origin = desc.parent_y if _is_vert else desc.parent_x
+            _new_extent = (last_target[_pk] + last_target[_sk]) - _origin
 
             np_xfrm = new_parent.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
             if np_xfrm is not None:
                 np_ext = np_xfrm.find('{%s}ext' % NS['a'])
                 np_ch_ext = np_xfrm.find('{%s}chExt' % NS['a'])
-                if desc.axis == "vertical":
-                    if np_ext is not None:
-                        np_ext.set('cy', str(new_parent_cy))
-                    if np_ch_ext is not None:
-                        np_ch_ext.set('cy', str(new_parent_cy))
+                if np_ext is not None:
+                    np_ext.set(_sk, str(_new_extent))
+                if np_ch_ext is not None:
+                    np_ch_ext.set(_sk, str(_new_extent))
 
         return new_parent
 
     # Add target units (non-roundtrip: identity transform + explicit rescaling)
+    # Build all units first, then append in correct z-order.
     source_count = len(source_units)
+    built_units = []  # (spatial_index, xml_element) pairs
     for i in range(target_count):
         ts = targets[i]
 
@@ -1023,13 +1327,17 @@ def generate(desc: LayoutDescriptor, target_count: int,
         if i == 0 and desc.has_lid:
             best_src = 0
         else:
-            # Body: match from body sources (index 1+) by closest width
+            # Body: match from body sources by closest primary-axis size
             body_start = 1 if desc.has_lid else 0
             candidates = range(body_start, source_count)
             if not list(candidates):
                 candidates = range(source_count)
+            # Match clone source by closest cross-axis size (works for any axis)
+            _cross_key = 'cx' if desc.axis == "vertical" else 'cy'
             best_src = min(candidates,
-                           key=lambda j: abs(desc.units[j].cx - ts['cx']))
+                           key=lambda j: abs(
+                               (desc.units[j].cx if desc.axis == "vertical" else desc.units[j].cy)
+                               - ts[_cross_key]))
 
         # Clone
         new_unit = deepcopy(source_units[best_src])
@@ -1084,15 +1392,22 @@ def generate(desc: LayoutDescriptor, target_count: int,
                     ts['x'], ts['y'], ts['cx'], ts['cy'],
                 )
 
-        new_parent.append(new_unit)
+        built_units.append(new_unit)
+
+    # Append units to parent in correct z-order.
+    # If source had reverse spatial ordering, append in reverse so that
+    # earlier stages (left/top) render on top at overlap junctions.
+    if _reverse_z:
+        for u in reversed(built_units):
+            new_parent.append(u)
+    else:
+        for u in built_units:
+            new_parent.append(u)
 
     # Post-process: adjust shell taper and cap alignment.
-    # Two-pass approach:
-    #   Pass 1: Adjust shell tapers (freeform path vertices)
-    #   Pass 2: Read shell bottom widths, then adjust caps to match
-    # This ensures caps derive their width from the shell's actual rendered
-    # bottom — the authoritative visual boundary.
-    if desc.unit_tag == "grpSp" and target_count >= 2:
+    # Only applies when cross-axis has taper (envelope exists), not for pattern-based layouts.
+    has_taper = bool(desc.envelope_curve) and desc.cap_transition_ratio != 1.0
+    if desc.unit_tag == "grpSp" and target_count >= 2 and has_taper:
         center_x = desc.x_fn.params.get("center_x", targets[0]['x'] + targets[0]['cx'] // 2)
         new_units = new_parent.findall('{%s}grpSp' % NS['p'])
 
@@ -1162,30 +1477,27 @@ def generate(desc: LayoutDescriptor, target_count: int,
                         expected = round(next_cx * desc.cap_transition_ratio)
                         print(f"    Stage {i+1} {nm}: cx={ccx} expected={expected} next_group={next_cx}")
 
-    # Update parent group bounds
+    # Update parent group bounds along progression axis
     if targets:
         last_target = targets[-1]
-        new_bottom = last_target['y'] + last_target['cy']
-        new_parent_cy = new_bottom - desc.parent_y
+        is_vertical = (desc.axis == "vertical")
+        # Progression axis: y/cy for vertical, x/cx for horizontal
+        p_key = 'y' if is_vertical else 'x'
+        ps_key = 'cy' if is_vertical else 'cx'
+        attr_key = ps_key  # 'cy' or 'cx'
+        parent_origin = desc.parent_y if is_vertical else desc.parent_x
+
+        new_end = last_target[p_key] + last_target[ps_key]
+        new_parent_extent = new_end - parent_origin
 
         np_xfrm = new_parent.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
         if np_xfrm is not None:
             np_ext = np_xfrm.find('{%s}ext' % NS['a'])
             np_ch_ext = np_xfrm.find('{%s}chExt' % NS['a'])
 
-            if desc.axis == "vertical":
-                if np_ext is not None:
-                    np_ext.set('cy', str(new_parent_cy))
-                if np_ch_ext is not None:
-                    np_ch_ext.set('cy', str(new_parent_cy))
-            else:
-                # Horizontal: update cx instead
-                first_target = targets[0]
-                new_right = last_target['x'] + last_target['cx']
-                new_parent_cx = new_right - desc.parent_x
-                if np_ext is not None:
-                    np_ext.set('cx', str(new_parent_cx))
-                if np_ch_ext is not None:
-                    np_ch_ext.set('cx', str(new_parent_cx))
+            if np_ext is not None:
+                np_ext.set(attr_key, str(new_parent_extent))
+            if np_ch_ext is not None:
+                np_ch_ext.set(attr_key, str(new_parent_extent))
 
     return new_parent

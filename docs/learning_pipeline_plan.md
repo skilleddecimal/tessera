@@ -4,6 +4,161 @@
 
 ---
 
+## 🔴 IMPLEMENTATION PROGRESS (Last updated: 2026-03-09)
+
+> **READ THIS FIRST if starting a new session.** This section is the ground truth for what's built, what works, and what's next.
+
+### Overall Status
+
+| Phase | Name | Status | Notes |
+|-------|------|--------|-------|
+| Pre-impl | Decoupled geometry engine | ✅ COMPLETE | `layout_descriptor.py` — shape-agnostic learn/generate |
+| Pre-impl | Auto-scaler orchestrator | ✅ COMPLETE | `auto_scaler.py` — CLI for learn+generate from any PPTX |
+| Phase 1 | Core Storage & Name Parsing | ✅ COMPLETE | `db_schema_v2.py`, `name_parser.py`, `template_learner.py` |
+| Phase 2 | Spatial Auto-Classification | ✅ COMPLETE | No annotation needed — spatial proximity classifies elements |
+| Phase 3 | Content Role Mapping | ✅ COMPLETE | Heuristic role inference (label/value/description/icon) with LLM fallback stub |
+| Phase 4 | Semantic Search (ChromaDB) | ❌ NOT STARTED | Vector embeddings for template discovery |
+| Phase 5 | LLM Content Extraction | 🟡 PARTIAL | Claude integration exists in `slide_generator.py` but not wired to new pipeline |
+| Phase 6 | End-to-End Integration | 🟡 PARTIAL | `template_generator.py` generates from DB but needs Phase 4+5 |
+
+### What's Built — File Map
+
+```
+scripts/
+├── layout_descriptor.py    # Core geometry engine (learn + generate). ~1462 lines.
+│                           # Learns LayoutDescriptor from any PPTX group, generates
+│                           # scaled versions for any target stage count.
+│                           # Handles: overlap, region stretch, lid detection,
+│                           # geometric/constant/two-class width functions,
+│                           # cross-axis patterns, adaptive sub-group scaling,
+│                           # preset geometry adj parameter scaling.
+│
+├── auto_scaler.py          # CLI orchestrator. Uses layout_descriptor + pattern_detector
+│                           # + geometry_analyzer + rule_inferencer + shape_transformer.
+│                           # Commands: analyze, scale, scale_by_descriptor, scale_by_cloning
+│
+├── template_learner.py     # PPTX → DB learning pipeline. ~1040 lines.
+│                           # Phase 1: Parse shapes, extract XML blobs, store in SQLite
+│                           # Phase 2: Spatial auto-classification (structural/decorative/contextual)
+│                           # Phase 3: Content role inference (label/value/description/icon)
+│                           # Entry: learn_template(pptx_path, style_name, slide_index, verbose)
+│
+├── template_generator.py   # DB → PPTX generation. ~660 lines.
+│                           # Loads elements from DB, computes stage positions spatially,
+│                           # prunes/clones groups, applies content.
+│                           # Entry: generate_from_db(template_id, target_stages, ...)
+│
+├── db_schema_v2.py         # SQLite schema + ORM. Tables: templates, elements
+│                           # Stores: xml_blob, geometry, parsed names, spatial metadata,
+│                           # content roles, element categories.
+│
+├── name_parser.py          # Annotation naming convention parser (now FALLBACK only).
+│                           # Pattern: [Item N] [ElementType] [SubType?] [Modifier?]
+│                           # Phase 2 spatial classification takes priority.
+│
+├── pattern_detector.py     # Detects repeating shape groups in PPTX slides
+├── geometry_analyzer.py    # Analyzes geometric relationships (taper, spacing, etc.)
+├── rule_inferencer.py      # Infers scaling rules from detected patterns
+├── shape_transformer.py    # Transforms shapes (translate, scale, clone)
+├── geometry_models.py      # Geometry calculators (Funnel, Pyramid, Chevron, etc.)
+├── freeform_generator.py   # Generates OOXML freeform paths programmatically
+│
+├── auto_scaler.py          # CLI entry point for learn+generate
+│   Usage:
+│     python auto_scaler.py <template.pptx> --stages N --output out.pptx --descriptor
+│     python auto_scaler.py <template.pptx> --stages N --output out.pptx --clone
+│     python auto_scaler.py <template.pptx> --analyze-only
+```
+
+### How the Pipeline Works (Current State)
+
+```
+LEARNING (template_learner.py):
+  PPTX → parse shapes → Phase 2 spatial classify → Phase 3 content roles → store in DB
+
+  Spatial classification:
+    1. Find stage groups (the repeating pattern)
+    2. Compute stage-band bounding box
+    3. For each non-stage element:
+       - Overlap with stage band → structural
+       - Near stage band → contextual
+       - Far from stage band → decorative
+    4. Detect repeating clusters (same-size elements with regular offsets)
+    5. Assign elements to nearest stage by spatial proximity
+
+  Content role inference:
+    1. Check annotation name first (if meaningful)
+    2. Font size heuristics: large = label, small = description
+    3. Regex patterns: numbers/currency = value, dates = date
+    4. Spatial position within stage: top = label, bottom = description
+    5. Shape type: picture = icon, textbox with short text = label
+
+GENERATION (auto_scaler.py → layout_descriptor.py):
+  LayoutDescriptor + target_count → new XML group
+
+  1. Learn descriptor from source group (width functions, overlap, region, axis)
+  2. Compute target positions and sizes for N stages
+  3. Clone source units, remap coordinates with (sx, sy) scale factors
+  4. Adaptive sub-group scaling: >40% of parent = structural (full scale), ≤40% = decorative (reposition)
+  5. Preset geometry adj parameter scaling (chevron arrow depth etc.)
+  6. Region stretch if units don't fill learned region
+```
+
+### Templates Tested
+
+| Template | Source File | Source Stages | Tested Outputs | Status |
+|----------|-----------|---------------|----------------|--------|
+| Chevron (horizontal) | `data/uploadchevron.pptx` | 8 | 3, 4, 5, 6, 7, 8(rt), 9, 10, 11, 12 | ✅ Working |
+| Funnel (vertical) | `data/uploadfunnel.pptx` | 4 | 3, 4(rt), 5, 6, 7 | ✅ Working |
+
+### Key Technical Decisions
+
+1. **EMU coordinate system**: 914400 EMU = 1 inch. Slide = 12,192,000 × 6,858,000 EMU.
+
+2. **lxml proxy `id()` is NOT stable** across iterations. Never use `id(element)` as a dict key. Use `(name, x, y)` tuples instead.
+
+3. **Adaptive sub-group scaling** (in `_rescale_grp()` in layout_descriptor.py):
+   - Size ratio >40% of parent in either axis → structural → full scaling with recursive child rescaling
+   - Size ratio ≤40% → decorative → reposition only, preserve original dimensions
+
+4. **Preset geometry adj scaling** (in `_rescale_sp()` in layout_descriptor.py):
+   - `prstGeom` shapes (like `chevron`) have `adj` parameters controlling arrow notch depth
+   - When width changes, scale adj values inversely: `new_val = old_val * (old_cx / new_cx)`
+   - This keeps arrow proportions visually correct when stages get wider/narrower
+
+5. **Region stretch** uses `desc.overlap_ratio` (not adaptive — adaptive overlap was tried and reverted because it fights region stretch, making stages wider not narrower).
+
+6. **Spatial classification priority**: Phase 2 spatial results override name-parser results. Name parser is fallback only for elements where spatial classification has no opinion.
+
+7. **Python executable**: `/c/Python314/python.exe -X utf8` (Windows, Python 3.14)
+
+### Known Issues / Bugs
+
+- None currently open. All previously identified bugs have been fixed.
+
+### What to Do Next
+
+**Option A: Add more templates (RECOMMENDED before Phase 4)**
+- Upload 2-3 more PPTX templates to `data/` — NO annotation needed
+- Good candidates: horizontal process/arrows, vertical pyramid/list, matrix/grid
+- Run: `python auto_scaler.py data/<template>.pptx --stages N --output data/test_<name>.pptx --descriptor --verbose`
+- This stress-tests the spatial classifier on new layout patterns before building search on top
+
+**Option B: Phase 4 — Semantic Search (ChromaDB)**
+- Set up ChromaDB vector database
+- Generate embeddings for learned templates using OpenAI `text-embedding-3-small`
+- Implement search: user prompt → embedding → nearest template match
+- Files to create: `scripts/semantic_search.py`, `scripts/embedding_generator.py`
+
+**Option C: Phase 5 — LLM Content Extraction**
+- Wire Claude API to extract structured content from natural language prompts
+- Map extracted content (labels, values, descriptions) to template content zones
+- Already partially exists in `slide_generator.py` / `claude_integration.py`
+
+**Recommended order: A → B → C** (more templates first, then search, then content)
+
+---
+
 ## Plan Coverage Checklist
 
 | Requirement | Status | Section |

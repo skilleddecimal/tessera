@@ -85,42 +85,146 @@ def _get_stage_slide_positions(new_parent, desc):
         slide_cy = gcy * psy
 
         results.append({
+            'x': slide_x,
             'y': slide_y,
+            'cx': slide_cx,
             'cy': slide_cy,
             'center_x': slide_x + slide_cx / 2,
+            'center_y': slide_y + slide_cy / 2,
             'left_x': slide_x,
             'right_x': slide_x + slide_cx,
+            'top_y': slide_y,
+            'bottom_y': slide_y + slide_cy,
         })
 
     return results
 
 
+def _prune_group_to_stages(group_el, target_stages, stage_positions=None, axis="vertical"):
+    """Remove children from an auxiliary group that reference stages beyond target count.
+
+    Uses spatial proximity to determine which stage each child belongs to.
+    Falls back to name-based extraction when spatial positions aren't available.
+    """
+    NS_P = 'http://schemas.openxmlformats.org/presentationml/2006/main'
+    NS_A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+
+    def _get_name(el):
+        """Get the name of a shape/group element."""
+        for nvpr_tag in ['nvSpPr', 'nvGrpSpPr', 'nvCxnSpPr']:
+            nvpr = el.find('{%s}%s' % (NS_P, nvpr_tag))
+            if nvpr is not None:
+                cnv = nvpr.find('{%s}cNvPr' % (NS_P,))
+                if cnv is not None:
+                    return cnv.get('name', '')
+        return ''
+
+    def _get_position(el):
+        """Extract position and size from a shape element."""
+        for pr_tag in ['spPr', 'cxnSpPr']:
+            sp_pr = el.find('{%s}%s' % (NS_P, pr_tag))
+            if sp_pr is not None:
+                xfrm = sp_pr.find('{%s}xfrm' % NS_A)
+                if xfrm is not None:
+                    off = xfrm.find('{%s}off' % NS_A)
+                    ext = xfrm.find('{%s}ext' % NS_A)
+                    if off is not None and ext is not None:
+                        return (int(off.get('x', 0)), int(off.get('y', 0)),
+                                int(ext.get('cx', 0)), int(ext.get('cy', 0)))
+        # Try group transform
+        grp_xfrm = el.find('{%s}grpSpPr/{%s}xfrm' % (NS_P, NS_A))
+        if grp_xfrm is not None:
+            off = grp_xfrm.find('{%s}off' % NS_A)
+            ext = grp_xfrm.find('{%s}ext' % NS_A)
+            if off is not None and ext is not None:
+                return (int(off.get('x', 0)), int(off.get('y', 0)),
+                        int(ext.get('cx', 0)), int(ext.get('cy', 0)))
+        return None
+
+    def _determine_stage(child):
+        """Determine which stage index (1-based) this child belongs to, or None."""
+        # Try spatial first
+        if stage_positions:
+            pos = _get_position(child)
+            if pos:
+                x, y, w, h = pos
+                idx = _spatial_stage_index(x, y, w, h, stage_positions, axis)
+                if idx is not None:
+                    return idx
+        # Fallback to name-based
+        name = _get_name(child)
+        return _extract_stage_index(name)
+
+    def _prune_recursive(parent):
+        to_remove = []
+        for child in list(parent):
+            tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+            if tag in ('sp', 'cxnSp', 'pic'):
+                stage_idx = _determine_stage(child)
+                if stage_idx is not None and stage_idx > target_stages:
+                    to_remove.append(child)
+            elif tag == 'grpSp':
+                _prune_recursive(child)
+                remaining = [c for c in child if c.tag.split('}')[-1] not in ('grpSpPr', 'nvGrpSpPr')]
+                if not remaining:
+                    to_remove.append(child)
+        for el in to_remove:
+            parent.remove(el)
+
+    _prune_recursive(group_el)
+
+
 def _extract_stage_index(name):
-    """Extract stage index from element name like 'Stage 2 Callout Text'."""
-    m = re.match(r'Stage\s+(\d+)', name, re.IGNORECASE)
+    """Extract stage index from element name like 'Stage 2 Callout Text' or 'Event 3 Icon'.
+    Legacy name-based fallback — prefer _spatial_stage_index when positions are available.
+    """
+    m = re.match(r'(?:Stage|Step|Phase|Level|Item|Event|Point|Card|Column|Row|Node|Slice|Bar|Metric|Option|Tab|Tier|Category|Quadrant|Section)\s+(\d+)', name, re.IGNORECASE)
     return int(m.group(1)) if m else None
 
 
-def _learn_callout_patterns(elements, source_stage_positions):
+def _spatial_stage_index(elem_x, elem_y, elem_w, elem_h,
+                         stage_positions, axis="vertical"):
+    """Assign element to nearest stage by spatial proximity (progression-axis distance).
+
+    Returns 1-based stage index, or None if no stages available.
+    """
+    if not stage_positions:
+        return None
+
+    if axis == "vertical":
+        elem_center = elem_y + elem_h / 2
+        distances = [abs(elem_center - s['center_y']) for s in stage_positions]
+    else:
+        elem_center = elem_x + elem_w / 2
+        distances = [abs(elem_center - s['center_x']) for s in stage_positions]
+
+    return distances.index(min(distances)) + 1  # 1-based
+
+
+def _learn_callout_patterns(elements, source_stage_positions, axis="vertical"):
     """Learn callout/connector positioning patterns from source elements.
 
-    For each per-stage element outside the funnel group, learns:
+    For VERTICAL layouts (funnel):
     - y_ratio: (element_y - stage_y) / stage_cy
     - x_gap: distance from funnel edge (positive = outside)
-    - side: 'right' or 'left'
-    - element_type: 'callout', 'small_conn', 'large_conn'
+    - side: 'right' or 'left' (alternating)
 
-    Groups by semantic pattern to identify distinct element types.
+    For HORIZONTAL layouts (timeline/chevron):
+    - x_ratio: (element_x - stage_x) / stage_cx (X position relative to stage)
+    - y_gap: distance above/below stage (positive = outside)
+    - side: 'above' or 'below' (alternating)
 
     Returns dict keyed by semantic_pattern with learned ratios.
     """
     if not source_stage_positions:
         return {}
 
-    # Get funnel center from first stage
-    funnel_center_x = source_stage_positions[0]['center_x']
-
     patterns = {}
+
+    if axis == "vertical":
+        center_ref = source_stage_positions[0]['center_x']
+    else:
+        center_ref = source_stage_positions[0]['center_y']
 
     for elem in elements:
         if elem.parent_id is not None:
@@ -130,67 +234,77 @@ def _learn_callout_patterns(elements, source_stage_positions):
         if not elem.is_repeatable:
             continue
 
-        stage_idx = _extract_stage_index(elem.semantic_name)
+        # Spatial assignment: find nearest stage by position
+        stage_idx = _spatial_stage_index(
+            elem.x, elem.y, elem.width, elem.height,
+            source_stage_positions, axis)
+        # Fallback to name-based extraction if spatial fails
+        if stage_idx is None:
+            stage_idx = _extract_stage_index(elem.semantic_name)
         if stage_idx is None or stage_idx < 1:
             continue
         if stage_idx > len(source_stage_positions):
             continue
 
         stage = source_stage_positions[stage_idx - 1]
-        elem_center_x = elem.x + elem.width / 2
-        is_right = elem_center_x > funnel_center_x
 
-        # Y positioning relative to stage
-        y_ratio = (elem.y - stage['y']) / stage['cy'] if stage['cy'] > 0 else 0
-
-        # X positioning relative to funnel edge
-        if is_right:
-            x_gap = elem.x - stage['right_x']
+        if axis == "vertical":
+            elem_center = elem.x + elem.width / 2
+            is_side_a = elem_center > center_ref  # right
+            y_ratio = (elem.y - stage['y']) / stage['cy'] if stage['cy'] > 0 else 0
+            if is_side_a:
+                gap = elem.x - stage['right_x']
+            else:
+                gap = stage['left_x'] - (elem.x + elem.width)
         else:
-            x_gap = stage['left_x'] - (elem.x + elem.width)
+            elem_center_y = elem.y + elem.height / 2
+            is_side_a = elem_center_y < center_ref  # above
+            x_ratio = (elem.x - stage['x']) / stage['cx'] if stage['cx'] > 0 else 0
+            if is_side_a:
+                gap = stage['top_y'] - (elem.y + elem.height)  # above
+            else:
+                gap = elem.y - stage['bottom_y']  # below
 
-        # Determine element type for grouping
+        # Group by semantic pattern
         pattern = elem.semantic_pattern or elem.semantic_name
-        # Normalize: "Stage {N} Callout Text" → "Callout Text"
-        clean_pattern = re.sub(r'^Stage\s+\{N\}\s+', '', pattern)
-        # Disambiguate elements that share the same pattern but differ in size
-        # (e.g., small circle connector vs large swoosh connector)
+        # Normalize: "Stage {N} ..." or "Event {N} ..." → clean name
+        clean_pattern = re.sub(r'^(?:Stage|Event|Step|Phase|Item)\s+\{N\}\s+', '', pattern)
         if clean_pattern in patterns and abs(elem.width - patterns[clean_pattern]['width']) > elem.width * 0.3:
             clean_pattern = f"{clean_pattern}_alt"
 
         if clean_pattern not in patterns:
             patterns[clean_pattern] = {
-                'y_ratios': [],
-                'x_gaps_right': [],
-                'x_gaps_left': [],
+                'pos_ratios': [],    # y_ratio (vertical) or x_ratio (horizontal)
+                'gaps_a': [],        # right (vertical) or above (horizontal)
+                'gaps_b': [],        # left (vertical) or below (horizontal)
                 'width': elem.width,
                 'height': elem.height,
-                'samples_right': [],
-                'samples_left': [],
+                'samples_a': [],
+                'samples_b': [],
             }
 
         p = patterns[clean_pattern]
-        p['y_ratios'].append(y_ratio)
-        if is_right:
-            p['x_gaps_right'].append(x_gap)
-            p['samples_right'].append(elem)
+        p['pos_ratios'].append(y_ratio if axis == "vertical" else x_ratio)
+        if is_side_a:
+            p['gaps_a'].append(gap)
+            p['samples_a'].append(elem)
         else:
-            p['x_gaps_left'].append(x_gap)
-            p['samples_left'].append(elem)
+            p['gaps_b'].append(gap)
+            p['samples_b'].append(elem)
 
     # Average the learned ratios
     result = {}
     for pat, data in patterns.items():
         result[pat] = {
-            'y_ratio': sum(data['y_ratios']) / len(data['y_ratios']),
-            'x_gap_right': (sum(data['x_gaps_right']) / len(data['x_gaps_right'])
-                            if data['x_gaps_right'] else 0),
-            'x_gap_left': (sum(data['x_gaps_left']) / len(data['x_gaps_left'])
-                           if data['x_gaps_left'] else 0),
+            'pos_ratio': sum(data['pos_ratios']) / len(data['pos_ratios']),
+            'gap_a': (sum(data['gaps_a']) / len(data['gaps_a'])
+                      if data['gaps_a'] else 0),
+            'gap_b': (sum(data['gaps_b']) / len(data['gaps_b'])
+                      if data['gaps_b'] else 0),
             'width': data['width'],
             'height': data['height'],
-            'template_right': data['samples_right'][0] if data['samples_right'] else None,
-            'template_left': data['samples_left'][0] if data['samples_left'] else None,
+            'template_a': data['samples_a'][0] if data['samples_a'] else None,
+            'template_b': data['samples_b'][0] if data['samples_b'] else None,
         }
 
     return result
@@ -198,26 +312,34 @@ def _learn_callout_patterns(elements, source_stage_positions):
 
 def _reposition_callout_elements(elements, source_stage_positions,
                                   target_stage_positions, target_count,
-                                  verbose=False):
+                                  axis="vertical", verbose=False):
     """Generate repositioned callout/connector elements for scaled variants.
 
-    Uses learned patterns from source elements and applies them to new stage
-    positions. Alternates left/right: odd stages on right, even on left.
+    For VERTICAL layouts: alternates left/right (odd=right, even=left).
+    For HORIZONTAL layouts: alternates above/below (odd=above, even=below).
 
     Returns list of XML elements to add to the slide.
     """
-    patterns = _learn_callout_patterns(elements, source_stage_positions)
+    patterns = _learn_callout_patterns(elements, source_stage_positions, axis)
 
     if not patterns:
         return []
 
     if verbose:
-        print(f"\n  Callout patterns learned ({len(patterns)}):")
-        for pat, data in patterns.items():
-            print(f"    {pat}: y_ratio={data['y_ratio']:.3f}, "
-                  f"x_gap_R={data['x_gap_right']:+,.0f}, "
-                  f"x_gap_L={data['x_gap_left']:+,.0f}, "
-                  f"size={data['width']:,}x{data['height']:,}")
+        if axis == "vertical":
+            print(f"\n  Callout patterns learned ({len(patterns)}):")
+            for pat, data in patterns.items():
+                print(f"    {pat}: y_ratio={data['pos_ratio']:.3f}, "
+                      f"x_gap_R={data['gap_a']:+,.0f}, "
+                      f"x_gap_L={data['gap_b']:+,.0f}, "
+                      f"size={data['width']:,}x{data['height']:,}")
+        else:
+            print(f"\n  Callout patterns learned ({len(patterns)}):")
+            for pat, data in patterns.items():
+                print(f"    {pat}: x_ratio={data['pos_ratio']:.3f}, "
+                      f"y_gap_above={data['gap_a']:+,.0f}, "
+                      f"y_gap_below={data['gap_b']:+,.0f}, "
+                      f"size={data['width']:,}x{data['height']:,}")
 
     output_elements = []
 
@@ -226,38 +348,39 @@ def _reposition_callout_elements(elements, source_stage_positions,
             break
 
         stage = target_stage_positions[stage_idx - 1]
-        is_right = (stage_idx % 2 == 1)  # Odd = right, even = left
+        is_side_a = (stage_idx % 2 == 1)  # Odd = right/above, even = left/below
 
         for pat, data in patterns.items():
-            # Pick the template element for this side
-            template_elem = data['template_right'] if is_right else data['template_left']
+            template_elem = data['template_a'] if is_side_a else data['template_b']
             if template_elem is None:
-                # Fall back to the other side's template
-                template_elem = data['template_left'] if is_right else data['template_right']
+                template_elem = data['template_b'] if is_side_a else data['template_a']
             if template_elem is None:
                 continue
 
-            # Compute new Y position
-            new_y = round(stage['y'] + data['y_ratio'] * stage['cy'])
-
-            # Compute new X position
-            if is_right:
-                new_x = round(stage['right_x'] + data['x_gap_right'])
+            if axis == "vertical":
+                # Y from ratio, X from gap
+                new_y = round(stage['y'] + data['pos_ratio'] * stage['cy'])
+                if is_side_a:  # right
+                    new_x = round(stage['right_x'] + data['gap_a'])
+                else:  # left
+                    new_x = round(stage['left_x'] - data['gap_b'] - data['width'])
             else:
-                new_x = round(stage['left_x'] - data['x_gap_left'] - data['width'])
+                # X from ratio, Y from gap
+                new_x = round(stage['x'] + data['pos_ratio'] * stage['cx'])
+                if is_side_a:  # above
+                    new_y = round(stage['top_y'] - data['gap_a'] - data['height'])
+                else:  # below
+                    new_y = round(stage['bottom_y'] + data['gap_b'])
 
-            # Clone the template XML and reposition
             try:
                 el_xml = etree.fromstring(template_elem.xml_blob)
                 _update_group_position(el_xml, new_x, new_y)
-
-                # Update the shape name to reflect the new stage
                 _update_shape_name_stage(el_xml, stage_idx)
-
                 output_elements.append(el_xml)
 
                 if verbose:
-                    print(f"    Stage {stage_idx} [{('R' if is_right else 'L')}] "
+                    side_label = ('R' if is_side_a else 'L') if axis == "vertical" else ('A' if is_side_a else 'B')
+                    print(f"    Stage {stage_idx} [{side_label}] "
                           f"{pat}: ({new_x:,}, {new_y:,})")
             except Exception as e:
                 if verbose:
@@ -328,12 +451,16 @@ def _update_group_position(el, new_x, new_y):
 
 
 def _update_shape_name_stage(el, stage_idx):
-    """Update stage number in shape name: 'Stage 2 ...' -> 'Stage N ...'."""
+    """Update stage number in shape name: 'Event 2 ...' -> 'Event N ...'."""
     for nv_tag in ['nvGrpSpPr', 'nvSpPr', 'nvCxnSpPr', 'nvPicPr']:
         nv = el.find('{%s}%s/{%s}cNvPr' % (NS['p'], nv_tag, NS['p']))
         if nv is not None:
             old_name = nv.get('name', '')
-            new_name = re.sub(r'Stage\s+\d+', f'Stage {stage_idx}', old_name)
+            new_name = re.sub(
+                r'(Stage|Step|Phase|Level|Item|Event|Point|Card|Column|Row|Node)\s+\d+',
+                lambda m: f'{m.group(1)} {stage_idx}',
+                old_name
+            )
             nv.set('name', new_name)
             return
 
@@ -431,20 +558,60 @@ def generate_from_db(template_name: str, target_stages: int,
     slide = prs.slides.add_slide(blank_layout)
     sp_tree = slide._element.find('{%s}cSld/{%s}spTree' % (NS['p'], NS['p']))
 
-    # Add the generated parent group to the slide
-    sp_tree.append(new_parent)
-
     # Load all elements from DB
     elements = db.get_elements(template.id)
     is_roundtrip = (target_stages == template.stage_count)
 
+    # --- Z-ORDER AWARE ASSEMBLY ---
+    # Separate elements into: before-parent (low z), and after-parent (high z).
+    # The parent group (Full Infographic) should sit right after non-structural,
+    # non-repeating elements and before callout/connector elements.
+
+    # Get top-level elements sorted by z_order.
+    # Exclude repeatable structural elements (stage groups live inside parent).
+    # Keep fixed structural elements like Group 34 (connector line groups).
+    top_elements = [e for e in elements
+                    if e.parent_id is None
+                    and not (e.element_category == 'structural' and e.is_repeatable)]
+    top_elements.sort(key=lambda e: (e.z_order or 0))
+
+    # Find the z-order split: elements before the first repeatable/callout element
+    # go before the parent group; the rest go after.
+    before_parent = []
+    after_parent = []
+    for elem in top_elements:
+        if not elem.is_repeatable and elem.element_category not in ('decorative', 'visual'):
+            before_parent.append(elem)
+        else:
+            after_parent.append(elem)
+
+    # Compute source stage positions for spatial assignment in pruning
+    source_stage_positions = _get_stage_slide_positions(
+        etree.fromstring(template.parent_group_xml), desc)
+
+    # 1. Add pre-parent elements (Subtitle, Title, Group 34, etc.)
+    for elem in before_parent:
+        try:
+            el_xml = etree.fromstring(elem.xml_blob)
+            if not is_roundtrip and elem.shape_type == 'group':
+                _prune_group_to_stages(el_xml, target_stages,
+                                       stage_positions=source_stage_positions,
+                                       axis=desc.axis)
+                if verbose:
+                    print(f"  Added auxiliary group: {elem.semantic_name}")
+            else:
+                if verbose:
+                    print(f"  Added element: {elem.semantic_name}")
+            sp_tree.append(el_xml)
+        except Exception as e:
+            print(f"  Warning: Could not add {elem.semantic_name}: {e}")
+
+    # 2. Add the generated parent group (Full Infographic) at correct z-position
+    sp_tree.append(new_parent)
+
+    # 3. Add post-parent elements (callouts, icons, descriptions)
     if is_roundtrip:
-        # For roundtrip, add all top-level non-structural elements as-is
-        for elem in elements:
-            if elem.parent_id is not None:
-                continue
-            if elem.element_category == 'structural':
-                continue
+        for elem in after_parent:
             try:
                 el_xml = etree.fromstring(elem.xml_blob)
                 sp_tree.append(el_xml)
@@ -453,26 +620,7 @@ def generate_from_db(template_name: str, target_stages: int,
             except Exception as e:
                 print(f"  Warning: Could not add {elem.semantic_name}: {e}")
     else:
-        # For scaled output: add fixed elements, reposition per-stage elements
-
-        # Add fixed (non-repeating) elements
-        for elem in elements:
-            if elem.parent_id is not None:
-                continue
-            if elem.element_category == 'structural':
-                continue
-            if elem.is_repeatable:
-                continue
-            try:
-                el_xml = etree.fromstring(elem.xml_blob)
-                sp_tree.append(el_xml)
-                if verbose:
-                    print(f"  Added fixed element: {elem.semantic_name}")
-            except Exception as e:
-                print(f"  Warning: Could not add {elem.semantic_name}: {e}")
-
-        # Reposition callouts and connectors for new stage positions
-        # Need source and target stage slide-space positions
+        # For scaled output: reposition per-stage callout elements
         source_stage_positions = _get_stage_slide_positions(
             etree.fromstring(template.parent_group_xml), desc)
         target_stage_positions = _get_stage_slide_positions(new_parent, desc)
@@ -480,7 +628,7 @@ def generate_from_db(template_name: str, target_stages: int,
         if source_stage_positions and target_stage_positions:
             callout_elements = _reposition_callout_elements(
                 elements, source_stage_positions, target_stage_positions,
-                target_stages, verbose=verbose)
+                target_stages, axis=desc.axis, verbose=verbose)
             for el_xml in callout_elements:
                 sp_tree.append(el_xml)
             if verbose and callout_elements:
