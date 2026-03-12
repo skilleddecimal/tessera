@@ -32,8 +32,10 @@ from layout_descriptor import (
     find_parent_group, find_repeating_structure, detect_unit_tag
 )
 from repeat_family_detector import (
-    detect_families, compute_family_target_count, scale_companion_family
+    detect_families, compute_family_target_count, scale_companion_family,
+    extract_stage_positions
 )
+from radial_engine import find_radial_infographic, generate_radial
 
 # OOXML namespaces
 NS = {
@@ -41,6 +43,27 @@ NS = {
     'p': 'http://schemas.openxmlformats.org/presentationml/2006/main',
     'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 }
+
+
+def _extract_one_pos(el):
+    """Extract position {x, y, cx, cy, midx, midy} from a single element."""
+    A = NS['a']
+    P = NS['p']
+    for tag_prefix in ('{%s}grpSpPr' % P, '{%s}spPr' % P, '{%s}spPr' % A):
+        xfrm = el.find('%s/{%s}xfrm' % (tag_prefix, A))
+        if xfrm is not None:
+            off = xfrm.find('{%s}off' % A)
+            ext = xfrm.find('{%s}ext' % A)
+            if off is not None and ext is not None:
+                x = int(off.get('x', 0))
+                y = int(off.get('y', 0))
+                cx = int(ext.get('cx', 0))
+                cy = int(ext.get('cy', 0))
+                return {
+                    'x': x, 'y': y, 'cx': cx, 'cy': cy,
+                    'midx': x + cx // 2, 'midy': y + cy // 2,
+                }
+    return None
 
 
 class AutoScaler:
@@ -563,21 +586,67 @@ class AutoScaler:
             verbose=self.verbose,
         )
 
+        # --- Extract stage positions for companion anchoring ---
+        # Use the actual source units (the elements that were learned/generated),
+        # not all wrapper children (which may include icons, labels, etc.)
+        source_stage_pos = [
+            _extract_one_pos(u) for u in source_units
+        ]
+        source_stage_pos = [p for p in source_stage_pos if p is not None]
+
+        # Extract generated unit positions from new_parent
+        gen_tag = '{%s}%s' % (NS['p'], desc.unit_tag) if desc.unit_tag else None
+        target_stage_pos = []
+        if new_parent is not None and gen_tag:
+            for child in new_parent:
+                if child.tag == gen_tag:
+                    p = _extract_one_pos(child)
+                    if p:
+                        target_stage_pos.append(p)
+
+        if self.verbose and source_stage_pos:
+            print(f"\n  Stage positions: {len(source_stage_pos)} source -> "
+                  f"{len(target_stage_pos)} target")
+
+        # --- Radial infographic detection and generation ---
+        # Circular infographics use custom Bezier freeform geometry arranged
+        # in a ring. Detect BEFORE companion families so radial elements can
+        # be excluded from companion processing.
+        radial_result = find_radial_infographic(sp_tree, verbose=self.verbose)
+        radial_container = None
+        radial_source_els = []
+        radial_generated_els = []
+
+        if radial_result is not None:
+            radial_layout, radial_container = radial_result
+            pattern_label = getattr(radial_layout, 'pattern', 'B')
+            if self.verbose:
+                print(f"\n  Radial infographic detected: {radial_layout.n_sectors} sectors, "
+                      f"pattern {pattern_label}, "
+                      f"{'in group' if radial_layout.is_group else 'top-level'}")
+            radial_source_els = [s.element for s in radial_layout.shapes]
+            # For Pattern A, also include step groups as source elements
+            if pattern_label == 'A':
+                radial_source_els.extend(radial_layout.step_groups)
+            # Generate transformed radial shapes for target count
+            radial_generated_els = generate_radial(
+                radial_layout, target_count, verbose=self.verbose
+            )
+
         # --- Multi-family detection and scaling ---
-        # Detect all repeat families (companions to the primary family)
-        family_analysis = detect_families(sp_tree, verbose=self.verbose)
+        # Detect all repeat families (companions to the primary family).
+        # Pass the layout descriptor's unit count as override_n so the
+        # family detector classifies relationships correctly (e.g., a family
+        # of 2 in a 4-stage template is N/2, not 1:1).
+        source_n = len(desc.units)
+        family_analysis = detect_families(
+            sp_tree, verbose=self.verbose, override_n=source_n
+        )
 
         # Build companion replacement list (checked via `is` identity, not id())
         companion_replacements = []  # list of {first, rest, generated, inserted}
 
         if family_analysis.consensus_n > 0 and len(family_analysis.families) > 1:
-            # Identify primary family elements (handled by main generate())
-            primary_el_ids = set()
-            for fam in family_analysis.families:
-                if fam.is_primary:
-                    for el in fam.elements:
-                        primary_el_ids.add(id(el))
-
             # Build list of elements that belong to the primary structure
             # (handled by find_repeating_structure + learn/generate).
             # IMPORTANT: Use `is` identity checks, NOT id() — lxml proxy
@@ -591,9 +660,6 @@ class AutoScaler:
             # Scale each companion family
             for fam in family_analysis.families:
                 # Skip families whose elements are inside the primary structure
-                # (handled by find_repeating_structure + learn/generate).
-                # NOTE: Don't use fam.is_primary — that's the family detector's
-                # notion of "primary" (largest area), not the layout engine's.
                 overlaps_primary = any(
                     any(el is prim for prim in primary_structure_els)
                     for el in fam.elements
@@ -605,13 +671,35 @@ class AutoScaler:
                               f"overlaps primary structure")
                     continue
 
+                # Skip families whose elements are part of the radial infographic
+                # (these are handled by the radial engine, not companion scaling).
+                # Check both the individual freeform shapes AND the container group.
+                overlaps_radial = False
+                if radial_source_els or radial_container is not None:
+                    for el in fam.elements:
+                        if any(el is rad for rad in radial_source_els):
+                            overlaps_radial = True
+                            break
+                        if radial_container is not None and el is radial_container:
+                            overlaps_radial = True
+                            break
+                if overlaps_radial:
+                    if self.verbose:
+                        print(f"  Skipping family {fam.family_id} "
+                              f"({fam.signature.tag} x{fam.count}): "
+                              f"part of radial infographic")
+                    continue
+
                 fam_target = compute_family_target_count(fam, target_count)
                 if self.verbose:
                     print(f"  Companion family: {fam.signature.tag} x{fam.count} "
                           f"({fam.relationship}) -> {fam_target}")
 
                 generated = scale_companion_family(
-                    fam, fam_target, verbose=self.verbose
+                    fam, fam_target,
+                    source_stage_pos=source_stage_pos,
+                    target_stage_pos=target_stage_pos,
+                    verbose=self.verbose,
                 )
 
                 # Store replacement: first element gets the generated set,
@@ -637,6 +725,10 @@ class AutoScaler:
         out_slide = output_prs.slides.add_slide(blank_layout)
         out_sp_tree = out_slide.shapes._spTree
 
+        # Copy slide relationships (images, embedded objects) from source
+        source_slide_obj = self.prs.slides[slide_index]
+        self._copy_slide_rels(source_slide_obj, out_slide)
+
         # Helper: check if element is a companion family member (using `is`)
         def _check_companion(el):
             """Returns ('first', replacement) or ('skip',) or None."""
@@ -646,6 +738,127 @@ class AutoScaler:
                 if any(el is r for r in rep['rest']):
                     return 'skip', rep
             return None
+
+        def _recompute_group_bounds(grp_el):
+            """Recompute a group's chOff/chExt and off/ext to encompass all sp children."""
+            A = NS['a']
+            P = NS['p']
+            min_x, min_y = float('inf'), float('inf')
+            max_x, max_y = float('-inf'), float('-inf')
+            found = False
+            for c in grp_el:
+                ctag = c.tag.split('}')[-1] if '}' in c.tag else c.tag
+                if ctag != 'sp':
+                    continue
+                for prefix in ('{%s}spPr' % P, '{%s}spPr' % A):
+                    xfrm = c.find('%s/{%s}xfrm' % (prefix, A))
+                    if xfrm is not None:
+                        off = xfrm.find('{%s}off' % A)
+                        ext = xfrm.find('{%s}ext' % A)
+                        if off is not None and ext is not None:
+                            cx = int(off.get('x', 0))
+                            cy = int(off.get('y', 0))
+                            cw = int(ext.get('cx', 0))
+                            ch = int(ext.get('cy', 0))
+                            min_x = min(min_x, cx)
+                            min_y = min(min_y, cy)
+                            max_x = max(max_x, cx + cw)
+                            max_y = max(max_y, cy + ch)
+                            found = True
+                        break
+            if not found:
+                return
+            child_w = max_x - min_x
+            child_h = max_y - min_y
+            # Update grpSpPr xfrm
+            grpSpPr = grp_el.find('{%s}grpSpPr' % P)
+            if grpSpPr is None:
+                return
+            xfrm = grpSpPr.find('{%s}xfrm' % A)
+            if xfrm is None:
+                return
+            ch_off = xfrm.find('{%s}chOff' % A)
+            ch_ext = xfrm.find('{%s}chExt' % A)
+            off_el = xfrm.find('{%s}off' % A)
+            ext_el = xfrm.find('{%s}ext' % A)
+            if all(e is not None for e in [ch_off, ch_ext, off_el, ext_el]):
+                # Get original off/chOff relationship to preserve scaling
+                old_ch_off_x = int(ch_off.get('x', 0))
+                old_ch_off_y = int(ch_off.get('y', 0))
+                old_ch_ext_cx = int(ch_ext.get('cx', 1))
+                old_ch_ext_cy = int(ch_ext.get('cy', 1))
+                old_off_x = int(off_el.get('x', 0))
+                old_off_y = int(off_el.get('y', 0))
+                old_ext_cx = int(ext_el.get('cx', 1))
+                old_ext_cy = int(ext_el.get('cy', 1))
+                # Compute scale factor between child and outer space
+                sx = old_ext_cx / old_ch_ext_cx if old_ch_ext_cx else 1.0
+                sy = old_ext_cy / old_ch_ext_cy if old_ch_ext_cy else 1.0
+                # Update child offset/extent
+                ch_off.set('x', str(min_x))
+                ch_off.set('y', str(min_y))
+                ch_ext.set('cx', str(child_w))
+                ch_ext.set('cy', str(child_h))
+                # Update outer offset/extent proportionally
+                new_ext_cx = int(child_w * sx)
+                new_ext_cy = int(child_h * sy)
+                # Shift outer position to keep the center stable
+                old_center_x = old_off_x + old_ext_cx // 2
+                old_center_y = old_off_y + old_ext_cy // 2
+                off_el.set('x', str(old_center_x - new_ext_cx // 2))
+                off_el.set('y', str(old_center_y - new_ext_cy // 2))
+                ext_el.set('cx', str(new_ext_cx))
+                ext_el.set('cy', str(new_ext_cy))
+
+        # Helper: check if element is part of the radial infographic
+        radial_inserted = False
+
+        def _check_radial(el):
+            """If el is a radial element, insert generated radial shapes. Returns True if handled."""
+            nonlocal radial_inserted
+            if radial_container is None:
+                return False
+
+            if radial_layout.is_group and el is radial_container:
+                if not radial_inserted:
+                    radial_inserted = True
+                    if radial_generated_els:
+                        # Pattern A: generated elements are step grpSp — wrap in container
+                        # Pattern B: generated elements are sp — wrap in container
+                        is_pattern_a = getattr(radial_layout, 'pattern', 'B') == 'A'
+
+                        # Build a new group with the same wrapper as the original
+                        new_grp = deepcopy(radial_container)
+                        # Remove content children (sp AND grpSp) but keep nvGrpSpPr/grpSpPr
+                        to_remove = [c for c in new_grp
+                                     if (c.tag.split('}')[-1] if '}' in c.tag else c.tag)
+                                     in ('sp', 'grpSp', 'pic', 'cxnSp')]
+                        for c in to_remove:
+                            new_grp.remove(c)
+                        # Add the generated shapes/groups
+                        for gen_el in radial_generated_els:
+                            new_grp.append(gen_el)
+                        # Recompute group bounds to encompass all children
+                        _recompute_group_bounds(new_grp)
+                        out_sp_tree.append(new_grp)
+                    else:
+                        out_sp_tree.append(deepcopy(radial_container))
+                return True
+
+            if not radial_layout.is_group:
+                # Top-level radial shapes
+                if any(el is src for src in radial_source_els):
+                    if not radial_inserted:
+                        radial_inserted = True
+                        if radial_generated_els:
+                            for gen_el in radial_generated_els:
+                                out_sp_tree.append(gen_el)
+                        else:
+                            for src in radial_source_els:
+                                out_sp_tree.append(deepcopy(src))
+                    return True
+
+            return False
 
         if is_virtual:
             # Virtual wrapper: extract generated units and insert them
@@ -660,6 +873,10 @@ class AutoScaler:
             for top_el in sp_tree:
                 tag = top_el.tag.split('}')[-1] if '}' in top_el.tag else top_el.tag
                 if tag in ('nvGrpSpPr', 'grpSpPr'):
+                    continue
+
+                # Check if this is a radial infographic element
+                if _check_radial(top_el):
                     continue
 
                 # Check if this is a companion family element
@@ -690,6 +907,10 @@ class AutoScaler:
             for top_el in sp_tree:
                 tag = top_el.tag.split('}')[-1] if '}' in top_el.tag else top_el.tag
                 if tag in ('nvGrpSpPr', 'grpSpPr'):
+                    continue
+
+                # Check if this is a radial infographic element
+                if _check_radial(top_el):
                     continue
 
                 # Check if this is a companion family element
@@ -804,6 +1025,55 @@ class AutoScaler:
             used_id += 1
 
             target_sp_tree.append(shape_xml)
+
+    @staticmethod
+    def _copy_slide_rels(src_slide, dst_slide):
+        """Copy all relationships (images, etc.) from source slide to destination.
+
+        When we deepcopy XML elements that contain r:embed references (images,
+        embedded objects), the relationship parts must also be copied to the
+        destination slide, otherwise PowerPoint reports a content error.
+
+        IMPORTANT: We inject relationships directly into the internal _rels dict
+        with the EXACT same rIds as the source, because deepcopied XML elements
+        have hardcoded rId references (r:embed="rId3") that must match.
+        python-pptx's relate_to() auto-generates new rIds which would mismatch.
+        """
+        from pptx.opc.package import _Relationship
+        from pptx.opc.constants import RELATIONSHIP_TARGET_MODE as RTM
+
+        src_part = src_slide.part
+        dst_part = dst_slide.part
+
+        # Access the internal _rels dict (lazyproperty-cached dict)
+        dst_rels_dict = dst_part._rels._rels
+
+        for rel in src_part.rels.values():
+            # Skip the slideLayout relationship (already set up by python-pptx)
+            if 'slideLayout' in rel.reltype:
+                continue
+            # Skip if this rId already exists in destination
+            if rel.rId in dst_rels_dict:
+                continue
+            try:
+                if rel.is_external:
+                    # External relationship (hyperlink, etc.)
+                    target = rel.target_ref
+                    target_mode = RTM.EXTERNAL
+                else:
+                    # Internal relationship (image, SVG, etc.)
+                    target = rel.target_part
+                    target_mode = RTM.INTERNAL
+                # Inject with the EXACT same rId to match deepcopied XML refs
+                dst_rels_dict[rel.rId] = _Relationship(
+                    dst_part._partname.baseURI,
+                    rel.rId,
+                    rel.reltype,
+                    target_mode,
+                    target,
+                )
+            except Exception:
+                pass
 
     @staticmethod
     def _copy_theme(src_prs, dst_prs):

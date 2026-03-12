@@ -126,6 +126,18 @@ class ShapeElement:
     font_size: int
     font_color: str
 
+    # Rich text properties
+    text_runs: str  # JSON array of {text, font_name, font_size, font_color, bold, italic, underline}
+    paragraph_count: int
+    line_spacing: float  # in points (0 = default)
+    space_before: float  # paragraph spacing before, in points
+    space_after: float   # paragraph spacing after, in points
+    text_inset: str  # JSON: {left, top, right, bottom} in EMU
+    text_wrap: str  # "wrap", "none", "square"
+    auto_fit: str  # "normal", "shrink", "none"
+    max_chars: int  # estimated from box size + font size
+    content_hint: str  # "title", "subtitle", "heading", "body", "label", "date", "number", "description"
+
     # Hierarchy
     parent_id: Optional[str]
     z_order: int
@@ -267,6 +279,18 @@ class TemplateDB:
                 font_size INTEGER,
                 font_color TEXT,
 
+                -- Rich text properties
+                text_runs JSON,
+                paragraph_count INTEGER DEFAULT 0,
+                line_spacing REAL DEFAULT 0,
+                space_before REAL DEFAULT 0,
+                space_after REAL DEFAULT 0,
+                text_inset JSON,
+                text_wrap TEXT DEFAULT 'wrap',
+                auto_fit TEXT DEFAULT 'normal',
+                max_chars INTEGER DEFAULT 0,
+                content_hint TEXT DEFAULT '',
+
                 -- Hierarchy
                 parent_id TEXT REFERENCES shape_elements(id),
                 z_order INTEGER,
@@ -302,8 +326,29 @@ class TemplateDB:
             ON templates(template_type)
         """)
 
+        self._alter_table_if_needed(conn)
         conn.commit()
         conn.close()
+
+    def _alter_table_if_needed(self, conn):
+        """Add new columns to existing databases."""
+        cursor = conn.cursor()
+        existing = {row[1] for row in cursor.execute("PRAGMA table_info(shape_elements)").fetchall()}
+        new_cols = [
+            ("text_runs", "JSON"),
+            ("paragraph_count", "INTEGER DEFAULT 0"),
+            ("line_spacing", "REAL DEFAULT 0"),
+            ("space_before", "REAL DEFAULT 0"),
+            ("space_after", "REAL DEFAULT 0"),
+            ("text_inset", "JSON"),
+            ("text_wrap", "TEXT DEFAULT 'wrap'"),
+            ("auto_fit", "TEXT DEFAULT 'normal'"),
+            ("max_chars", "INTEGER DEFAULT 0"),
+            ("content_hint", "TEXT DEFAULT ''"),
+        ]
+        for col_name, col_type in new_cols:
+            if col_name not in existing:
+                cursor.execute(f"ALTER TABLE shape_elements ADD COLUMN {col_name} {col_type}")
 
     # -------------------------------------------------------------------------
     # Template Operations
@@ -463,6 +508,22 @@ class TemplateDB:
 
         return [self.get_template(row['id']) for row in rows]
 
+    def delete_template(self, template_id: str) -> bool:
+        """Delete a template and all its associated data."""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        try:
+            cursor.execute("DELETE FROM element_relationships WHERE template_id = ?",
+                           (template_id,))
+            cursor.execute("DELETE FROM shape_elements WHERE template_id = ?",
+                           (template_id,))
+            cursor.execute("DELETE FROM templates WHERE id = ?", (template_id,))
+            deleted = cursor.rowcount > 0
+            conn.commit()
+            return deleted
+        finally:
+            conn.close()
+
     # -------------------------------------------------------------------------
     # Shape Element Operations
     # -------------------------------------------------------------------------
@@ -487,8 +548,11 @@ class TemplateDB:
                 shape_type, xml_blob, path_data,
                 has_text, placeholder_text, text_anchor, text_valign,
                 font_name, font_size, font_color,
+                text_runs, paragraph_count, line_spacing,
+                space_before, space_after, text_inset,
+                text_wrap, auto_fit, max_chars, content_hint,
                 parent_id, z_order, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             element.id, element.template_id,
             element.semantic_name, element.semantic_pattern,
@@ -503,6 +567,9 @@ class TemplateDB:
             element.shape_type, element.xml_blob, element.path_data,
             element.has_text, element.placeholder_text, element.text_anchor, element.text_valign,
             element.font_name, element.font_size, element.font_color,
+            element.text_runs, element.paragraph_count, element.line_spacing,
+            element.space_before, element.space_after, element.text_inset,
+            element.text_wrap, element.auto_fit, element.max_chars, element.content_hint,
             element.parent_id, element.z_order, element.created_at or now
         ))
 
@@ -563,6 +630,16 @@ class TemplateDB:
                 font_name=row['font_name'] or '',
                 font_size=row['font_size'] or 0,
                 font_color=row['font_color'] or '',
+                text_runs=row['text_runs'] or '[]',
+                paragraph_count=row['paragraph_count'] or 0,
+                line_spacing=row['line_spacing'] or 0.0,
+                space_before=row['space_before'] or 0.0,
+                space_after=row['space_after'] or 0.0,
+                text_inset=row['text_inset'] or '{}',
+                text_wrap=row['text_wrap'] or 'wrap',
+                auto_fit=row['auto_fit'] or 'normal',
+                max_chars=row['max_chars'] or 0,
+                content_hint=row['content_hint'] or '',
                 parent_id=row['parent_id'],
                 z_order=row['z_order'] or 0,
                 created_at=row['created_at']

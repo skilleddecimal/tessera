@@ -432,37 +432,85 @@ def _count_children(el, unit_tag: str) -> int:
     return 0
 
 
-def find_parent_group(sp_tree) -> Optional[etree._Element]:
+def find_parent_group(sp_tree, max_depth: int = 10) -> Optional[etree._Element]:
     """Find the parent group containing repeating units (nested sub-groups or similar shapes).
 
-    Prefers the group with the MOST sub-groups to correctly identify the main
-    infographic container (e.g., "Full Infographic" with 8 event shapes) over
-    auxiliary groups with fewer sub-groups.
+    Searches recursively up to max_depth levels. Prefers the group with the
+    MOST sub-groups to correctly identify the main infographic container.
+    At each level, checks both Strategy 1 (sub-groups) and Strategy 2
+    (similar sp children) before descending deeper.
     """
-    # Strategy 1: Find the group with the most nested sub-groups (>= 2)
-    best_grp = None
-    best_count = 0
-    for top_el in sp_tree:
-        tag = top_el.tag.split('}')[-1] if '}' in top_el.tag else top_el.tag
-        if tag != 'grpSp':
-            continue
-        sub_groups = top_el.findall('{%s}grpSp' % NS['p'])
-        if sub_groups and len(sub_groups) >= 2 and len(sub_groups) > best_count:
-            best_grp = top_el
-            best_count = len(sub_groups)
-    if best_grp is not None:
-        return best_grp
+    P, A = NS['p'], NS['a']
 
-    # Strategy 2: Look for a group with multiple similar direct sp children
-    for top_el in sp_tree:
-        tag = top_el.tag.split('}')[-1] if '}' in top_el.tag else top_el.tag
-        if tag != 'grpSp':
-            continue
-        direct_sps = top_el.findall('{%s}sp' % NS['p'])
-        if len(direct_sps) >= 3:
-            return top_el
+    def _grp_name(el):
+        """Get the name of a group or shape element."""
+        for nv_tag in ('nvGrpSpPr', 'nvSpPr'):
+            nvp = el.find('{%s}%s/{%s}cNvPr' % (P, nv_tag, P))
+            if nvp is not None:
+                return nvp.get('name', '')
+        return ''
 
-    return None
+    def _check_level(container, depth):
+        """Check groups at this level, then recurse into children."""
+        if depth > max_depth:
+            return None
+
+        grp_children = []
+        for el in container:
+            tag = el.tag.split('}')[-1] if '}' in el.tag else el.tag
+            if tag == 'grpSp':
+                grp_children.append(el)
+
+        # Strategy 1: Find group with the most nested sub-groups (>= 2)
+        best_grp = None
+        best_count = 0
+        for grp_el in grp_children:
+            sub_groups = grp_el.findall('{%s}grpSp' % P)
+            if sub_groups and len(sub_groups) >= 2 and len(sub_groups) > best_count:
+                best_grp = grp_el
+                best_count = len(sub_groups)
+        if best_grp is not None:
+            return best_grp
+
+        # Strategy 2: Group with multiple similar direct sp children
+        for grp_el in grp_children:
+            direct_sps = grp_el.findall('{%s}sp' % P)
+            if len(direct_sps) >= 3:
+                n_custom = sum(1 for sp in direct_sps
+                               if sp.find('.//{%s}custGeom' % A) is not None)
+                # Skip purely decorative freeform groups (no preset shapes at all)
+                # BUT allow groups where custGeom shapes are stage shapes
+                # (annotated with "Stage" or "Shape" in name, or named "Infographic")
+                if n_custom > len(direct_sps) * 0.5:
+                    # Check if this is an annotated infographic container
+                    grp_name = _grp_name(grp_el).lower()
+                    if 'infographic' not in grp_name:
+                        # Check if children have stage-like names
+                        stage_names = sum(1 for sp in direct_sps
+                                          if 'stage' in _grp_name(sp).lower()
+                                          or 'shape' in _grp_name(sp).lower())
+                        if stage_names < 2:
+                            continue
+                direct_grps = grp_el.findall('{%s}grpSp' % P)
+                if direct_grps:
+                    # Allow mixed groups if they are annotated infographic containers
+                    # or have multiple stage-named children (icons are just companions)
+                    grp_name = _grp_name(grp_el).lower()
+                    stage_sps = sum(1 for sp in direct_sps
+                                    if 'stage' in _grp_name(sp).lower())
+                    if 'infographic' not in grp_name and stage_sps < 2:
+                        continue
+                return grp_el
+
+        # Recurse into each group child
+        for grp_el in grp_children:
+            result = _check_level(grp_el, depth + 1)
+            if result is not None:
+                return result
+
+        return None
+
+    return _check_level(sp_tree, 0)
 
 
 def _are_similar_groups(groups) -> bool:
@@ -476,6 +524,37 @@ def _are_similar_groups(groups) -> bool:
         signatures.append((n_grp, n_sp))
     # All must share the same signature
     return len(set(signatures)) == 1
+
+
+def _wrap_sp_as_group(sp_el, xf_dict):
+    """Wrap a standalone sp element in a synthetic grpSp with matching transform.
+
+    This allows card-like sp elements (e.g., roundRect backgrounds) to be
+    included in the virtual wrapper alongside proper grpSp card groups.
+    """
+    P, A = NS['p'], NS['a']
+    grp = etree.Element('{%s}grpSp' % P)
+
+    nv = etree.SubElement(grp, '{%s}nvGrpSpPr' % P)
+    cnv = etree.SubElement(nv, '{%s}cNvPr' % P)
+    cnv.set('id', '99998')
+    cnv.set('name', '_SynthCardGroup')
+    etree.SubElement(nv, '{%s}cNvGrpSpPr' % P)
+    etree.SubElement(nv, '{%s}nvPr' % P)
+
+    grp_sp_pr = etree.SubElement(grp, '{%s}grpSpPr' % P)
+    xfrm = etree.SubElement(grp_sp_pr, '{%s}xfrm' % A)
+    off = etree.SubElement(xfrm, '{%s}off' % A)
+    off.set('x', str(xf_dict['x'])); off.set('y', str(xf_dict['y']))
+    ext = etree.SubElement(xfrm, '{%s}ext' % A)
+    ext.set('cx', str(xf_dict['cx'])); ext.set('cy', str(xf_dict['cy']))
+    ch_off = etree.SubElement(xfrm, '{%s}chOff' % A)
+    ch_off.set('x', str(xf_dict['x'])); ch_off.set('y', str(xf_dict['y']))
+    ch_ext = etree.SubElement(xfrm, '{%s}chExt' % A)
+    ch_ext.set('cx', str(xf_dict['cx'])); ch_ext.set('cy', str(xf_dict['cy']))
+
+    grp.append(deepcopy(sp_el))
+    return grp
 
 
 def _make_virtual_wrapper(stage_groups):
@@ -580,10 +659,79 @@ def find_repeating_structure(sp_tree):
     # Strategy 3: Virtual wrapper for top-level sibling groups.
     # Only fires when no real wrapper group exists.
     if sig_map:
-        best_cluster = max(sig_map.values(), key=len)
-        if len(best_cluster) >= 2:
+        # Among clusters with ≥2 members, prefer the one whose groups are
+        # LARGEST by area. Card groups (stages) are typically much bigger
+        # than icon groups or decorative sub-elements.
+        candidate_clusters = [c for c in sig_map.values() if len(c) >= 2]
+        if candidate_clusters:
+            def _cluster_avg_area(cluster):
+                areas = []
+                for g in cluster:
+                    gxf = _read_xfrm(g, "grpSp")
+                    if gxf:
+                        areas.append(gxf['cx'] * gxf['cy'])
+                return sum(areas) / len(areas) if areas else 0
+
+            best_cluster = max(candidate_clusters, key=_cluster_avg_area)
+
+            # Expand cluster: include any other top-level elements with matching
+            # SIZE even if their internal structure or tag differs.
+            # Card groups in the same infographic typically share the same
+            # bounding box size even when internal layout varies. Some cards
+            # are standalone sp (roundRect backgrounds) rather than grpSp.
+            wrapped_sp_originals = []
+            ref_xf = _read_xfrm(best_cluster[0], "grpSp")
+            if ref_xf:
+                ref_cx, ref_cy = ref_xf['cx'], ref_xf['cy']
+                size_tol = 0.05  # 5% tolerance
+                cluster_set = set(id(g) for g in best_cluster)
+
+                # Check other grpSp elements
+                for g in top_groups:
+                    if id(g) in cluster_set:
+                        continue
+                    gxf = _read_xfrm(g, "grpSp")
+                    if gxf is None:
+                        continue
+                    cx_ratio = abs(gxf['cx'] - ref_cx) / max(ref_cx, 1)
+                    cy_ratio = abs(gxf['cy'] - ref_cy) / max(ref_cy, 1)
+                    if cx_ratio < size_tol and cy_ratio < size_tol:
+                        best_cluster.append(g)
+                        cluster_set.add(id(g))
+
+                # Also check top-level sp elements with matching size.
+                # Some templates have card backgrounds as standalone sp (roundRect)
+                # alongside grouped cards. Wrap them in synthetic grpSp so the
+                # virtual wrapper has uniform children.
+                # Track the original sp elements so auto_scaler can skip them
+                # in the output loop (the synthetic grpSp won't match via `is`).
+                wrapped_sp_originals = []
+                for el in sp_tree:
+                    tag = el.tag.split('}')[-1] if '}' in el.tag else el.tag
+                    if tag != 'sp' or id(el) in cluster_set:
+                        continue
+                    sxf = _read_xfrm(el, "sp")
+                    if sxf is None:
+                        continue
+                    cx_ratio = abs(sxf['cx'] - ref_cx) / max(ref_cx, 1)
+                    cy_ratio = abs(sxf['cy'] - ref_cy) / max(ref_cy, 1)
+                    if cx_ratio < size_tol and cy_ratio < size_tol:
+                        # Wrap sp in a synthetic grpSp with matching transform
+                        synth = _wrap_sp_as_group(el, sxf)
+                        best_cluster.append(synth)
+                        cluster_set.add(id(synth))
+                        wrapped_sp_originals.append(el)
+
+            # original_elements must contain elements from the actual sp_tree
+            # so auto_scaler's `is` identity check works. This includes:
+            # - Real grpSp elements (from sig_map and grpSp expansion)
+            # - Original sp elements that were wrapped in synthetic grpSp
+            # Exclude synthetic grpSp (not in sp_tree).
+            sp_tree_originals = [g for g in best_cluster
+                                 if any(g is tg for tg in top_groups)]
+            sp_tree_originals.extend(wrapped_sp_originals)
             wrapper = _make_virtual_wrapper(best_cluster)
-            return wrapper, True, best_cluster
+            return wrapper, True, sp_tree_originals
 
     return None, False, []
 
@@ -688,6 +836,25 @@ def _detect_grid(units: List[UnitInfo], tolerance_emu: int = 300000) -> Tuple[bo
     # Make sure it's genuinely 2D, not just a slightly-misaligned row/column
     # Each column should have at least 1 unit, each row at least 1 unit
     if any(len(b) == 0 for b in col_buckets) or any(len(b) == 0 for b in row_buckets):
+        return False, 0, 0, [], []
+
+    # Check for tapering/centering: if center-X positions cluster into fewer
+    # columns than left-edge X positions, this is a centered linear layout
+    # (e.g., funnel stages with decreasing widths), NOT a grid.
+    center_xs = sorted(u.x + u.cx // 2 for u in units)
+    center_col_buckets = []
+    for cx in center_xs:
+        placed = False
+        for bucket in center_col_buckets:
+            if abs(cx - bucket[0]) <= tolerance_emu:
+                bucket.append(cx)
+                placed = True
+                break
+        if not placed:
+            center_col_buckets.append([cx])
+    if len(center_col_buckets) < n_cols:
+        # Elements are center-aligned but have varying widths (tapering).
+        # Not a true grid — it's a centered linear layout.
         return False, 0, 0, [], []
 
     # Representative positions (average of each bucket)
@@ -1108,6 +1275,33 @@ def _compute_opaque_geometry(desc: LayoutDescriptor, target_count: int) -> List[
     else:
         for j in range(target_count - M):
             targets.append(targets[0].copy())
+
+    # Bounds clamping: ensure all stages fit within the slide.
+    # Slide dimensions: 12192000 x 6858000 EMU (standard 13.33" x 7.5").
+    SLIDE_W, SLIDE_H = 12192000, 6858000
+    max_right = max(t["x"] + t["cx"] for t in targets)
+    max_bottom = max(t["y"] + t["cy"] for t in targets)
+    min_left = min(t["x"] for t in targets)
+    min_top = min(t["y"] for t in targets)
+
+    # Compute required compression if any stage overflows
+    need_compress = False
+    x_scale = y_scale = 1.0
+    if max_right > SLIDE_W and max_right > 0:
+        x_scale = (SLIDE_W - min_left) / (max_right - min_left)
+        need_compress = True
+    if max_bottom > SLIDE_H and max_bottom > 0:
+        y_scale = (SLIDE_H - min_top) / (max_bottom - min_top)
+        need_compress = True
+
+    if need_compress:
+        for t in targets:
+            if x_scale < 1.0:
+                t["x"] = round(min_left + (t["x"] - min_left) * x_scale)
+                t["cx"] = max(1, round(t["cx"] * x_scale))
+            if y_scale < 1.0:
+                t["y"] = round(min_top + (t["y"] - min_top) * y_scale)
+                t["cy"] = max(1, round(t["cy"] * y_scale))
 
     return targets
 

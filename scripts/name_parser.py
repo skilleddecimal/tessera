@@ -57,14 +57,16 @@ def classify_category(element_type: Optional[str], modifier: Optional[str]) -> s
     """Classify element into category based on type and modifier."""
     if modifier == 'Decorative':
         return 'decorative'
-    if element_type in {'Shape', 'Body', 'Container', 'Card', 'Panel', 'Frame'}:
+    if element_type in {'Shape', 'Body', 'Container', 'Card', 'Panel', 'Frame',
+                        'Group', 'Connector', 'Bracket', 'Divider'}:
         return 'structural'
-    if element_type in {'Icon', 'Avatar', 'Thumbnail', 'Photo', 'Screenshot', 'Logo'}:
+    if element_type in {'Icon', 'Avatar', 'Thumbnail', 'Photo', 'Screenshot',
+                        'Logo', 'Image'}:
         return 'visual'
     if element_type in {'Label', 'Value', 'Title', 'Description', 'Date', 'Text'}:
         return 'content'
-    if element_type in {'Connector', 'Bracket', 'Divider'}:
-        return 'structural'
+    if element_type in {'Decorative', 'Background'}:
+        return 'decorative'
     if element_type == 'Callout':
         return 'contextual'
     return 'other'
@@ -177,6 +179,15 @@ def parse_shape_name(name: str) -> Dict[str, Any]:
         elif result['element_type'] == 'Value':
             result['zone_type'] = 'value'
             result['content_type'] = 'number'
+        elif result['element_type'] == 'Description':
+            result['zone_type'] = 'description'
+            result['content_type'] = 'text'
+        elif result['element_type'] == 'Date':
+            result['zone_type'] = 'date'
+            result['content_type'] = 'date'
+        elif result['element_type'] == 'Title':
+            result['zone_type'] = 'label'  # stage-level title = label
+            result['content_type'] = 'text'
         elif result['element_type'] == 'Callout':
             if result['sub_type'] == 'Title':
                 result['zone_type'] = 'callout_title'

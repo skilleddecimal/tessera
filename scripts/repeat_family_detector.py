@@ -315,18 +315,22 @@ def _classify_relationship(count: int, n: int) -> Tuple[str, float]:
         return "fixed", 0.0
 
 
-def detect_families(sp_tree, verbose: bool = False) -> SlideAnalysis:
+def detect_families(sp_tree, verbose: bool = False,
+                    override_n: int = 0) -> SlideAnalysis:
     """Detect all repeat families on a slide.
 
     Algorithm:
     1. Collect all top-level elements and compute signatures
     2. Cluster by structural similarity (exact match first, loose fallback)
-    3. Determine consensus N from cluster sizes
+    3. Determine consensus N from cluster sizes (or use override_n)
     4. Classify each cluster as a repeat family or fixed
 
     Args:
         sp_tree: The slide's spTree XML element
         verbose: Print debug info
+        override_n: If > 0, use this as the consensus stage count instead of
+                    auto-detecting. Useful when the layout descriptor has already
+                    determined the correct stage count from structural analysis.
 
     Returns:
         SlideAnalysis with all detected families
@@ -354,9 +358,14 @@ def detect_families(sp_tree, verbose: bool = False) -> SlideAnalysis:
             print(f"    {tag} x{len(indices)} [{mode}] — {key[1:]}")
 
     # Step 3: Consensus N
-    analysis.consensus_n = _determine_consensus(clusters)
-    if verbose:
-        print(f"  Consensus N: {analysis.consensus_n}")
+    if override_n > 0:
+        analysis.consensus_n = override_n
+        if verbose:
+            print(f"  Consensus N: {analysis.consensus_n} (override from layout descriptor)")
+    else:
+        analysis.consensus_n = _determine_consensus(clusters)
+        if verbose:
+            print(f"  Consensus N: {analysis.consensus_n}")
 
     if analysis.consensus_n == 0:
         # No repeating structure found — everything is fixed
@@ -474,21 +483,65 @@ def _sort_positions_by_axis(positions: List[Dict]) -> Tuple[str, List[int]]:
         return 'vertical', indices
 
 
+def extract_stage_positions(group_el) -> List[Dict]:
+    """Extract child unit positions from a wrapper group element.
+
+    Returns list of {x, y, cx, cy, midx, midy} dicts sorted by primary axis.
+    """
+    A = NS['a']
+    P = NS['p']
+    positions = []
+
+    for child in group_el:
+        tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+        if tag in ('nvGrpSpPr', 'grpSpPr'):
+            continue
+
+        xfrm = child.find('{%s}grpSpPr/{%s}xfrm' % (P, A))
+        if xfrm is None:
+            xfrm = child.find('{%s}spPr/{%s}xfrm' % (P, A))
+        if xfrm is None:
+            xfrm = child.find('{%s}spPr/{%s}xfrm' % (A, A))
+        if xfrm is None:
+            continue
+
+        off = xfrm.find('{%s}off' % A)
+        ext = xfrm.find('{%s}ext' % A)
+        if off is None or ext is None:
+            continue
+
+        x = int(off.get('x', 0))
+        y = int(off.get('y', 0))
+        cx = int(ext.get('cx', 0))
+        cy = int(ext.get('cy', 0))
+        positions.append({
+            'x': x, 'y': y, 'cx': cx, 'cy': cy,
+            'midx': x + cx // 2, 'midy': y + cy // 2,
+        })
+
+    return positions
+
+
 def scale_companion_family(family: RepeatFamily, target_count: int,
+                           source_stage_pos: List[Dict] = None,
+                           target_stage_pos: List[Dict] = None,
                            verbose: bool = False) -> List:
     """Generate scaled elements for a companion family.
 
-    Uses position interpolation/extrapolation (similar to opaque geometry).
-    Each generated element is a deepcopy of the closest source element
-    with position adjusted.
+    If source_stage_pos and target_stage_pos are provided, companions are
+    anchored to primary stage positions (computing offsets from source stages
+    and applying them to target stages). Otherwise falls back to basic
+    position interpolation.
 
     Args:
         family: The companion RepeatFamily
         target_count: How many elements to produce
+        source_stage_pos: List of source stage {x,y,cx,cy,midx,midy} dicts
+        target_stage_pos: List of target stage {x,y,cx,cy,midx,midy} dicts
         verbose: Print debug info
 
     Returns:
-        List of (lxml_element, x, y, cx, cy) tuples for the generated elements
+        List of lxml elements for the generated companions
     """
     source = family.elements
     positions = family.positions
@@ -497,33 +550,272 @@ def scale_companion_family(family: RepeatFamily, target_count: int,
     if M == 0 or target_count == 0:
         return []
 
-    # Sort by spatial axis
+    # Sort companions by spatial axis
     axis, sorted_idx = _sort_positions_by_axis(positions)
     sorted_pos = [positions[i] for i in sorted_idx]
     sorted_els = [source[i] for i in sorted_idx]
 
-    # Compute target positions
-    target_positions = _interpolate_positions(sorted_pos, target_count, axis)
-
     if verbose:
         print(f"    Companion family: {M} -> {target_count} ({axis})")
 
+    # --- Stage-anchored positioning ---
+    if (source_stage_pos is not None and target_stage_pos is not None
+            and len(source_stage_pos) >= 2 and len(target_stage_pos) >= 1):
+        return _scale_anchored(
+            sorted_pos, sorted_els, target_count, axis,
+            source_stage_pos, target_stage_pos, verbose
+        )
+
+    # --- Fallback: basic interpolation ---
+    target_positions = _interpolate_positions(sorted_pos, target_count, axis)
+
     results = []
     for i, tp in enumerate(target_positions):
-        # Pick closest source element
-        if target_count <= M:
-            # Subtractive: sample evenly
-            if target_count == 1:
-                src_idx = 0
-            else:
-                src_idx = round(i * (M - 1) / (target_count - 1))
-        else:
-            src_idx = min(i, M - 1)
+        src_idx = _pick_source_idx(i, target_count, M)
+        new_el = deepcopy(sorted_els[src_idx])
+        _set_element_position(new_el, tp['x'], tp['y'], tp['cx'], tp['cy'])
+        results.append(new_el)
 
+    return results
+
+
+def _pick_source_idx(i: int, target_count: int, source_count: int) -> int:
+    """Pick which source element to clone for target index i."""
+    if target_count <= source_count:
+        if target_count == 1:
+            return 0
+        return round(i * (source_count - 1) / (target_count - 1))
+    return min(i, source_count - 1)
+
+
+def _scale_anchored(sorted_pos, sorted_els, target_count, companion_axis,
+                    source_stage_pos, target_stage_pos, verbose):
+    """Position companions anchored to primary stage positions.
+
+    Determines the stage progression axis from stage positions (not companion
+    positions, which may alternate left/right). Matches each companion to its
+    closest source stage, computes the offset, and applies to target stages.
+
+    Supports 2D grid layouts (e.g. circular templates with 2x2 card grids)
+    by using Euclidean distance matching when both axes have significant spread.
+    """
+    M = len(sorted_pos)
+
+    # Determine axis from STAGE positions (not companions, which may alternate)
+    is_grid = False
+    if len(source_stage_pos) >= 2:
+        stage_xs = [s['x'] for s in source_stage_pos]
+        stage_ys = [s['y'] for s in source_stage_pos]
+        stage_x_spread = max(stage_xs) - min(stage_xs)
+        stage_y_spread = max(stage_ys) - min(stage_ys)
+        # Grid detection: stages form a 2D grid (e.g. 2×2, 2×3).
+        # A true grid has N stages filling rows×cols positions, so
+        # (distinct_x_groups × distinct_y_groups) should be close to N.
+        # A funnel has N distinct Y positions but gradually tapering X
+        # (3 x-groups × 4 y-groups = 12 >> 4 stages = NOT a grid).
+        N_stages = len(source_stage_pos)
+        def _count_distinct(vals, tolerance_frac=0.05):
+            if not vals:
+                return 0
+            spread = max(vals) - min(vals)
+            tol = spread * tolerance_frac if spread > 0 else 1
+            sorted_v = sorted(vals)
+            groups = 1
+            for k in range(1, len(sorted_v)):
+                if sorted_v[k] - sorted_v[k - 1] > tol:
+                    groups += 1
+            return groups
+        n_x_groups = _count_distinct(stage_xs)
+        n_y_groups = _count_distinct(stage_ys)
+        grid_cells = n_x_groups * n_y_groups
+        if (n_x_groups >= 2 and n_y_groups >= 2
+                and grid_cells <= N_stages * 1.5):
+            is_grid = True
+        stage_axis = 'horizontal' if stage_x_spread >= stage_y_spread else 'vertical'
+    else:
+        stage_axis = companion_axis
+
+    if verbose and is_grid:
+        print(f"    Grid layout detected for companion anchoring (2D matching)")
+
+    # --- 2D grid mode: match by Euclidean distance ---
+    if is_grid:
+        return _scale_anchored_2d(sorted_pos, sorted_els, target_count,
+                                  source_stage_pos, target_stage_pos, verbose)
+
+    pk = 'y' if stage_axis == 'vertical' else 'x'
+    mpk = 'midy' if stage_axis == 'vertical' else 'midx'
+
+    # Sort stages by primary axis
+    src_stages = sorted(source_stage_pos, key=lambda s: s.get(pk, 0))
+    tgt_stages = sorted(target_stage_pos, key=lambda s: s.get(pk, 0))
+
+    # Sort companions by Y (for vertical stages) to match stage ordering
+    comp_sorted_idx = sorted(range(M), key=lambda i: sorted_pos[i][pk])
+    comp_by_stage = [sorted_pos[comp_sorted_idx[i]] for i in range(M)]
+    els_by_stage = [sorted_els[comp_sorted_idx[i]] for i in range(M)]
+
+    # Compute offsets: match each companion to closest source stage
+    offsets = []
+    for i, cp in enumerate(comp_by_stage):
+        comp_mid = cp[pk] + cp['cy' if stage_axis == 'vertical' else 'cx'] // 2
+        best_j = 0
+        best_dist = abs(comp_mid - src_stages[0].get(mpk, 0))
+        for j, sp in enumerate(src_stages):
+            d = abs(comp_mid - sp.get(mpk, 0))
+            if d < best_dist:
+                best_dist = d
+                best_j = j
+        off_x = cp['x'] - src_stages[best_j]['x']
+        off_y = cp['y'] - src_stages[best_j]['y']
+        offsets.append({
+            'stage_idx': best_j,
+            'off_x': off_x,
+            'off_y': off_y,
+            'cx': cp['cx'],
+            'cy': cp['cy'],
+        })
+
+    # Detect alternating left/right pattern (common in funnels)
+    # Check if companions paired with consecutive stages alternate X sides
+    has_alternating = False
+    if M >= 2:
+        # Use stage-sorted order to check alternation
+        x_vals = [comp_by_stage[i]['x'] for i in range(M)]
+        x_center = sum(x_vals) / M
+        sides = ['L' if x < x_center else 'R' for x in x_vals]
+        if all(sides[i] != sides[i + 1] for i in range(len(sides) - 1)):
+            has_alternating = True
+
+    # Generate target companions
+    results = []
+    N_tgt = len(tgt_stages)
+
+    for i in range(target_count):
+        # Map target index to stage index (1:1 when counts match)
+        if N_tgt == 0:
+            stage_idx = 0
+        elif target_count == N_tgt:
+            stage_idx = i
+        else:
+            stage_idx = min(round(i * (N_tgt - 1) / max(1, target_count - 1)),
+                            N_tgt - 1)
+
+        # Pick source companion to clone
+        src_idx = _pick_source_idx(i, target_count, M)
+        new_el = deepcopy(els_by_stage[src_idx])
+
+        tgt_stage = tgt_stages[stage_idx]
+
+        if has_alternating and M >= 2:
+            # Use alternating offsets: even indices use first pattern,
+            # odd indices use second pattern
+            ref_idx = 0 if (i % 2 == 0) else min(1, M - 1)
+            ref_off = offsets[ref_idx]
+            new_x = tgt_stage['x'] + ref_off['off_x']
+            new_y = tgt_stage['y'] + ref_off['off_y']
+            cx, cy = ref_off['cx'], ref_off['cy']
+        else:
+            off = offsets[src_idx]
+            new_x = tgt_stage['x'] + off['off_x']
+            new_y = tgt_stage['y'] + off['off_y']
+            cx, cy = off['cx'], off['cy']
+
+        _set_element_position(new_el, new_x, new_y, cx, cy)
+        results.append(new_el)
+
+    return results
+
+
+def _scale_anchored_2d(sorted_pos, sorted_els, target_count,
+                       source_stage_pos, target_stage_pos, verbose):
+    """2D grid-aware companion anchoring for circular/grid layouts.
+
+    Uses Euclidean distance to match each companion to its nearest source
+    stage, computes (dx, dy) offset, then applies the same offset relative
+    to the corresponding target stage.
+    """
+    import math
+    M = len(sorted_pos)
+
+    def _midpoint(p):
+        return (p['x'] + p['cx'] // 2, p['y'] + p['cy'] // 2)
+
+    # Match each companion to nearest source stage by 2D distance
+    offsets = []
+    for i in range(M):
+        cp = sorted_pos[i]
+        cmx, cmy = _midpoint(cp)
+        best_j = 0
+        best_dist = float('inf')
+        for j, sp in enumerate(source_stage_pos):
+            smx = sp.get('midx', sp['x'] + sp['cx'] // 2)
+            smy = sp.get('midy', sp['y'] + sp['cy'] // 2)
+            d = math.hypot(cmx - smx, cmy - smy)
+            if d < best_dist:
+                best_dist = d
+                best_j = j
+        offsets.append({
+            'stage_idx': best_j,
+            'off_x': cp['x'] - source_stage_pos[best_j]['x'],
+            'off_y': cp['y'] - source_stage_pos[best_j]['y'],
+            'cx': cp['cx'],
+            'cy': cp['cy'],
+        })
+
+    if verbose:
+        stage_map = {}
+        for i, o in enumerate(offsets):
+            stage_map.setdefault(o['stage_idx'], []).append(i)
+        print(f"    2D companion->stage mapping: {stage_map}")
+
+    # Build spatial ordering of source stages using angle from centroid
+    def _angle_order(stage_list):
+        if len(stage_list) <= 1:
+            return list(range(len(stage_list)))
+        cx_avg = sum(s.get('midx', s['x'] + s['cx'] // 2)
+                     for s in stage_list) / len(stage_list)
+        cy_avg = sum(s.get('midy', s['y'] + s['cy'] // 2)
+                     for s in stage_list) / len(stage_list)
+        angles = []
+        for idx, s in enumerate(stage_list):
+            sx = s.get('midx', s['x'] + s['cx'] // 2) - cx_avg
+            sy = s.get('midy', s['y'] + s['cy'] // 2) - cy_avg
+            angles.append((math.atan2(sy, sx), idx))
+        angles.sort()
+        return [idx for _, idx in angles]
+
+    src_order = _angle_order(source_stage_pos)
+    tgt_order = _angle_order(target_stage_pos)
+    N_src = len(source_stage_pos)
+    N_tgt = len(target_stage_pos)
+
+    # Build source stage index -> target stage index mapping
+    src_to_tgt = {}
+    for k in range(N_src):
+        if N_tgt == N_src:
+            tgt_k = k
+        else:
+            tgt_k = min(round(k * (N_tgt - 1) / max(1, N_src - 1)), N_tgt - 1)
+        src_to_tgt[src_order[k]] = tgt_order[tgt_k]
+
+    # Generate target companions
+    results = []
+    for i in range(target_count):
+        src_idx = _pick_source_idx(i, target_count, M)
         new_el = deepcopy(sorted_els[src_idx])
 
-        # Update position
-        _set_element_position(new_el, tp['x'], tp['y'], tp['cx'], tp['cy'])
+        off = offsets[src_idx]
+        src_stage_j = off['stage_idx']
+
+        # Map source stage to target stage
+        tgt_stage_j = src_to_tgt.get(src_stage_j, 0)
+        tgt_stage = target_stage_pos[tgt_stage_j]
+
+        new_x = tgt_stage['x'] + off['off_x']
+        new_y = tgt_stage['y'] + off['off_y']
+
+        _set_element_position(new_el, new_x, new_y, off['cx'], off['cy'])
         results.append(new_el)
 
     return results
