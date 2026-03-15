@@ -182,6 +182,19 @@ def _extract_stage_index(name):
     return int(m.group(1)) if m else None
 
 
+def _axis_keys(axis):
+    """Return parametric axis keys: (p_pos, p_size, c_pos, c_size, p_center, c_center).
+
+    p = primary (progression) axis, c = cross axis.
+    Vertical: progression is Y, cross is X.
+    Horizontal: progression is X, cross is Y.
+    """
+    if axis == "vertical":
+        return 'y', 'cy', 'x', 'cx', 'center_y', 'center_x'
+    else:
+        return 'x', 'cx', 'y', 'cy', 'center_x', 'center_y'
+
+
 def _spatial_stage_index(elem_x, elem_y, elem_w, elem_h,
                          stage_positions, axis="vertical"):
     """Assign element to nearest stage by spatial proximity (progression-axis distance).
@@ -191,12 +204,10 @@ def _spatial_stage_index(elem_x, elem_y, elem_w, elem_h,
     if not stage_positions:
         return None
 
-    if axis == "vertical":
-        elem_center = elem_y + elem_h / 2
-        distances = [abs(elem_center - s['center_y']) for s in stage_positions]
-    else:
-        elem_center = elem_x + elem_w / 2
-        distances = [abs(elem_center - s['center_x']) for s in stage_positions]
+    _, _, _, _, p_center, _ = _axis_keys(axis)
+    elem_pos = {'x': elem_x, 'y': elem_y, 'cx': elem_w, 'cy': elem_h,
+                'center_x': elem_x + elem_w / 2, 'center_y': elem_y + elem_h / 2}
+    distances = [abs(elem_pos[p_center] - s[p_center]) for s in stage_positions]
 
     return distances.index(min(distances)) + 1  # 1-based
 
@@ -204,41 +215,38 @@ def _spatial_stage_index(elem_x, elem_y, elem_w, elem_h,
 def _learn_callout_patterns(elements, source_stage_positions, axis="vertical"):
     """Learn callout/connector positioning patterns from source elements.
 
-    For VERTICAL layouts (funnel):
-    - y_ratio: (element_y - stage_y) / stage_cy
-    - x_gap: distance from funnel edge (positive = outside)
-    - side: 'right' or 'left' (alternating)
-
-    For HORIZONTAL layouts (timeline/chevron):
-    - x_ratio: (element_x - stage_x) / stage_cx (X position relative to stage)
-    - y_gap: distance above/below stage (positive = outside)
-    - side: 'above' or 'below' (alternating)
+    Uses parametric axis abstraction:
+    - p_ratio: (element_p - stage_p) / stage_p_size (position along primary axis)
+    - c_gap: distance from stage edge on cross axis (positive = outside)
+    - side: 'A' or 'B' (right/above vs left/below, alternating)
 
     Returns dict keyed by semantic_pattern with learned ratios.
     """
     if not source_stage_positions:
         return {}
 
-    patterns = {}
+    p_pos, p_size, c_pos, c_size, p_center, c_center = _axis_keys(axis)
 
-    if axis == "vertical":
-        center_ref = source_stage_positions[0]['center_x']
-    else:
-        center_ref = source_stage_positions[0]['center_y']
+    patterns = {}
+    center_ref = source_stage_positions[0][c_center]
 
     for elem in elements:
-        if elem.parent_id is not None:
-            continue
-        if elem.element_category == 'structural':
-            continue
-        if not elem.is_repeatable:
-            continue
+        # Role-based filter: only process companions
+        if elem.element_role:
+            if elem.element_role not in ('stage_companion', 'external_companion'):
+                continue
+        else:
+            if elem.parent_id is not None:
+                continue
+            if elem.element_category == 'structural':
+                continue
+            if not elem.is_repeatable:
+                continue
 
-        # Spatial assignment: find nearest stage by position
+        # Spatial assignment: find nearest stage
         stage_idx = _spatial_stage_index(
             elem.x, elem.y, elem.width, elem.height,
             source_stage_positions, axis)
-        # Fallback to name-based extraction if spatial fails
         if stage_idx is None:
             stage_idx = _extract_stage_index(elem.semantic_name)
         if stage_idx is None or stage_idx < 1:
@@ -248,35 +256,44 @@ def _learn_callout_patterns(elements, source_stage_positions, axis="vertical"):
 
         stage = source_stage_positions[stage_idx - 1]
 
-        if axis == "vertical":
-            elem_center = elem.x + elem.width / 2
-            is_side_a = elem_center > center_ref  # right
-            y_ratio = (elem.y - stage['y']) / stage['cy'] if stage['cy'] > 0 else 0
-            if is_side_a:
-                gap = elem.x - stage['right_x']
+        # Parametric axis: compute position ratio and cross-axis gap
+        elem_dict = {'x': elem.x, 'y': elem.y, 'cx': elem.width, 'cy': elem.height,
+                     'center_x': elem.x + elem.width / 2,
+                     'center_y': elem.y + elem.height / 2}
+
+        elem_c_center = elem_dict[c_center]
+        is_side_a = (elem_c_center > center_ref) if axis == "vertical" else (elem_c_center < center_ref)
+
+        stage_p = stage[p_pos]
+        stage_ps = stage[p_size]
+        pos_ratio = (elem_dict[p_pos] - stage_p) / stage_ps if stage_ps > 0 else 0
+
+        # Cross-axis gap from stage edge
+        stage_c = stage[c_pos]
+        stage_cs = stage[c_size]
+        if is_side_a:
+            # Side A: right of stage (vertical) or above stage (horizontal)
+            if axis == "vertical":
+                gap = elem.x - (stage_c + stage_cs)  # gap from right edge
             else:
-                gap = stage['left_x'] - (elem.x + elem.width)
+                gap = stage_c - (elem.y + elem.height)  # gap above top edge
         else:
-            elem_center_y = elem.y + elem.height / 2
-            is_side_a = elem_center_y < center_ref  # above
-            x_ratio = (elem.x - stage['x']) / stage['cx'] if stage['cx'] > 0 else 0
-            if is_side_a:
-                gap = stage['top_y'] - (elem.y + elem.height)  # above
+            if axis == "vertical":
+                gap = stage_c - (elem.x + elem.width)  # gap from left edge
             else:
-                gap = elem.y - stage['bottom_y']  # below
+                gap = elem.y - (stage_c + stage_cs)  # gap below bottom edge
 
         # Group by semantic pattern
         pattern = elem.semantic_pattern or elem.semantic_name
-        # Normalize: "Stage {N} ..." or "Event {N} ..." → clean name
         clean_pattern = re.sub(r'^(?:Stage|Event|Step|Phase|Item)\s+\{N\}\s+', '', pattern)
         if clean_pattern in patterns and abs(elem.width - patterns[clean_pattern]['width']) > elem.width * 0.3:
             clean_pattern = f"{clean_pattern}_alt"
 
         if clean_pattern not in patterns:
             patterns[clean_pattern] = {
-                'pos_ratios': [],    # y_ratio (vertical) or x_ratio (horizontal)
-                'gaps_a': [],        # right (vertical) or above (horizontal)
-                'gaps_b': [],        # left (vertical) or below (horizontal)
+                'pos_ratios': [],
+                'gaps_a': [],
+                'gaps_b': [],
                 'width': elem.width,
                 'height': elem.height,
                 'samples_a': [],
@@ -284,7 +301,7 @@ def _learn_callout_patterns(elements, source_stage_positions, axis="vertical"):
             }
 
         p = patterns[clean_pattern]
-        p['pos_ratios'].append(y_ratio if axis == "vertical" else x_ratio)
+        p['pos_ratios'].append(pos_ratio)
         if is_side_a:
             p['gaps_a'].append(gap)
             p['samples_a'].append(elem)
@@ -292,15 +309,38 @@ def _learn_callout_patterns(elements, source_stage_positions, axis="vertical"):
             p['gaps_b'].append(gap)
             p['samples_b'].append(elem)
 
-    # Average the learned ratios
+    # Average the learned ratios and normalize gaps to stage-relative ratios
+    # (Phase 7: companion normalization — ratios instead of absolute offsets)
     result = {}
     for pat, data in patterns.items():
+        avg_pos_ratio = sum(data['pos_ratios']) / len(data['pos_ratios'])
+        avg_gap_a = (sum(data['gaps_a']) / len(data['gaps_a'])
+                     if data['gaps_a'] else 0)
+        avg_gap_b = (sum(data['gaps_b']) / len(data['gaps_b'])
+                     if data['gaps_b'] else 0)
+
+        # Compute average stage cross-size for normalization
+        avg_stage_cs = sum(s[c_size] for s in source_stage_positions) / len(source_stage_positions)
+        avg_stage_ps = sum(s[p_size] for s in source_stage_positions) / len(source_stage_positions)
+
+        # Normalize: gap_ratio = gap / stage_cross_size
+        gap_ratio_a = avg_gap_a / avg_stage_cs if avg_stage_cs > 0 else 0
+        gap_ratio_b = avg_gap_b / avg_stage_cs if avg_stage_cs > 0 else 0
+
+        # Normalize companion size relative to stage size
+        width_ratio = data['width'] / avg_stage_cs if avg_stage_cs > 0 else 1.0
+        height_ratio = data['height'] / avg_stage_ps if avg_stage_ps > 0 else 1.0
+
         result[pat] = {
-            'pos_ratio': sum(data['pos_ratios']) / len(data['pos_ratios']),
-            'gap_a': (sum(data['gaps_a']) / len(data['gaps_a'])
-                      if data['gaps_a'] else 0),
-            'gap_b': (sum(data['gaps_b']) / len(data['gaps_b'])
-                      if data['gaps_b'] else 0),
+            'pos_ratio': avg_pos_ratio,
+            # Phase 7: normalized ratios (used by default)
+            'gap_ratio_a': gap_ratio_a,
+            'gap_ratio_b': gap_ratio_b,
+            'width_ratio': width_ratio,
+            'height_ratio': height_ratio,
+            # Raw values preserved for reference
+            'gap_a': avg_gap_a,
+            'gap_b': avg_gap_b,
             'width': data['width'],
             'height': data['height'],
             'template_a': data['samples_a'][0] if data['samples_a'] else None,
@@ -315,8 +355,8 @@ def _reposition_callout_elements(elements, source_stage_positions,
                                   axis="vertical", verbose=False):
     """Generate repositioned callout/connector elements for scaled variants.
 
-    For VERTICAL layouts: alternates left/right (odd=right, even=left).
-    For HORIZONTAL layouts: alternates above/below (odd=above, even=below).
+    Uses parametric axis: alternates side A/B (right/left for vertical,
+    above/below for horizontal). Odd stages = side A, even = side B.
 
     Returns list of XML elements to add to the slide.
     """
@@ -325,21 +365,15 @@ def _reposition_callout_elements(elements, source_stage_positions,
     if not patterns:
         return []
 
+    p_pos, p_size, c_pos, c_size, _, _ = _axis_keys(axis)
+
     if verbose:
-        if axis == "vertical":
-            print(f"\n  Callout patterns learned ({len(patterns)}):")
-            for pat, data in patterns.items():
-                print(f"    {pat}: y_ratio={data['pos_ratio']:.3f}, "
-                      f"x_gap_R={data['gap_a']:+,.0f}, "
-                      f"x_gap_L={data['gap_b']:+,.0f}, "
-                      f"size={data['width']:,}x{data['height']:,}")
-        else:
-            print(f"\n  Callout patterns learned ({len(patterns)}):")
-            for pat, data in patterns.items():
-                print(f"    {pat}: x_ratio={data['pos_ratio']:.3f}, "
-                      f"y_gap_above={data['gap_a']:+,.0f}, "
-                      f"y_gap_below={data['gap_b']:+,.0f}, "
-                      f"size={data['width']:,}x{data['height']:,}")
+        print(f"\n  Callout patterns learned ({len(patterns)}):")
+        for pat, data in patterns.items():
+            print(f"    {pat}: p_ratio={data['pos_ratio']:.3f}, "
+                  f"gap_A={data['gap_a']:+,.0f}, "
+                  f"gap_B={data['gap_b']:+,.0f}, "
+                  f"size={data['width']:,}x{data['height']:,}")
 
     output_elements = []
 
@@ -348,7 +382,7 @@ def _reposition_callout_elements(elements, source_stage_positions,
             break
 
         stage = target_stage_positions[stage_idx - 1]
-        is_side_a = (stage_idx % 2 == 1)  # Odd = right/above, even = left/below
+        is_side_a = (stage_idx % 2 == 1)
 
         for pat, data in patterns.items():
             template_elem = data['template_a'] if is_side_a else data['template_b']
@@ -357,20 +391,32 @@ def _reposition_callout_elements(elements, source_stage_positions,
             if template_elem is None:
                 continue
 
-            if axis == "vertical":
-                # Y from ratio, X from gap
-                new_y = round(stage['y'] + data['pos_ratio'] * stage['cy'])
-                if is_side_a:  # right
-                    new_x = round(stage['right_x'] + data['gap_a'])
-                else:  # left
-                    new_x = round(stage['left_x'] - data['gap_b'] - data['width'])
+            # Primary axis: position from ratio
+            new_p = round(stage[p_pos] + data['pos_ratio'] * stage[p_size])
+
+            # Cross axis: use normalized gap ratios (Phase 7)
+            # Gap scales proportionally with target stage cross-size
+            stage_c = stage[c_pos]
+            stage_cs = stage[c_size]
+            gap_a = round(data['gap_ratio_a'] * stage_cs)
+            gap_b = round(data['gap_ratio_b'] * stage_cs)
+
+            if is_side_a:
+                if axis == "vertical":
+                    new_c = round(stage_c + stage_cs + gap_a)  # right of stage
+                else:
+                    new_c = round(stage_c - gap_a - data['height'])  # above stage
             else:
-                # X from ratio, Y from gap
-                new_x = round(stage['x'] + data['pos_ratio'] * stage['cx'])
-                if is_side_a:  # above
-                    new_y = round(stage['top_y'] - data['gap_a'] - data['height'])
-                else:  # below
-                    new_y = round(stage['bottom_y'] + data['gap_b'])
+                if axis == "vertical":
+                    new_c = round(stage_c - gap_b - data['width'])  # left of stage
+                else:
+                    new_c = round(stage_c + stage_cs + gap_b)  # below stage
+
+            # Map back to x, y
+            if axis == "vertical":
+                new_x, new_y = new_c, new_p
+            else:
+                new_x, new_y = new_p, new_c
 
             try:
                 el_xml = etree.fromstring(template_elem.xml_blob)
@@ -379,7 +425,7 @@ def _reposition_callout_elements(elements, source_stage_positions,
                 output_elements.append(el_xml)
 
                 if verbose:
-                    side_label = ('R' if is_side_a else 'L') if axis == "vertical" else ('A' if is_side_a else 'B')
+                    side_label = 'A' if is_side_a else 'B'
                     print(f"    Stage {stage_idx} [{side_label}] "
                           f"{pat}: ({new_x:,}, {new_y:,})")
             except Exception as e:
@@ -567,23 +613,33 @@ def generate_from_db(template_name: str, target_stages: int,
     # The parent group (Full Infographic) should sit right after non-structural,
     # non-repeating elements and before callout/connector elements.
 
-    # Get top-level elements sorted by z_order.
-    # Exclude repeatable structural elements (stage groups live inside parent).
-    # Keep fixed structural elements like Group 34 (connector line groups).
-    top_elements = [e for e in elements
-                    if e.parent_id is None
-                    and not (e.element_category == 'structural' and e.is_repeatable)]
+    # Role-based dispatch: classify top-level elements into before/after parent.
+    top_elements = [e for e in elements if e.parent_id is None]
     top_elements.sort(key=lambda e: (e.z_order or 0))
 
-    # Find the z-order split: elements before the first repeatable/callout element
-    # go before the parent group; the rest go after.
     before_parent = []
     after_parent = []
     for elem in top_elements:
-        if not elem.is_repeatable and elem.element_category not in ('decorative', 'visual'):
-            before_parent.append(elem)
+        if elem.element_role:
+            # Phase 2: role-based dispatch
+            if elem.element_role in ('stage_unit', 'stage_internal'):
+                continue  # Skip: inside parent group
+            elif elem.element_role == 'fixed':
+                before_parent.append(elem)
+            elif elem.element_role == 'structural_decoration':
+                before_parent.append(elem)
+            elif elem.element_role in ('stage_companion', 'external_companion'):
+                after_parent.append(elem)
+            else:
+                before_parent.append(elem)
         else:
-            after_parent.append(elem)
+            # Legacy fallback for elements without role
+            if elem.element_category == 'structural' and elem.is_repeatable:
+                continue
+            if not elem.is_repeatable and elem.element_category not in ('decorative', 'visual'):
+                before_parent.append(elem)
+            else:
+                after_parent.append(elem)
 
     # Compute source stage positions for spatial assignment in pruning
     source_stage_positions = _get_stage_slide_positions(

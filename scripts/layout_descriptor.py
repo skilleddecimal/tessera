@@ -239,6 +239,12 @@ class LayoutDescriptor:
     # Threshold: child width / group width below this = cap child
     cap_width_threshold: float = 0.95
 
+    # ── Canonical Geometry (Phase 5) ──
+    # Normalized representation extracted at learn time. Generation uses these
+    # ratios instead of raw coordinate interpolation. This fixes the entire class
+    # of bugs where raw EMU interpolation breaks for non-identity transforms.
+    canonical_geometry: Dict = field(default_factory=dict)
+
     def to_dict(self) -> Dict:
         return {
             "source_template": self.source_template,
@@ -272,6 +278,7 @@ class LayoutDescriptor:
             "grid_row_positions": self.grid_row_positions,
             "grid_cell_cx": self.grid_cell_cx,
             "grid_cell_cy": self.grid_cell_cy,
+            "canonical_geometry": self.canonical_geometry,
         }
 
     @classmethod
@@ -310,6 +317,7 @@ class LayoutDescriptor:
             grid_row_positions=d.get("grid_row_positions", []),
             grid_cell_cx=d.get("grid_cell_cx", 0),
             grid_cell_cy=d.get("grid_cell_cy", 0),
+            canonical_geometry=d.get("canonical_geometry", {}),
         )
         return desc
 
@@ -736,6 +744,22 @@ def find_repeating_structure(sp_tree):
     return None, False, []
 
 
+def find_all_repeating_structures(sp_tree):
+    """Find ALL repeating families on a slide (Phase 4A: multi-family support).
+
+    Returns a list of (parent_grp, is_virtual, original_elements, family_index)
+    tuples. The first entry (family_index=0) is the primary family (largest by area).
+    Additional entries are secondary families that can be independently scaled.
+
+    Currently returns a single family (delegates to find_repeating_structure).
+    Future: detect multiple independent repeating structures on the same slide.
+    """
+    primary = find_repeating_structure(sp_tree)
+    if primary[0] is None:
+        return []
+    return [(primary[0], primary[1], primary[2], 0)]
+
+
 def detect_unit_tag(parent_grp) -> str:
     """Detect whether repeating units are grpSp (sub-groups) or sp (direct shapes)."""
     sub_groups = parent_grp.findall('{%s}grpSp' % NS['p'])
@@ -772,6 +796,128 @@ def _detect_repeating_pattern(values: List[int], tolerance: float = 0.03) -> boo
                 return True  # Alternating pattern detected
 
     return False
+
+
+def _is_monotonic(values: List, tolerance: float = 0.02) -> bool:
+    """True if values are monotonically increasing OR decreasing within tolerance.
+
+    Tolerance is relative to the range of values. Used by opaque axis detection
+    to identify taper patterns (e.g., funnel widths decreasing along Y).
+    """
+    if len(values) < 2:
+        return True
+    val_range = max(values) - min(values)
+    if val_range == 0:
+        return True  # constant sequence is monotonic
+    diffs = [values[i + 1] - values[i] for i in range(len(values) - 1)]
+    norm_diffs = [d / val_range for d in diffs]
+    return (all(d >= -tolerance for d in norm_diffs) or
+            all(d <= tolerance for d in norm_diffs))
+
+
+def _detect_structural_core_ratios(
+    unit_elements: List, units: List[UnitInfo], axis: str
+) -> Optional[List[float]]:
+    """Detect the structural core child within each opaque stage group.
+
+    For opaque templates (non-identity transforms), the stage group's bounding
+    box may include both the structural core shape (e.g., funnel ring) and
+    companion elements (e.g., callout boxes). The bbox center is skewed by
+    companions, breaking centering.
+
+    This function finds the structural core child in each stage group — the
+    child whose slide-space cross-axis center is closest to the visual center —
+    and returns its position ratio within the child coordinate space.
+
+    Args:
+        unit_elements: XML elements for each stage group (spatial order)
+        units: UnitInfo list (spatial order, matching unit_elements)
+        axis: "vertical" or "horizontal"
+
+    Returns:
+        List of ratios (one per stage): the structural core's cross-axis center
+        position as a fraction of chExt. Used during generation to center the
+        structural core (not the bbox) at visual_center.
+        Returns None if structural core detection is not applicable (e.g., all
+        children are similarly centered — bbox centering is fine).
+    """
+    is_vertical = (axis == "vertical")
+    N = len(units)
+    if N == 0:
+        return None
+
+    # Compute visual_center on the cross axis (mean of all group bbox centers)
+    if is_vertical:
+        group_centers = [u.x + u.cx // 2 for u in units]
+    else:
+        group_centers = [u.y + u.cy // 2 for u in units]
+    visual_center_cross = sum(group_centers) / len(group_centers)
+
+    core_ratios = []
+    has_significant_offset = False
+
+    for idx, (el, u) in enumerate(zip(unit_elements, units)):
+        if is_vertical:
+            off = u.x
+            ext = u.cx
+            chOff = u.ch_x
+            chExt = u.ch_cx
+        else:
+            off = u.y
+            ext = u.cy
+            chOff = u.ch_y
+            chExt = u.ch_cy
+
+        if chExt == 0 or ext == 0:
+            core_ratios.append(0.5)  # fallback: center of bbox
+            continue
+
+        # Find children of this group element
+        child_tags = [
+            '{%s}grpSp' % NS['p'],
+            '{%s}sp' % NS['p'],
+        ]
+        children_xfrms = []
+        for tag in child_tags:
+            for child_el in el.findall(tag):
+                child_xf = _read_xfrm(child_el, "grpSp" if "grpSp" in tag else "sp")
+                if child_xf:
+                    children_xfrms.append(child_xf)
+
+        if not children_xfrms:
+            core_ratios.append(0.5)
+            continue
+
+        # Map each child's cross-axis center to slide coordinates
+        best_child_ratio = 0.5
+        best_distance = float('inf')
+
+        for cxf in children_xfrms:
+            if is_vertical:
+                child_center_child = cxf['x'] + cxf['cx'] // 2
+                child_center_slide = off + (child_center_child - chOff) * ext / chExt
+            else:
+                child_center_child = cxf['y'] + cxf['cy'] // 2
+                child_center_slide = off + (child_center_child - chOff) * ext / chExt
+
+            distance = abs(child_center_slide - visual_center_cross)
+            if distance < best_distance:
+                best_distance = distance
+                # Compute ratio: where this child's center sits within child space
+                best_child_ratio = (child_center_child - chOff) / chExt
+
+        core_ratios.append(round(best_child_ratio, 6))
+
+        # Check if the structural core position differs significantly from bbox center (0.5)
+        if abs(best_child_ratio - 0.5) > 0.05:
+            has_significant_offset = True
+
+    # Only return ratios if they actually differ from bbox centering.
+    # If all ratios are ~0.5, bbox centering works fine — no need for core ratios.
+    if not has_significant_offset:
+        return None
+
+    return core_ratios
 
 
 def _detect_grid(units: List[UnitInfo], tolerance_emu: int = 300000) -> Tuple[bool, int, int, List[int], List[int]]:
@@ -965,12 +1111,44 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
     if not grid_detected:
         desc.axis = "vertical" if y_spread >= x_spread else "horizontal"
 
+        # Opaque axis correction: raw off.x/off.y spread is unreliable for 3D
+        # perspective templates (e.g., funnel1) because perspective transforms
+        # shift units L/R, inflating X spread artificially.
+        # Fix: check if cross-axis sizes taper monotonically when sorted by
+        # each axis position. The axis that shows taper is the progression axis.
+        if desc.is_opaque:
+            by_y = sorted(desc.units, key=lambda u: u.y)
+            by_x = sorted(desc.units, key=lambda u: u.x)
+
+            cx_by_y = [u.cx for u in by_y]  # widths sorted by Y
+            cy_by_x = [u.cy for u in by_x]  # heights sorted by X
+
+            # A sequence "tapers" if it is monotonic AND has meaningful variation.
+            # Constant sequences (all heights equal) are monotonic but do NOT taper.
+            def _has_taper(values):
+                if not _is_monotonic(values):
+                    return False
+                val_range = max(values) - min(values)
+                avg = sum(values) / len(values)
+                return avg > 0 and val_range / avg > 0.05  # >5% variation
+
+            cx_tapers = _has_taper(cx_by_y)
+            cy_tapers = _has_taper(cy_by_x)
+
+            if cx_tapers and not cy_tapers:
+                desc.axis = "vertical"
+            elif cy_tapers and not cx_tapers:
+                desc.axis = "horizontal"
+            # else: both or neither taper — keep spread-based detection
+
     # Sort units by progression-axis position so spatial order matches index order.
     # Store the XML→spatial mapping for source unit lookup.
     sort_key = (lambda u: u.y) if desc.axis == "vertical" else (lambda u: u.x)
     indexed = [(u.index, u) for u in desc.units]
     indexed.sort(key=lambda pair: sort_key(pair[1]))
     desc.unit_xml_order = [pair[0] for pair in indexed]
+    # Sort unit_elements to match spatial order (needed for structural core detection)
+    unit_elements_spatial = [unit_elements[pair[0]] for pair in indexed]
     # Check if sorting changed anything (skip reindex if already in order)
     if desc.unit_xml_order != list(range(len(desc.units))):
         desc.units = []
@@ -1096,6 +1274,12 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
     else:
         desc.cap_transition_ratio = 1.0
 
+    # ── Compute Canonical Geometry (Phase 5) ──
+    desc.canonical_geometry = _compute_canonical_geometry(
+        desc, _p_pos, _p_size, _c_pos, _c_size,
+        unit_elements=unit_elements_spatial,
+    )
+
     if verbose:
         print(f"LayoutDescriptor learned:")
         print(f"  Units: {desc.source_unit_count} ({desc.unit_tag})")
@@ -1111,6 +1295,14 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
             print(f"  Envelope bottom: {desc.envelope_bottom_width:,}")
         if desc.cross_axis_positions:
             print(f"  Cross-axis pattern: {desc.cross_axis_positions}")
+        if desc.canonical_geometry:
+            cg = desc.canonical_geometry
+            print(f"  Canonical geometry:")
+            print(f"    width_ratios: {cg.get('width_ratios')}")
+            print(f"    height_ratios: {cg.get('height_ratios')}")
+            print(f"    taper_type: {cg.get('taper_type')}")
+            print(f"    centering_rule: {cg.get('centering_rule')}")
+            print(f"    spacing_mode: {cg.get('spacing_mode')}")
 
     return desc
 
@@ -1233,75 +1425,441 @@ def _envelope_width_at_y(curve: List[Tuple[float, float]], y_frac: float, top_w:
     return round(curve[-1][1] * top_w)
 
 
-def _compute_opaque_geometry(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
-    """Compute target geometry by interpolating/extrapolating source unit transforms.
+def _compute_canonical_geometry(desc, _p_pos, _p_size, _c_pos, _c_size,
+                                unit_elements=None):
+    """Compute canonical (normalized) geometry from observed source units.
 
-    For opaque units (non-identity transforms), we preserve the geometric
-    relationships between units. Positions and sizes are sampled from
-    the source array rather than computed from progression functions.
+    Extracts intent-level ratios from the raw EMU coordinates so that
+    generation can work with normalized values instead of raw interpolation.
 
-    Subtractive: evenly sample from source positions.
-    Additive: keep all source + extrapolate using last-step deltas.
+    Returns a dict with:
+        width_ratios:   Per-stage cross-axis size as ratio of max (0.0-1.0)
+        height_ratios:  Per-stage progress-axis size as ratio of max (0.0-1.0)
+        taper_type:     none / linear / custom
+        taper_direction: ascending / descending / none
+        centering_rule: center_x / center_y / center_both / none
+        visual_center:  {x, y} in EMU
+        spacing_mode:   uniform / proportional / overlap
+        spacing_ratios: Gap between stages as ratio of total span
+        overlap_ratio:  Same as desc.overlap_ratio (duplicated for self-containment)
+        envelope:       {x, y, cx, cy} bounding box in EMU
+        z_order_rule:   back_to_front / front_to_back / xml_order
+        raw_positions:  Original [{x, y, cx, cy}] per stage (preserved)
     """
-    src = desc.units
-    M = len(src)
+    units = desc.units
+    if not units:
+        return {}
 
-    if target_count <= M:
-        # Subtractive: select evenly-spaced stages from source
-        if target_count == 1:
-            indices = [0]
+    N = len(units)
+
+    # ── Cross-axis sizes (widths for vertical, heights for horizontal) ──
+    cross_sizes = [_c_size(u) for u in units]
+    max_cross = max(cross_sizes) if cross_sizes else 1
+    width_ratios = [round(s / max_cross, 6) if max_cross > 0 else 1.0 for s in cross_sizes]
+
+    # ── Progress-axis sizes (heights for vertical, widths for horizontal) ──
+    progress_sizes = [_p_size(u) for u in units]
+    max_progress = max(progress_sizes) if progress_sizes else 1
+    height_ratios = [round(s / max_progress, 6) if max_progress > 0 else 1.0 for s in progress_sizes]
+
+    # ── Taper detection ──
+    if N >= 2 and max_cross > 0:
+        monotonic_inc = all(cross_sizes[i] <= cross_sizes[i + 1] for i in range(N - 1))
+        monotonic_dec = all(cross_sizes[i] >= cross_sizes[i + 1] for i in range(N - 1))
+        all_equal = all(abs(s - cross_sizes[0]) / max_cross < 0.02 for s in cross_sizes)
+
+        if all_equal:
+            taper_type = "none"
+            taper_direction = "none"
+        elif monotonic_inc or monotonic_dec:
+            # Check if linear: compare to ideal linear progression
+            ideal = [cross_sizes[0] + (cross_sizes[-1] - cross_sizes[0]) * i / (N - 1) for i in range(N)]
+            max_dev = max(abs(cross_sizes[i] - ideal[i]) / max_cross for i in range(N))
+            taper_type = "linear" if max_dev < 0.05 else "custom"
+            taper_direction = "ascending" if monotonic_inc else "descending"
         else:
-            indices = [round(i * (M - 1) / (target_count - 1)) for i in range(target_count)]
-        return [{"x": src[j].x, "y": src[j].y, "cx": src[j].cx, "cy": src[j].cy}
-                for j in indices]
-
-    # Additive: keep all source units + extrapolate additional ones
-    targets = [{"x": u.x, "y": u.y, "cx": u.cx, "cy": u.cy} for u in src]
-
-    if M >= 2:
-        # Use last-step delta for extrapolation
-        dx = src[-1].x - src[-2].x
-        dy = src[-1].y - src[-2].y
-        dcx = src[-1].cx - src[-2].cx
-        dcy = src[-1].cy - src[-2].cy
-
-        for j in range(target_count - M):
-            targets.append({
-                "x": round(targets[-1]["x"] + dx),
-                "y": round(targets[-1]["y"] + dy),
-                "cx": max(1, round(targets[-1]["cx"] + dcx)),
-                "cy": max(1, round(targets[-1]["cy"] + dcy)),
-            })
+            taper_type = "custom"
+            taper_direction = "none"
     else:
-        for j in range(target_count - M):
-            targets.append(targets[0].copy())
+        taper_type = "none"
+        taper_direction = "none"
 
-    # Bounds clamping: ensure all stages fit within the slide.
-    # Slide dimensions: 12192000 x 6858000 EMU (standard 13.33" x 7.5").
-    SLIDE_W, SLIDE_H = 12192000, 6858000
-    max_right = max(t["x"] + t["cx"] for t in targets)
-    max_bottom = max(t["y"] + t["cy"] for t in targets)
-    min_left = min(t["x"] for t in targets)
-    min_top = min(t["y"] for t in targets)
+    # ── Visual center ──
+    # Cross-axis center: median of bounding-box centers
+    cross_centers = [_c_pos(u) + _c_size(u) // 2 for u in units]
+    median_cross_center = sorted(cross_centers)[N // 2]
 
-    # Compute required compression if any stage overflows
-    need_compress = False
-    x_scale = y_scale = 1.0
-    if max_right > SLIDE_W and max_right > 0:
-        x_scale = (SLIDE_W - min_left) / (max_right - min_left)
-        need_compress = True
-    if max_bottom > SLIDE_H and max_bottom > 0:
-        y_scale = (SLIDE_H - min_top) / (max_bottom - min_top)
-        need_compress = True
+    # Progress-axis center: midpoint of envelope
+    p_min = _p_pos(units[0])
+    p_max = _p_pos(units[-1]) + _p_size(units[-1])
+    progress_center = (p_min + p_max) // 2
 
-    if need_compress:
-        for t in targets:
-            if x_scale < 1.0:
-                t["x"] = round(min_left + (t["x"] - min_left) * x_scale)
-                t["cx"] = max(1, round(t["cx"] * x_scale))
-            if y_scale < 1.0:
-                t["y"] = round(min_top + (t["y"] - min_top) * y_scale)
-                t["cy"] = max(1, round(t["cy"] * y_scale))
+    if desc.axis == "vertical":
+        visual_center = {"x": median_cross_center, "y": progress_center}
+        centering_rule = "center_x"
+    else:
+        visual_center = {"x": progress_center, "y": median_cross_center}
+        centering_rule = "center_y"
+
+    # Check if actually centered: are all cross-axis centers within 5% of median?
+    cross_range = max(cross_centers) - min(cross_centers) if cross_centers else 0
+    if max_cross > 0 and cross_range / max_cross > 0.05:
+        if desc.is_opaque:
+            # For opaque templates (3D perspective), alternating X positions are
+            # a transform artifact, not real L/R layout. The visual intent is
+            # always centered. Use mean center as the visual center.
+            mean_center = sum(cross_centers) // len(cross_centers)
+            if desc.axis == "vertical":
+                visual_center["x"] = mean_center
+            else:
+                visual_center["y"] = mean_center
+            # Keep centering_rule — opaque alternating is NOT real de-centering
+        else:
+            centering_rule = "none"  # Not centered (e.g., alternating L/R)
+
+    # ── Envelope ──
+    all_x = [u.x for u in units]
+    all_y = [u.y for u in units]
+    all_x2 = [u.x + u.cx for u in units]
+    all_y2 = [u.y + u.cy for u in units]
+    envelope = {
+        "x": min(all_x), "y": min(all_y),
+        "cx": max(all_x2) - min(all_x), "cy": max(all_y2) - min(all_y),
+    }
+
+    # ── Spacing ──
+    spacing_ratios = []
+    total_span = p_max - p_min
+    if N >= 2 and total_span > 0:
+        for i in range(N - 1):
+            gap = _p_pos(units[i + 1]) - (_p_pos(units[i]) + _p_size(units[i]))
+            spacing_ratios.append(round(gap / total_span, 6))
+
+    # Classify spacing mode
+    if desc.overlap_ratio > 0.01:
+        spacing_mode = "overlap"
+    elif spacing_ratios:
+        avg_sp = sum(spacing_ratios) / len(spacing_ratios)
+        max_dev = max(abs(s - avg_sp) for s in spacing_ratios) if spacing_ratios else 0
+        spacing_mode = "uniform" if max_dev < 0.02 else "proportional"
+    else:
+        spacing_mode = "uniform"
+
+    # ── Z-order rule ──
+    if desc.unit_xml_order == list(range(N)):
+        z_order_rule = "xml_order"
+    elif desc.unit_xml_order == list(range(N - 1, -1, -1)):
+        z_order_rule = "front_to_back"
+    else:
+        z_order_rule = "back_to_front"
+
+    # ── Raw positions (preserved for fallback) ──
+    raw_positions = [{"x": u.x, "y": u.y, "cx": u.cx, "cy": u.cy} for u in units]
+
+    # ── Opaque transform metadata (Phase 9B) ──
+    opaque_transforms = None
+    if desc.is_opaque:
+        transform_scales = []
+        cross_center_offsets = []
+        is_vertical = (desc.axis == "vertical")
+        vc_cross = visual_center["x"] if is_vertical else visual_center["y"]
+
+        for u in units:
+            sx = u.ch_cx / u.cx if u.cx > 0 else 1.0
+            sy = u.ch_cy / u.cy if u.cy > 0 else 1.0
+            transform_scales.append({"scale_x": round(sx, 6), "scale_y": round(sy, 6)})
+
+            # Cross-axis center offset from visual center
+            if is_vertical:
+                center = u.x + u.cx // 2
+            else:
+                center = u.y + u.cy // 2
+            cross_center_offsets.append(center - vc_cross)
+
+        # Detect structural core within each opaque stage group (Phase 9E).
+        # The structural core is the child whose slide-space center is most
+        # consistent (closest to visual_center). Its position ratio within the
+        # child space is used for centering instead of the bbox center.
+        structural_core_ratios = None
+        if unit_elements is not None:
+            structural_core_ratios = _detect_structural_core_ratios(
+                unit_elements, units, desc.axis
+            )
+
+        opaque_transforms = {
+            "transform_scales": transform_scales,
+            "mean_scale_x": round(sum(s["scale_x"] for s in transform_scales) / N, 6),
+            "mean_scale_y": round(sum(s["scale_y"] for s in transform_scales) / N, 6),
+            "cross_center_offsets": cross_center_offsets,
+        }
+        if structural_core_ratios:
+            opaque_transforms["structural_core_ratios"] = structural_core_ratios
+
+    result = {
+        "width_ratios": width_ratios,
+        "height_ratios": height_ratios,
+        "taper_type": taper_type,
+        "taper_direction": taper_direction,
+        "centering_rule": centering_rule,
+        "visual_center": visual_center,
+        "spacing_mode": spacing_mode,
+        "spacing_ratios": spacing_ratios,
+        "overlap_ratio": desc.overlap_ratio,
+        "envelope": envelope,
+        "z_order_rule": z_order_rule,
+        "raw_positions": raw_positions,
+    }
+    if opaque_transforms:
+        result["opaque_transforms"] = opaque_transforms
+    return result
+
+
+def _detect_pattern_period(values: List[float]) -> int:
+    """Detect the repeating period in a list of values.
+
+    Returns 2 if values alternate (e.g., [0.3, 0.7, 0.3, 0.7]).
+    Returns 0 if no clear period is detected.
+
+    Uses a tolerance-based check: values at positions i and i+period must
+    be closer to each other than to their immediate neighbors.
+    """
+    N = len(values)
+    if N < 2:
+        return 0
+
+    # Check period 2: values[0]≈values[2]≈values[4]... and values[1]≈values[3]...
+    if N >= 3:
+        even_vals = [values[i] for i in range(0, N, 2)]
+        odd_vals = [values[i] for i in range(1, N, 2)]
+
+        # Check that within-group variance is much smaller than between-group difference
+        even_spread = max(even_vals) - min(even_vals) if len(even_vals) > 1 else 0
+        odd_spread = max(odd_vals) - min(odd_vals) if len(odd_vals) > 1 else 0
+        between_diff = abs(sum(even_vals) / len(even_vals) - sum(odd_vals) / len(odd_vals))
+
+        # Period-2 if groups are internally tight and differ from each other
+        if between_diff > 0.05 and even_spread < between_diff * 0.5 and odd_spread < between_diff * 0.5:
+            return 2
+
+    # Check period 2 for length-2 (simple alternation of two distinct values)
+    if N == 2 and abs(values[0] - values[1]) > 0.05:
+        return 2
+
+    return 0
+
+
+def _interpolate_ratios(ratios: List[float], target_count: int) -> List[float]:
+    """Interpolate a list of ratios from source count to target count.
+
+    Uses piecewise linear interpolation to produce smooth progression
+    at any target count.
+    """
+    N = len(ratios)
+    if N == 0:
+        return [1.0] * target_count
+    if target_count == 1:
+        return [ratios[N // 2]]  # Middle value for single stage
+    if N == 1:
+        return [ratios[0]] * target_count
+
+    result = []
+    for i in range(target_count):
+        t = i / (target_count - 1)  # 0.0 to 1.0
+        src_t = t * (N - 1)         # 0.0 to N-1
+        lo = min(int(src_t), N - 2)
+        hi = lo + 1
+        frac = src_t - lo
+        result.append(ratios[lo] + (ratios[hi] - ratios[lo]) * frac)
+    return result
+
+
+def _interpolate_values_raw(values: List, target_count: int) -> List:
+    """Interpolate arbitrary numeric values (not just 0-1 ratios) to target count.
+
+    Same piecewise linear interpolation as _interpolate_ratios but works
+    with any range (e.g., cross-center offsets that can be negative).
+    """
+    N = len(values)
+    if N == 0:
+        return [0] * target_count
+    if target_count == 1:
+        return [values[N // 2]]
+    if N == 1:
+        return [values[0]] * target_count
+
+    result = []
+    for i in range(target_count):
+        t = i / (target_count - 1)
+        src_t = t * (N - 1)
+        lo = min(int(src_t), N - 2)
+        hi = lo + 1
+        frac = src_t - lo
+        result.append(values[lo] + (values[hi] - values[lo]) * frac)
+    return result
+
+
+def _compute_canonical_targets(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
+    """Compute target geometry from canonical normalized ratios.
+
+    This replaces raw coordinate interpolation with simple arithmetic
+    on normalized values. Works correctly for ALL template types including
+    non-identity transforms (3D perspective funnels).
+
+    Algorithm:
+        1. Interpolate width_ratios and height_ratios to target_count
+        2. Compute absolute sizes from ratios * max observed sizes
+        3. Position along progression axis using spacing_mode
+        4. Center on cross axis using centering_rule + visual_center
+    """
+    cg = desc.canonical_geometry
+    if not cg:
+        return None
+
+    raw = cg.get("raw_positions", [])
+    if not raw:
+        return None
+
+    is_vertical = (desc.axis == "vertical")
+
+    # ── Reference dimensions from source ──
+    if is_vertical:
+        max_cross = max(r["cx"] for r in raw)       # max width
+        max_progress = max(r["cy"] for r in raw)     # max height
+    else:
+        max_cross = max(r["cy"] for r in raw)        # max height (cross for horizontal)
+        max_progress = max(r["cx"] for r in raw)     # max width (progress for horizontal)
+
+    # ── Interpolate ratios to target count ──
+    target_w_ratios = _interpolate_ratios(cg["width_ratios"], target_count)
+    target_h_ratios = _interpolate_ratios(cg["height_ratios"], target_count)
+
+    # ── Compute absolute sizes ──
+    cross_sizes = [max(1, round(r * max_cross)) for r in target_w_ratios]
+    progress_sizes = [max(1, round(r * max_progress)) for r in target_h_ratios]
+
+    # ── Progression-axis positioning ──
+    envelope = cg["envelope"]
+    overlap_ratio = cg.get("overlap_ratio", 0.0)
+
+    if is_vertical:
+        region_start = envelope["y"]
+        region_span = envelope["cy"]
+    else:
+        region_start = envelope["x"]
+        region_span = envelope["cx"]
+
+    # Compute body size for overlap
+    body_progress = progress_sizes[1:] if desc.has_lid and len(progress_sizes) > 1 else progress_sizes
+    body_avg = sum(body_progress) / len(body_progress) if body_progress else progress_sizes[0]
+    overlap = round(body_avg * overlap_ratio)
+
+    # Lay out stages along progression axis
+    progress_positions = []
+    for i in range(target_count):
+        if i == 0:
+            progress_positions.append(region_start)
+        else:
+            progress_positions.append(progress_positions[i - 1] + progress_sizes[i - 1] - overlap)
+
+    # ── Region stretch: fill the learned region ──
+    if target_count >= 2:
+        last_end = progress_positions[-1] + progress_sizes[-1]
+        actual_span = last_end - region_start
+        if region_span > 0 and actual_span > 0 and abs(actual_span - region_span) / region_span > 0.02:
+            stretch = region_span / actual_span
+            progress_sizes = [max(1, round(s * stretch)) for s in progress_sizes]
+            # Recompute overlap and positions with stretched sizes
+            body_progress = progress_sizes[1:] if desc.has_lid and len(progress_sizes) > 1 else progress_sizes
+            body_avg = sum(body_progress) / len(body_progress) if body_progress else progress_sizes[0]
+            overlap = round(body_avg * overlap_ratio)
+            progress_positions = []
+            for i in range(target_count):
+                if i == 0:
+                    progress_positions.append(region_start)
+                else:
+                    progress_positions.append(progress_positions[i - 1] + progress_sizes[i - 1] - overlap)
+
+    # ── Clone source selection for opaque templates ──
+    # (Computed early because structural core centering needs clone indices)
+    clone_indices = None
+    if desc.is_opaque:
+        source_w_ratios = cg["width_ratios"]
+        source_count = len(source_w_ratios)
+
+        # Clone selection by positional proximity.  Each target maps to the
+        # nearest source by fractional position.  Clone indices MUST be
+        # monotonically non-decreasing: opaque children (rings, 3D shapes)
+        # occupy different fractions of each source's child space, so going
+        # back to a wider source after a narrower one creates visual scale
+        # inversions even when ext.cx is perfectly monotonic.
+        clone_indices = []
+        for i in range(target_count):
+            src_t = i * (source_count - 1) / max(target_count - 1, 1)
+            best = min(max(round(src_t), 0), source_count - 1)
+            # Enforce monotonically non-decreasing
+            if clone_indices and best < clone_indices[-1]:
+                best = clone_indices[-1]
+            clone_indices.append(best)
+
+    # ── Cross-axis positioning ──
+    vc = cg.get("visual_center", {})
+    centering = cg.get("centering_rule", "none")
+
+    if is_vertical:
+        center_cross = vc.get("x", envelope["x"] + envelope["cx"] // 2)
+    else:
+        center_cross = vc.get("y", envelope["y"] + envelope["cy"] // 2)
+
+    cross_positions = []
+    opaque_xf = cg.get("opaque_transforms")
+
+    if centering in ("center_x", "center_y", "center_both"):
+        core_ratios = opaque_xf.get("structural_core_ratios") if opaque_xf else None
+        if core_ratios and clone_indices:
+            # Phase 9E: Structural core centering for opaque templates.
+            # Position each group so its structural core child (not bbox center)
+            # is centered at visual_center. The core_ratio tells us where the
+            # structural core sits within the child coordinate space.
+            # Formula: off = visual_center - core_ratio * ext_cx
+            for i, cs in enumerate(cross_sizes):
+                src_idx = clone_indices[i]
+                alpha = core_ratios[src_idx]
+                cross_positions.append(round(center_cross - alpha * cs))
+        elif opaque_xf and opaque_xf.get("cross_center_offsets"):
+            # Fallback for opaque templates without structural core ratios:
+            # use interpolated cross-center offsets (legacy behavior).
+            source_offsets = opaque_xf["cross_center_offsets"]
+            target_offsets = _interpolate_values_raw(source_offsets, target_count)
+            for i, cs in enumerate(cross_sizes):
+                cross_positions.append(center_cross + round(target_offsets[i]) - cs // 2)
+        else:
+            # Non-opaque: simple centering at visual center
+            for cs in cross_sizes:
+                cross_positions.append(center_cross - cs // 2)
+    else:
+        # Not centered: use x_fn from descriptor (preserves original behavior)
+        for i, cs in enumerate(cross_sizes):
+            pos = desc.x_fn.evaluate(i, target_count, context={"width_at_i": cs})
+            cross_positions.append(pos)
+
+    # ── Assemble targets ──
+    targets = []
+    for i in range(target_count):
+        if is_vertical:
+            targets.append({
+                "x": cross_positions[i], "y": progress_positions[i],
+                "cx": cross_sizes[i], "cy": progress_sizes[i],
+            })
+        else:
+            targets.append({
+                "x": progress_positions[i], "y": cross_positions[i],
+                "cx": progress_sizes[i], "cy": cross_sizes[i],
+            })
+
+    # ── Attach clone source indices to targets ──
+    if clone_indices:
+        for i, t in enumerate(targets):
+            t["clone_source"] = clone_indices[i]
 
     return targets
 
@@ -1390,9 +1948,13 @@ def compute_target_geometry(desc: LayoutDescriptor, target_count: int) -> List[D
     if desc.axis == "grid":
         return _compute_grid_geometry(desc, target_count)
 
-    # Opaque units: interpolate/extrapolate from source positions directly
-    if desc.is_opaque:
-        return _compute_opaque_geometry(desc, target_count)
+    # === CANONICAL PATH (Phase 9): genome is authoritative for ALL templates ===
+    # The canonical path handles both opaque and non-opaque templates uniformly.
+    # For opaque templates, it includes perspective offsets and clone source indices.
+    if desc.canonical_geometry:
+        canonical_targets = _compute_canonical_targets(desc, target_count)
+        if canonical_targets is not None:
+            return canonical_targets
 
     return _compute_geometry_unified(desc, target_count)
 
@@ -1858,7 +2420,9 @@ def generate(desc: LayoutDescriptor, target_count: int,
     for old in old_units:
         new_parent.remove(old)
 
-    # If units are grpSp, also remove direct sp children (labels/decorations)
+    # If units are grpSp, remove non-stage sp children (icons, labels, decorations)
+    # from the clone. These elements are stored in DB and handled by
+    # template_generator._reposition_callout_elements() instead.
     if desc.unit_tag == "grpSp":
         old_labels = new_parent.findall('{%s}sp' % NS['p'])
         for old_lbl in old_labels:
@@ -1895,6 +2459,7 @@ def generate(desc: LayoutDescriptor, target_count: int,
                     np_ext.set(_sk, str(_new_extent))
                 if np_ch_ext is not None:
                     np_ch_ext.set(_sk, str(_new_extent))
+
 
         return new_parent
 
@@ -1966,32 +2531,47 @@ def generate(desc: LayoutDescriptor, target_count: int,
             print(f"\n  GRID MODE: {desc.grid_cols}×{desc.grid_rows} -> "
                   f"{target_count} items")
 
+
         return new_parent
 
     # === OPAQUE PATH: only change position/display size, never touch internals ===
     if desc.is_opaque:
         source_count = len(source_units)
-        # Build (xml_index, unit_element) pairs so we can sort by original z-order
-        built_pairs = []
+
+        # Targets from canonical path are in spatial order (sorted by Y for vertical)
+        # (sorted by unit_xml_order before interpolation). Reorder source
+        # units to match so that cloning picks the correct visual style.
+        if desc.unit_xml_order and len(desc.unit_xml_order) == source_count:
+            # source_units is currently in spatial order (reordered at line 1802).
+            # Sort to XML order (depth progression) to match target ordering.
+            src_xml_ordered = [None] * source_count
+            for spatial_idx in range(source_count):
+                xml_pos = desc.unit_xml_order[spatial_idx]
+                src_xml_ordered[xml_pos] = source_units[spatial_idx]
+            clone_sources = src_xml_ordered
+        else:
+            clone_sources = source_units
+
+        # --- Build units: targets and clone sources are both in depth order ---
+        built_units = []  # list of unit XML elements, in depth/XML order
 
         for i in range(target_count):
             ts = targets[i]
 
-            # Select source unit to clone
-            if target_count <= source_count:
-                # Subtractive: evenly sample from source (spatial indices)
+            # Select source unit to clone: prefer genome-driven width-ratio
+            # matching (Phase 9C), fall back to linear index mapping.
+            if 'clone_source' in ts:
+                # clone_source index is in spatial order (from canonical path).
+                # source_units is also in spatial order — use it directly.
+                best_src = ts['clone_source']
+                new_unit = deepcopy(source_units[best_src])
+            else:
                 if target_count == 1:
                     best_src = 0
                 else:
-                    best_src = round(i * (source_count - 1) / (target_count - 1))
-            else:
-                # Additive: use source units then clone last for extras
-                best_src = min(i, source_count - 1)
-
-            new_unit = deepcopy(source_units[best_src])
-
-            # Recover original XML index for z-order sorting
-            xml_idx = desc.unit_xml_order[best_src] if desc.unit_xml_order else best_src
+                    src_t = i * (source_count - 1) / (target_count - 1)
+                    best_src = min(round(src_t), source_count - 1)
+                new_unit = deepcopy(clone_sources[best_src])
 
             # Only set off (position) and ext (display size).
             # Leave chOff and chExt UNTOUCHED — PowerPoint scales
@@ -2012,33 +2592,54 @@ def generate(desc: LayoutDescriptor, target_count: int,
                     ext.set('cx', str(ts['cx']))
                     ext.set('cy', str(ts['cy']))
 
-            built_pairs.append((xml_idx, new_unit))
+            built_units.append(new_unit)
 
-        # Append in original XML order to preserve z-ordering
-        built_pairs.sort(key=lambda p: p[0])
-        for _, u in built_pairs:
-            new_parent.append(u)
+        # Append units in correct z-order.  built_units are in spatial
+        # order (top→bottom / left→right).  Use the same _reverse_z flag
+        # as the identity path: if the source's first spatial stage had a
+        # higher XML index than the last, reverse the append order so that
+        # earlier spatial stages end up later in XML (= rendered in front).
+        if _reverse_z:
+            for u in reversed(built_units):
+                new_parent.append(u)
+        else:
+            for u in built_units:
+                new_parent.append(u)
 
-        # Update parent group bounds
+        # Preserve parent off/chOff (keeps slide centering intact).
+        # Only expand ext/chExt if targets exceed original bounds.
+        # Targets are interpolated within the source envelope, so expansion
+        # is rare — but we handle it for safety.
         if targets:
-            last_target = targets[-1]
-            _is_vert = (desc.axis == "vertical")
-            _pk = 'y' if _is_vert else 'x'
-            _sk = 'cy' if _is_vert else 'cx'
-            _origin = desc.parent_y if _is_vert else desc.parent_x
-            _new_extent = (last_target[_pk] + last_target[_sk]) - _origin
-
             np_xfrm = new_parent.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
             if np_xfrm is not None:
+                np_off = np_xfrm.find('{%s}off' % NS['a'])
                 np_ext = np_xfrm.find('{%s}ext' % NS['a'])
                 np_ch_ext = np_xfrm.find('{%s}chExt' % NS['a'])
-                if np_ext is not None:
-                    np_ext.set(_sk, str(_new_extent))
-                if np_ch_ext is not None:
-                    np_ch_ext.set(_sk, str(_new_extent))
+
+                if np_off is not None and np_ext is not None:
+                    orig_off_x = int(np_off.get('x'))
+                    orig_off_y = int(np_off.get('y'))
+                    orig_cx = int(np_ext.get('cx'))
+                    orig_cy = int(np_ext.get('cy'))
+
+                    max_right = max(t['x'] + t['cx'] for t in targets)
+                    max_bottom = max(t['y'] + t['cy'] for t in targets)
+                    needed_cx = max_right - orig_off_x
+                    needed_cy = max_bottom - orig_off_y
+
+                    if needed_cx > orig_cx:
+                        np_ext.set('cx', str(needed_cx))
+                        if np_ch_ext is not None:
+                            np_ch_ext.set('cx', str(needed_cx))
+                    if needed_cy > orig_cy:
+                        np_ext.set('cy', str(needed_cy))
+                        if np_ch_ext is not None:
+                            np_ch_ext.set('cy', str(needed_cy))
 
         if verbose:
             print(f"\n  OPAQUE MODE: Preserved internal transforms, only changed off/ext")
+
 
         return new_parent
 
@@ -2228,5 +2829,6 @@ def generate(desc: LayoutDescriptor, target_count: int,
                 np_ext.set(attr_key, str(new_parent_extent))
             if np_ch_ext is not None:
                 np_ch_ext.set(attr_key, str(new_parent_extent))
+
 
     return new_parent

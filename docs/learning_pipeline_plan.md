@@ -5,7 +5,7 @@
 
 ---
 
-## IMPLEMENTATION PROGRESS (Last updated: 2026-03-12)
+## IMPLEMENTATION PROGRESS (Last updated: 2026-03-13)
 
 > **READ THIS FIRST if starting a new session.** This section is the ground truth for what's built, what works, and what's next.
 
@@ -25,6 +25,12 @@
 | Phase 3b | Rich Text Extraction | ✅ COMPLETE | text_runs, paragraph_count, line_spacing, bold/italic, text_inset, auto_fit, max_chars, content_hint |
 | Intake | Auto-Annotator | ✅ COMPLETE | `auto_annotator.py` — auto-classification + semantic name generation + SVG export |
 | Intake | Intake UI | ✅ COMPLETE | `intake_ui.py` — FastAPI web UI for upload, annotate, edit, learn |
+| Intake | Descriptor-First Classification | ✅ COMPLETE | Run LayoutDescriptor BEFORE slide_analyzer — authoritative stage/layout detection |
+| Intake | PowerPoint Background Rendering | 🟡 IN PROGRESS | COM-rendered slide PNG as SVG background + shape position extraction |
+| Refactor | Pipeline Refactor Phase 1: Fix Duplication | 🟡 IN PROGRESS | Remove dual-handling of internal companions; single handler per element |
+| Refactor | Pipeline Refactor Phase 2: Element Registry | ❌ NOT STARTED | Add `element_role` column; role-based dispatch at generation time |
+| Refactor | Pipeline Refactor Phase 3: Axis-Neutral | ❌ NOT STARTED | Replace axis conditionals with parametric primary/cross axis abstraction |
+| Refactor | Pipeline Refactor Phase 4: Complex Slides | ❌ NOT STARTED | Multi-family primary, hierarchical companions, constraint-based positioning |
 | Phase 4 | Semantic Search (ChromaDB) | ❌ NOT STARTED | Vector embeddings for template discovery |
 | Phase 5 | LLM Content Extraction | 🟡 PARTIAL | Claude integration exists in `slide_generator.py` but not wired to new pipeline |
 | Phase 6 | End-to-End Integration | 🟡 PARTIAL | `template_generator.py` generates from DB but needs Phase 4+5 |
@@ -363,23 +369,56 @@ Zone type mappings:
 
 3. **Grid detection on circular templates**: The 8-step Process Circular template is detected as a 4×4=16 cell grid with 8 occupied cells. This works but the grid detection may need refinement for asymmetric circular layouts.
 
-4. **Slide analyzer stage count mismatch**: SA detected 3 stages on the 8-step Process Circular (the layout descriptor correctly finds 8). SA stage assignments should not be relied upon for stage count.
+4. **~~Slide analyzer stage count mismatch~~**: FIXED (2026-03-13). Descriptor-first classification now feeds authoritative stage count/axis/taper from LayoutDescriptor into slide_analyzer. SA no longer independently guesses these — it only classifies element roles.
+
+5. **SVG overlay alignment for deep-nested shapes (in progress)**: PowerPoint COM extracts absolute positions for 48/72 shapes on funnel1. The remaining 24 (sub-elements within shapes, e.g. custGeom pieces inside a group) fall back to `_local_to_absolute()` coordinates which may not align perfectly with the background image on opaque templates. These are typically decorative sub-shapes and don't affect user interaction.
 
 ### What to Do Next
 
-**Immediate (recommended order):**
+**Immediate — Pipeline Refactor (4 phases):**
 
-1. **Add more annotated templates via intake UI** — upload 3-5 more PPTX templates covering diverse layout types (horizontal process, vertical list, matrix, timeline). Verify the learn pipeline produces correct classifications.
+The generation pipeline has three independent systems fighting over the same elements (icons, labels, decorations), causing duplication and misalignment. The refactor unifies element handling under a single authority.
 
-2. **Phase 4: Semantic Search (ChromaDB)** — vector embeddings for template discovery from user prompts. Files to create: `scripts/semantic_search.py`, `scripts/embedding_generator.py`.
+**Phase 1: Fix Icon Duplication (in progress)**
+- Remove `_internal_companions` system from `layout_descriptor.py` — icons inside the parent group are already stored in the DB with `parent_id=None` and handled by `_reposition_callout_elements()` in `template_generator.py`
+- Keep the `sp` removal from the parent clone (prevents wrong-position artifacts)
+- Single handler per element eliminates duplication
+- Test: generate Funnel1/Funnel2 at 3/4/5 stages, verify zero duplicate icons
 
-3. **Phase 5: LLM Content Extraction** — wire Claude API to extract structured content from natural language prompts and map to template content zones.
+**Phase 2: Unified Element Registry**
+- Add `element_role` column to `shape_elements` table: `stage_unit`, `stage_internal`, `stage_companion`, `external_companion`, `fixed`, `structural_decoration`
+- Set role at learn time (template_learner.py), use at generation time (template_generator.py)
+- Replace heuristic filters (`is_repeatable` + `parent_id` + `element_category` combos) with single role-based dispatch
+- Re-learn all templates after schema change
 
-4. **Phase 6: End-to-End Integration** — connect intake → learn → search → content → generate into a single flow.
+**Phase 3: Axis-Neutral Geometry**
+- Replace all `if axis == "vertical"` / `if axis == "horizontal"` conditionals with parametric axis handling
+- Companion positioning uses primary-axis ratio + cross-axis offset (works for any axis)
+- Store axis-neutral offsets in DB during learning
+- Funnels can be vertical, horizontal, diagonal — same code path handles all
+
+**Phase 4: Complex Slide Handling**
+- Multi-family primary support (slides with multiple independent infographic groups)
+- Hierarchical companions (companion families with their own sub-structure)
+- Constraint-based companion positioning (replace fixed offsets with relational constraints)
+
+**After refactor — resume intake work:**
+
+1. **Add more templates** — upload 3-5 more PPTX templates covering diverse layout types (horizontal process, pyramid, hub-spoke). The axis-neutral pipeline should handle them without code changes.
+
+2. **Verify PowerPoint background rendering** — Upload templates through intake UI, verify background image + overlay alignment + delete functionality.
+
+**Next phases:**
+
+4. **Phase 4: Semantic Search (ChromaDB)** — vector embeddings for template discovery from user prompts. Files to create: `scripts/semantic_search.py`, `scripts/embedding_generator.py`.
+
+5. **Phase 5: LLM Content Extraction** — wire Claude API to extract structured content from natural language prompts and map to template content zones.
+
+6. **Phase 6: End-to-End Integration** — connect intake → learn → search → content → generate into a single flow.
 
 **Long-term (see AI_future_plan.md):**
 
-5. **Compositional architecture** — layout engines + shape kits + treatment system for AI-controlled shape generation. Needed for circular template rescaling and creative template generation.
+7. **Compositional architecture** — layout engines + shape kits + treatment system for AI-controlled shape generation. Needed for circular template rescaling and creative template generation.
 
 ---
 
@@ -529,6 +568,33 @@ The 10 rich text fields added to `shape_elements`:
 ---
 
 ## Bugs Fixed (Changelog)
+
+### 2026-03-13: Descriptor-First Classification + PowerPoint Background Rendering
+
+**Descriptor-first refactor (4 files):**
+- **Problem**: Every new template triggered false classifications — slide_analyzer independently guessed layout type, stage count, and stage boundaries using brittle heuristics. Funnel1 showed "2 stages | linear_h" instead of "4 stages | linear_v".
+- **Solution**: Run `layout_descriptor.learn()` FIRST, pass descriptor as optional parameter to `classify_elements()` and `compute_metadata()`. When descriptor is provided, stage detection uses the descriptor's authoritative unit positions; layout type, taper, and template class derived from descriptor geometry.
+- Files modified: `slide_analyzer.py` (new `_assign_stages_from_descriptor()`, `_verify_axis_from_descriptor()`, `_is_tapered_from_descriptor()`, `_layout_type_from_descriptor()`, `_template_class_from_descriptor()`), `auto_annotator.py`, `template_learner.py`, `intake_ui.py`
+- All existing callers continue working unchanged (descriptor param is optional, falls back to heuristic path)
+
+**Axis verification for opaque templates:**
+- **Problem**: Funnel1 (opaque, non-identity transforms) had X-spread > Y-spread in child coordinate space → descriptor detected horizontal axis. But visual layout is vertical (monotonically decreasing widths top-to-bottom).
+- **Solution**: `_verify_axis_from_descriptor()` checks which sort order (by-X vs by-Y) gives monotonic size progression. Requires ≥2 strict changes to avoid false positives from step functions (e.g. two-row chevron pattern).
+
+**Chevron false funnel fix:**
+- **Problem**: Chevron's alternating cy pattern (ABABAB) was fitted as geometric (ratio=1.02) → `_is_tapered_from_descriptor()` returned True → classified as "funnel" instead of "timeline".
+- **Solution**: `_is_tapered_from_descriptor()` checks actual unit sizes for ≥20% range AND ≥75% monotonicity across both sort orders, instead of trusting progression function kind.
+
+**PowerPoint background rendering (in progress):**
+- **Problem**: Hand-drawn SVG shapes don't match PowerPoint's actual rendering, especially for opaque templates with non-identity transforms.
+- **Solution**: `render_slide_to_png()` uses PowerPoint COM (win32com) to export slide as PNG + extract absolute shape positions. Background image shown in SVG with transparent interactive overlays. Shape positions from COM are pixel-perfect.
+- Added `pointer-events="none"` on background image so clicks pass through to overlays
+- Added `fill: rgba(59,130,246,0.2)` on `.selected` CSS for visible selection highlight
+- Shape positions stored in session for SVG regeneration on annotation edits
+- 48/72 shapes get COM positions; remaining 24 (deep sub-elements) fall back to `_local_to_absolute()`
+
+**Radial false positive in auto_scaler.py:**
+- Skip radial detection when descriptor identifies linear axis (`desc.axis not in ('vertical', 'horizontal')`)
 
 ### 2026-03-12: Classification + Rich Text + Intake UI
 

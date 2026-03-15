@@ -240,8 +240,15 @@ def _count_content_children(el) -> int:
     return sum(1 for c in el if _get_tag(c) not in ('nvGrpSpPr', 'grpSpPr'))
 
 
-def _get_custgeom_path_d(el, x_off=0, y_off=0, scale_x=1.0, scale_y=1.0) -> str:
-    """Convert custGeom path to SVG path d attribute."""
+def _get_custgeom_path_d(el, x_off=0, y_off=0, scale_x=1.0, scale_y=1.0,
+                         abs_x=None, abs_y=None, abs_cx=None, abs_cy=None) -> str:
+    """Convert custGeom path to SVG path d attribute.
+
+    When abs_x/y/cx/cy are provided (absolute slide coordinates from the
+    ClassifiedElement), use them for positioning instead of the element's
+    local xfrm.  This is critical for elements inside groups with
+    non-identity transforms (opaque mode).
+    """
     cg = el.find('.//{%s}custGeom' % NS_A)
     if cg is None:
         return ''
@@ -250,11 +257,14 @@ def _get_custgeom_path_d(el, x_off=0, y_off=0, scale_x=1.0, scale_y=1.0) -> str:
     if pl is None:
         return ''
 
-    # Get xfrm for coordinate mapping
-    xf = _get_xfrm_vals(el)
-    if xf is None:
-        return ''
-    el_x, el_y, el_cx, el_cy = xf
+    # Use absolute coordinates when provided, else fall back to local xfrm
+    if abs_x is not None:
+        el_x, el_y, el_cx, el_cy = abs_x, abs_y, abs_cx, abs_cy
+    else:
+        xf = _get_xfrm_vals(el)
+        if xf is None:
+            return ''
+        el_x, el_y, el_cx, el_cy = xf
 
     d_parts = []
     for path_el in pl.findall('{%s}path' % NS_A):
@@ -301,8 +311,13 @@ def _get_custgeom_path_d(el, x_off=0, y_off=0, scale_x=1.0, scale_y=1.0) -> str:
 # ---------------------------------------------------------------------------
 
 def classify_elements(sp_tree, theme_colors: Dict[str, str],
-                      verbose: bool = False) -> List[ClassifiedElement]:
-    """Classify all elements in the slide's shape tree."""
+                      verbose: bool = False,
+                      descriptor=None) -> List[ClassifiedElement]:
+    """Classify all elements in the slide's shape tree.
+
+    If descriptor (LayoutDescriptor) is provided, stage detection uses
+    the descriptor's authoritative unit positions instead of heuristics.
+    """
     elements = []
     _walk_tree(sp_tree, theme_colors, elements, depth=0)
 
@@ -310,7 +325,10 @@ def classify_elements(sp_tree, theme_colors: Dict[str, str],
     _identify_infographic_core(elements)
 
     # --- Pass 3: Assign stage indices ---
-    _assign_stage_indices(elements)
+    if descriptor is not None and hasattr(descriptor, 'units') and descriptor.units:
+        _assign_stages_from_descriptor(elements, descriptor)
+    else:
+        _assign_stage_indices(elements)
 
     if verbose:
         for e in elements:
@@ -323,8 +341,57 @@ def classify_elements(sp_tree, theme_colors: Dict[str, str],
     return elements
 
 
-def _walk_tree(parent, theme_colors, elements, depth):
+def _get_group_child_transform(grp_el):
+    """Extract group's child coordinate transform: (off_x, off_y, ext_cx, ext_cy, chOff_x, chOff_y, chExt_cx, chExt_cy).
+
+    Returns None if not a group or no transform found.
+    """
+    grp_sp_pr = grp_el.find('{%s}grpSpPr' % NS_P)
+    if grp_sp_pr is None:
+        grp_sp_pr = grp_el.find('{%s}grpSpPr' % NS_A)
+    if grp_sp_pr is None:
+        return None
+    xfrm = grp_sp_pr.find('{%s}xfrm' % NS_A)
+    if xfrm is None:
+        return None
+    off = xfrm.find('{%s}off' % NS_A)
+    ext = xfrm.find('{%s}ext' % NS_A)
+    ch_off = xfrm.find('{%s}chOff' % NS_A)
+    ch_ext = xfrm.find('{%s}chExt' % NS_A)
+    if off is None or ext is None or ch_off is None or ch_ext is None:
+        return None
+    return (
+        int(off.get('x', 0)), int(off.get('y', 0)),
+        int(ext.get('cx', 0)), int(ext.get('cy', 0)),
+        int(ch_off.get('x', 0)), int(ch_off.get('y', 0)),
+        int(ch_ext.get('cx', 0)), int(ch_ext.get('cy', 0)),
+    )
+
+
+def _local_to_absolute(local_x, local_y, local_cx, local_cy, transform_stack):
+    """Convert local coordinates to absolute slide coordinates through a stack of group transforms.
+
+    Each entry in transform_stack is (off_x, off_y, ext_cx, ext_cy, chOff_x, chOff_y, chExt_cx, chExt_cy).
+    """
+    ax, ay, acx, acy = local_x, local_y, local_cx, local_cy
+    # Apply transforms from innermost to outermost
+    for (off_x, off_y, ext_cx, ext_cy, ch_off_x, ch_off_y, ch_ext_cx, ch_ext_cy) in reversed(transform_stack):
+        if ch_ext_cx > 0 and ch_ext_cy > 0:
+            sx = ext_cx / ch_ext_cx
+            sy = ext_cy / ch_ext_cy
+            ax = off_x + (ax - ch_off_x) * sx
+            ay = off_y + (ay - ch_off_y) * sy
+            acx = acx * sx
+            acy = acy * sy
+        # If chExt is 0, it's effectively identity (shouldn't happen in valid OOXML)
+    return int(ax), int(ay), int(acx), int(acy)
+
+
+def _walk_tree(parent, theme_colors, elements, depth, transform_stack=None):
     """Recursively walk sp_tree and classify elements."""
+    if transform_stack is None:
+        transform_stack = []
+
     for el in parent:
         tag = _get_tag(el)
         if tag in ('nvGrpSpPr', 'grpSpPr'):
@@ -333,6 +400,10 @@ def _walk_tree(parent, theme_colors, elements, depth):
         name = _get_name(el)
         xf = _get_xfrm_vals(el)
         x, y, cx, cy = xf if xf else (0, 0, 0, 0)
+
+        # Convert local coordinates to absolute slide coordinates
+        if transform_stack:
+            x, y, cx, cy = _local_to_absolute(x, y, cx, cy, transform_stack)
         fill_raw = _get_fill_color_raw(el)
         fill_hex = resolve_color(fill_raw, theme_colors)
         has_cg = _has_custom_geom(el)
@@ -413,7 +484,9 @@ def _walk_tree(parent, theme_colors, elements, depth):
 
         # Recurse into groups to classify children
         if tag == 'grpSp':
-            _walk_tree(el, theme_colors, elements, depth + 1)
+            grp_xf = _get_group_child_transform(el)
+            child_stack = transform_stack + [grp_xf] if grp_xf else transform_stack
+            _walk_tree(el, theme_colors, elements, depth + 1, child_stack)
 
 
 def _group_has_roundrect(grp) -> bool:
@@ -504,8 +577,51 @@ def _identify_infographic_core(elements: List[ClassifiedElement]):
                 e.role = Role.FIXED
 
 
+def _assign_stages_from_descriptor(elements: List[ClassifiedElement],
+                                    descriptor) -> None:
+    """Assign stage indices using authoritative descriptor unit positions.
+
+    The descriptor's units[] list contains the bounding boxes of each stage
+    as detected by layout_descriptor.learn(). We match each INFOGRAPHIC_CORE
+    element to its closest unit by center-point proximity.
+    """
+    if not descriptor.units:
+        return
+
+    # Build unit center points from descriptor
+    unit_centers = []
+    for u in descriptor.units:
+        unit_centers.append((u.x + u.cx // 2, u.y + u.cy // 2))
+
+    # Assign INFOGRAPHIC_CORE grpSp/sp elements to nearest unit
+    for e in elements:
+        if e.role != Role.INFOGRAPHIC_CORE:
+            continue
+        if e.xml_tag not in ('grpSp', 'sp'):
+            continue
+
+        el_cx = e.x + e.cx // 2
+        el_cy = e.y + e.cy // 2
+
+        best_idx = -1
+        best_dist = float('inf')
+        for i, (ux, uy) in enumerate(unit_centers):
+            dist = (el_cx - ux)**2 + (el_cy - uy)**2
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = i
+
+        if best_idx >= 0:
+            e.stage_index = best_idx
+
+    # Reuse existing propagation/linking logic
+    _propagate_stage_indices(elements)
+    _reorder_stages_from_signals(elements)
+    _link_elements_to_nearest_stage(elements)
+
+
 def _assign_stage_indices(elements: List[ClassifiedElement]):
-    """Assign stage indices based on layout analysis."""
+    """Assign stage indices based on layout analysis (heuristic fallback)."""
     import re
 
     # Find all INFOGRAPHIC_CORE groups — these define stages
@@ -513,11 +629,22 @@ def _assign_stage_indices(elements: List[ClassifiedElement]):
                    if e.role == Role.INFOGRAPHIC_CORE and e.xml_tag == 'grpSp']
 
     if core_groups:
-        # The infographic container group — look inside it for stage detection
-        container = core_groups[0]
-
-        # Find elements that are stages (children of the container)
-        _assign_stages_from_container(container, elements)
+        if len(core_groups) == 1:
+            # Single container group — look inside it for stage sub-groups
+            container = core_groups[0]
+            _assign_stages_from_container(container, elements)
+        else:
+            # Multiple core groups at same level — they ARE the stages
+            # (virtual wrapper scenario, e.g. funnel1 with 4 sibling stage groups)
+            positions = [(e.x + e.cx // 2, e.y + e.cy // 2) for e in core_groups]
+            x_range = max(p[0] for p in positions) - min(p[0] for p in positions)
+            y_range = max(p[1] for p in positions) - min(p[1] for p in positions)
+            if x_range >= y_range:
+                order = sorted(range(len(core_groups)), key=lambda i: positions[i][0])
+            else:
+                order = sorted(range(len(core_groups)), key=lambda i: positions[i][1])
+            for stage_idx, item_idx in enumerate(order):
+                core_groups[item_idx].stage_index = stage_idx
     else:
         # No container group — check for top-level custGeom shapes as stages
         core_shapes = [e for e in elements
@@ -927,8 +1054,14 @@ def _reorder_stages_from_signals(elements: List[ClassifiedElement]):
 # SlideMetadata computation
 # ---------------------------------------------------------------------------
 
-def compute_metadata(elements: List[ClassifiedElement]) -> SlideMetadata:
-    """Compute slide-level metadata from classified elements."""
+def compute_metadata(elements: List[ClassifiedElement],
+                     descriptor=None) -> SlideMetadata:
+    """Compute slide-level metadata from classified elements.
+
+    If descriptor (LayoutDescriptor) is provided, layout_type, is_tapered,
+    and template_class are derived from the descriptor's authoritative
+    geometry instead of heuristic detection.
+    """
     core_elements = [e for e in elements if e.role == Role.INFOGRAPHIC_CORE]
     staged = [e for e in elements if e.stage_index >= 0]
     connectors = [e for e in elements if e.role == Role.CONNECTOR]
@@ -948,28 +1081,46 @@ def compute_metadata(elements: List[ClassifiedElement]) -> SlideMetadata:
             best = max(si_core, key=lambda e: e.cx * e.cy)
             stage_centers[si] = (best.x + best.cx // 2, best.y + best.cy // 2)
 
-    # Detect layout type (geometry-based)
-    layout_type, flow_dir_geometric, radial_center = _detect_layout_type(stage_centers)
+    # Collect stage bounding boxes for overlap detection
+    stage_boxes = {}
+    for si in range(stage_count):
+        si_core = [e for e in staged
+                    if e.stage_index == si and e.role == Role.INFOGRAPHIC_CORE]
+        if not si_core:
+            si_core = [e for e in staged if e.stage_index == si]
+        if si_core:
+            best = max(si_core, key=lambda e: e.cx * e.cy)
+            stage_boxes[si] = (best.x, best.y, best.cx, best.cy)
+
+    # --- Layout type, taper, and classification ---
+    if descriptor is not None:
+        # Authoritative: derive from descriptor geometry
+        layout_type, flow_dir_geometric, radial_center = \
+            _layout_type_from_descriptor(descriptor)
+        is_tapered = _is_tapered_from_descriptor(descriptor)
+        template_class = _template_class_from_descriptor(
+            descriptor, bool(connectors))
+    else:
+        # Heuristic fallback
+        layout_type, flow_dir_geometric, radial_center = _detect_layout_type(
+            stage_centers, stage_boxes)
+        # Check if tapered (widths decrease)
+        stage_widths = {}
+        for e in staged:
+            if e.stage_index not in stage_widths:
+                stage_widths[e.stage_index] = 0
+            stage_widths[e.stage_index] = max(stage_widths[e.stage_index], e.cx)
+        widths = [stage_widths.get(i, 0) for i in range(stage_count)]
+        is_tapered = len(widths) >= 3 and all(
+            widths[i] >= widths[i + 1] for i in range(len(widths) - 1))
+        template_class = _classify_template(layout_type, is_tapered,
+                                             bool(connectors), stage_count)
 
     # --- Independent direction detection using text/number signals ---
     flow_dir = _detect_direction_from_content(elements, stage_centers,
                                                layout_type, radial_center)
     if not flow_dir:
         flow_dir = flow_dir_geometric  # fall back to geometric guess
-
-    # Check if tapered (widths decrease)
-    stage_widths = {}
-    for e in staged:
-        if e.stage_index not in stage_widths:
-            stage_widths[e.stage_index] = 0
-        stage_widths[e.stage_index] = max(stage_widths[e.stage_index], e.cx)
-    widths = [stage_widths.get(i, 0) for i in range(stage_count)]
-    is_tapered = len(widths) >= 3 and all(
-        widths[i] >= widths[i + 1] for i in range(len(widths) - 1))
-
-    # Template classification
-    template_class = _classify_template(layout_type, is_tapered,
-                                         bool(connectors), stage_count)
 
     # Color palette — extract the most distinctive color per stage
     # Priority: INFOGRAPHIC_CORE sp > largest non-white/non-black sp
@@ -1242,9 +1393,116 @@ def _compute_stage_boundaries(
     return boundaries
 
 
-def _detect_layout_type(stage_centers: Dict[int, Tuple[int, int]]) \
+def _verify_axis_from_descriptor(descriptor) -> str:
+    """Verify descriptor axis by checking which sort order gives monotonic
+    size progression.  When the descriptor's coordinate-space axis is wrong
+    (e.g. opaque transforms), the axis that yields monotonic tapering in one
+    dimension is the correct visual axis."""
+    units = descriptor.units
+    axis = descriptor.axis
+    if axis == 'grid' or axis == 'radial' or len(units) < 3:
+        return axis
+
+    def _monotonicity(values):
+        """Score 0-1: how monotonic is the sequence?
+        Near-constant sequences (< 5 % range) score 0 so they don't
+        dominate the comparison.  Requires at least 2 strict changes
+        in the dominant direction to avoid false positives from step
+        functions (e.g. two-row chevrons sorted by Y)."""
+        if len(values) < 2:
+            return 0.0
+        if max(values) == 0 or max(values) / min(values) < 1.05:
+            return 0.0  # too little variation to judge
+        n = len(values) - 1
+        strict_inc = sum(1 for a, b in zip(values, values[1:]) if b > a)
+        strict_dec = sum(1 for a, b in zip(values, values[1:]) if b < a)
+        if max(strict_inc, strict_dec) < 2:
+            return 0.0  # single step change, not a real progression
+        inc = sum(1 for a, b in zip(values, values[1:]) if b >= a)
+        dec = sum(1 for a, b in zip(values, values[1:]) if b <= a)
+        return max(inc, dec) / n
+
+    by_x = sorted(units, key=lambda u: u.x)
+    h_score = max(_monotonicity([u.cx for u in by_x]),
+                  _monotonicity([u.cy for u in by_x]))
+
+    by_y = sorted(units, key=lambda u: u.y)
+    v_score = max(_monotonicity([u.cx for u in by_y]),
+                  _monotonicity([u.cy for u in by_y]))
+
+    if v_score > h_score + 0.1:
+        return 'vertical'
+    elif h_score > v_score + 0.1:
+        return 'horizontal'
+    return axis  # keep original when ambiguous
+
+
+def _layout_type_from_descriptor(descriptor) -> Tuple[str, str, Optional[Tuple[int, int]]]:
+    """Derive layout_type from descriptor axis, verified by monotonicity."""
+    axis = _verify_axis_from_descriptor(descriptor)
+    if axis == 'horizontal':
+        return ('linear_h', 'L2R', None)
+    elif axis == 'vertical':
+        return ('linear_v', 'T2B', None)
+    elif axis == 'grid':
+        return ('grid', 'L2R', None)
+    elif axis == 'radial':
+        return ('radial', 'CW', None)
+    return ('unknown', '', None)
+
+
+def _is_tapered_from_descriptor(descriptor) -> bool:
+    """Check actual unit sizes for significant monotonic tapering.
+    Robust against alternating patterns (e.g. chevron ABABAB) that the
+    progression fitter may misclassify as geometric."""
+    units = descriptor.units
+    if not units or len(units) < 3:
+        return False
+
+    def _has_monotonic_taper(values, min_ratio=1.20, min_mono=0.75):
+        if not values or min(values) == 0:
+            return False
+        if max(values) / min(values) < min_ratio:
+            return False
+        n = len(values) - 1
+        inc = sum(1 for a, b in zip(values, values[1:]) if b >= a)
+        dec = sum(1 for a, b in zip(values, values[1:]) if b <= a)
+        return max(inc, dec) / n >= min_mono
+
+    # Try units sorted by both axes — the wrong axis won't give monotonic
+    # size progression, so it naturally falls through.
+    by_x = sorted(units, key=lambda u: u.x)
+    by_y = sorted(units, key=lambda u: u.y)
+
+    for sorted_units in (by_x, by_y):
+        cxs = [u.cx for u in sorted_units]
+        cys = [u.cy for u in sorted_units]
+        if _has_monotonic_taper(cxs) or _has_monotonic_taper(cys):
+            return True
+    return False
+
+
+def _template_class_from_descriptor(descriptor, has_connectors: bool = False) -> str:
+    """Derive template class from descriptor geometry."""
+    axis = _verify_axis_from_descriptor(descriptor)
+    if axis == 'radial':
+        return 'cycle'
+    if axis == 'grid':
+        return 'comparison'
+    if _is_tapered_from_descriptor(descriptor):
+        return 'funnel'
+    if has_connectors:
+        return 'timeline'
+    return 'process'
+
+
+def _detect_layout_type(stage_centers: Dict[int, Tuple[int, int]],
+                        stage_boxes: Dict[int, Tuple[int, int, int, int]] = None) \
         -> Tuple[str, str, Optional[Tuple[int, int]]]:
-    """Detect layout type from stage center positions."""
+    """Detect layout type from stage center positions.
+
+    stage_boxes: optional dict {stage_idx: (x, y, cx, cy)} for overlap detection.
+    """
     if len(stage_centers) < 2:
         return ('unknown', '', None)
 
@@ -1272,21 +1530,76 @@ def _detect_layout_type(stage_centers: Dict[int, Tuple[int, int]]) \
     coverage = 360 - max_gap
 
     if coverage > 200:
-        # Check clockwise vs CCW: are stages ordered CW from top?
-        angles_from_top = [(a + 90) % 360 for a in angles]
-        is_cw = all(angles_from_top[i] <= angles_from_top[i + 1]
-                     for i in range(len(angles_from_top) - 1))
-        return ('radial', 'CW' if is_cw else 'CCW', (cent_x, cent_y))
+        # Guard: if stages have very similar aspect ratios AND the center
+        # spread is small relative to stage size, this is a stacked linear
+        # layout (e.g. funnel) where X offsets create false angular spread.
+        # True radials have stages arranged around a ring with centers well
+        # separated relative to their size, or stages with varied aspect ratios
+        # (e.g. alternating tall/wide cards in a circular arrangement).
+        has_heavy_overlap = False
+        if stage_boxes and len(stage_boxes) >= 2:
+            aspects = []
+            avg_size = 0
+            for bx, by, bcx, bcy in stage_boxes.values():
+                aspects.append(bcx / max(bcy, 1))
+                avg_size += (bcx + bcy) / 2
+            avg_size /= len(stage_boxes)
+            # Check aspect ratio consistency — all similar = likely stacked
+            min_asp = min(aspects)
+            max_asp = max(aspects)
+            aspect_variation = max_asp / max(min_asp, 0.01)
+            # Check center spread relative to average stage size
+            spread = math.sqrt(x_range**2 + y_range**2)
+            spread_ratio = spread / max(avg_size, 1)
+            # Stacked linear: uniform aspect + small spread relative to size
+            if aspect_variation < 2.0 and spread_ratio < 1.5:
+                has_heavy_overlap = True
 
-    # Linear
+        if not has_heavy_overlap:
+            # Check clockwise vs CCW: are stages ordered CW from top?
+            angles_from_top = [(a + 90) % 360 for a in angles]
+            is_cw = all(angles_from_top[i] <= angles_from_top[i + 1]
+                         for i in range(len(angles_from_top) - 1))
+            return ('radial', 'CW' if is_cw else 'CCW', (cent_x, cent_y))
+
+    # Linear vs grid
+    # When aspect ratio is close to 1, check if stages overlap heavily along
+    # one axis — that indicates a tapered linear layout (funnel) where each
+    # stage is offset diagonally. Use the overlap axis to determine orientation.
     if x_range > y_range * 1.5:
         direction = 'L2R' if xs[0] < xs[-1] else 'R2L'
         return ('linear_h', direction, None)
     elif y_range > x_range * 1.5:
         direction = 'T2B' if ys[0] < ys[-1] else 'B2T'
         return ('linear_v', direction, None)
+    elif stage_boxes and len(stage_boxes) >= 2:
+        # Ambiguous aspect — check overlap pattern to break tie
+        sorted_stages = sorted(stage_boxes.keys())
+        x_overlaps = []
+        y_overlaps = []
+        for i in range(len(sorted_stages)):
+            for j in range(i + 1, len(sorted_stages)):
+                bx1, by1, bcx1, bcy1 = stage_boxes[sorted_stages[i]]
+                bx2, by2, bcx2, bcy2 = stage_boxes[sorted_stages[j]]
+                x_ov = max(0, min(bx1 + bcx1, bx2 + bcx2) - max(bx1, bx2))
+                y_ov = max(0, min(by1 + bcy1, by2 + bcy2) - max(by1, by2))
+                min_w = min(bcx1, bcx2)
+                min_h = min(bcy1, bcy2)
+                x_overlaps.append(x_ov / min_w if min_w > 0 else 0)
+                y_overlaps.append(y_ov / min_h if min_h > 0 else 0)
+        avg_x_ov = sum(x_overlaps) / len(x_overlaps) if x_overlaps else 0
+        avg_y_ov = sum(y_overlaps) / len(y_overlaps) if y_overlaps else 0
+        # Heavy X overlap → stages stacked vertically (funnel/linear_v)
+        # Heavy Y overlap → stages stacked horizontally (linear_h)
+        if avg_x_ov > 0.3 or avg_y_ov > 0.3:
+            if avg_x_ov > avg_y_ov:
+                direction = 'T2B' if ys[0] < ys[-1] else 'B2T'
+                return ('linear_v', direction, None)
+            else:
+                direction = 'L2R' if xs[0] < xs[-1] else 'R2L'
+                return ('linear_h', direction, None)
+        return ('grid', 'L2R', None)
     else:
-        # Grid-like
         return ('grid', 'L2R', None)
 
 
@@ -1532,7 +1845,9 @@ def export_svg(elements: List[ClassifiedElement], metadata: SlideMetadata,
                          f'stroke-dasharray="4,2" opacity="0.8"/>')
         elif ce.has_custom_geom:
             d = _get_custgeom_path_d(ce.element, x_off=off_x, y_off=off_y,
-                                      scale_x=scale, scale_y=scale)
+                                      scale_x=scale, scale_y=scale,
+                                      abs_x=ce.x, abs_y=ce.y,
+                                      abs_cx=ce.cx, abs_cy=ce.cy)
             if d:
                 fill = ce.fill_color if ce.fill_color else '#CCC'
                 lines.append(f'  <path d="{d}" fill="{fill}" '

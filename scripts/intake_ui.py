@@ -85,19 +85,26 @@ async def annotate_endpoint(
         f.write(content)
 
     try:
-        from auto_annotator import auto_annotate, export_interactive_svg
+        from auto_annotator import auto_annotate, export_interactive_svg, render_slide_to_png
 
         # Run auto-annotation
         result = auto_annotate(str(pptx_path), template_type)
 
+        # Render slide to PNG for background image + extract shape positions
+        png_path = UPLOAD_DIR / f"{pptx_id}_preview.png"
+        has_bg, shape_positions = render_slide_to_png(str(pptx_path), str(png_path))
+        bg_url = f"/api/slide-image/{pptx_id}" if has_bg else None
+
         # Generate interactive SVG
         svg_html = export_interactive_svg(
-            str(pptx_path), result['annotations'], result)
+            str(pptx_path), result['annotations'], result,
+            bg_image_url=bg_url, shape_positions=shape_positions)
 
-        # Store session
+        # Store session (persist shape_positions for SVG regeneration)
         _annotation_sessions[pptx_id] = {
             'pptx_path': str(pptx_path),
             'annotations': result['annotations'],
+            'shape_positions': shape_positions,
             'metadata': {
                 'template_type': result['template_type'],
                 'stage_count': result['stage_count'],
@@ -147,9 +154,15 @@ async def update_annotations(
         session['annotations'] = updated
         _save_sessions(_annotation_sessions)
 
+        # Check for existing background image + shape positions
+        png_path = UPLOAD_DIR / f"{pptx_id}_preview.png"
+        bg_url = f"/api/slide-image/{pptx_id}" if png_path.exists() else None
+        sp = session.get('shape_positions', None)
+
         # Regenerate SVG
         svg_html = export_interactive_svg(
-            session['pptx_path'], updated, session['metadata'])
+            session['pptx_path'], updated, session['metadata'],
+            bg_image_url=bg_url, shape_positions=sp)
 
         return JSONResponse({
             "status": "ok",
@@ -169,10 +182,11 @@ async def update_annotations(
 async def annotate_and_learn(
     pptx_id: str = Form(...),
     annotations: str = Form(...),
+    pending_ops: str = Form("[]"),
     name: str = Form(""),
     template_type: str = Form("auto"),
 ):
-    """Apply final annotations and run learning pipeline."""
+    """Apply final annotations, execute pending ops (delete/group/ungroup), and run learning pipeline."""
     if pptx_id not in _annotation_sessions:
         raise HTTPException(404, "Annotation session not found")
 
@@ -180,7 +194,7 @@ async def annotate_and_learn(
     pptx_path = session['pptx_path']
 
     try:
-        from auto_annotator import apply_annotations
+        from auto_annotator import apply_annotations, apply_shape_modifications
         from template_learner import learn_template
         from db_schema_v2 import get_db
         from slide_analyzer import (
@@ -192,10 +206,16 @@ async def annotate_and_learn(
         from pptx import Presentation
 
         updated_annotations = json.loads(annotations)
+        ops = json.loads(pending_ops) if pending_ops else []
 
         # Apply annotations to a copy of the PPTX
         annotated_path = str(Path(pptx_path).with_suffix('.annotated.pptx'))
         apply_annotations(pptx_path, updated_annotations, annotated_path)
+
+        # Apply pending shape modifications (delete/group/ungroup) to the annotated PPTX
+        if ops:
+            mod_count = apply_shape_modifications(annotated_path, ops, annotated_path)
+            print(f"  Applied {mod_count} shape modifications")
 
         # Derive template name
         if not name:
@@ -221,16 +241,33 @@ async def annotate_and_learn(
         sp_tree = slide._element.find(
             '{%s}cSld/{%s}spTree' % (NS['p'], NS['p']))
         theme_colors = extract_theme_colors(prs)
-        sa_elements = sa_classify(sp_tree, theme_colors, verbose=False)
-        sa_meta = sa_metadata(sa_elements)
+
+        # Reconstruct descriptor from just-learned template for authoritative classification
+        db = get_db()
+        elements = db.get_elements(template_id)
+        template = db.get_template(template_id)
+        _desc = None
+        if template and template.layout_descriptor_json:
+            try:
+                from layout_descriptor import LayoutDescriptor
+                _desc = LayoutDescriptor.from_dict(
+                    json.loads(template.layout_descriptor_json))
+            except Exception:
+                pass
+
+        sa_elements = sa_classify(sp_tree, theme_colors, verbose=False,
+                                  descriptor=_desc)
+        sa_meta = sa_metadata(sa_elements, descriptor=_desc)
         export_svg(sa_elements, sa_meta, theme_colors,
                    annotated_path, str(svg_path))
 
         # Build extraction summary
-        db = get_db()
-        elements = db.get_elements(template_id)
-        template = db.get_template(template_id)
         summary = _build_summary(template, elements, sa_meta)
+
+        # Check genome completeness (Phase 6)
+        from template_learner import check_genome_completeness
+        genome_status = check_genome_completeness(name)
+        summary["genome"] = genome_status
 
         # Copy SVG to intake dir for serving
         svg_filename = f"{name}.learned.svg"
@@ -246,6 +283,7 @@ async def annotate_and_learn(
             "template_id": template_id,
             "svg_url": f"/api/svg/{svg_filename}",
             "summary": summary,
+            "genome_status": genome_status,
         })
 
     except Exception as e:
@@ -255,6 +293,18 @@ async def annotate_and_learn(
             "error": str(e),
             "traceback": traceback.format_exc(),
         }, status_code=500)
+
+
+# =========================================================================
+# Genome Status Endpoint (Phase 6)
+# =========================================================================
+
+@app.get("/api/genome-status/{template_name}")
+async def genome_status(template_name: str):
+    """Check genome completeness for a learned template."""
+    from template_learner import check_genome_completeness
+    status = check_genome_completeness(template_name)
+    return JSONResponse(status)
 
 
 # =========================================================================
@@ -310,15 +360,27 @@ async def learn_template_endpoint(
         sp_tree = slide._element.find(
             '{%s}cSld/{%s}spTree' % (NS['p'], NS['p']))
         theme_colors = extract_theme_colors(prs)
-        sa_elements = sa_classify(sp_tree, theme_colors, verbose=False)
-        sa_meta = sa_metadata(sa_elements)
+
+        # Reconstruct descriptor from learned template for authoritative classification
+        db = get_db()
+        template = db.get_template(template_id)
+        _desc = None
+        if template and template.layout_descriptor_json:
+            try:
+                from layout_descriptor import LayoutDescriptor
+                _desc = LayoutDescriptor.from_dict(
+                    json.loads(template.layout_descriptor_json))
+            except Exception:
+                pass
+
+        sa_elements = sa_classify(sp_tree, theme_colors, verbose=False,
+                                  descriptor=_desc)
+        sa_meta = sa_metadata(sa_elements, descriptor=_desc)
         export_svg(sa_elements, sa_meta, theme_colors,
                    str(pptx_path), str(svg_path))
 
         # Build extraction summary
-        db = get_db()
         elements = db.get_elements(template_id)
-        template = db.get_template(template_id)
 
         summary = _build_summary(template, elements, sa_meta)
 
@@ -336,6 +398,15 @@ async def learn_template_endpoint(
             "error": str(e),
             "traceback": traceback.format_exc(),
         }, status_code=500)
+
+
+@app.get("/api/slide-image/{pptx_id}")
+async def get_slide_image(pptx_id: str):
+    """Serve a rendered slide PNG for SVG background."""
+    png_path = UPLOAD_DIR / f"{pptx_id}_preview.png"
+    if not png_path.exists():
+        raise HTTPException(404, "Slide image not found")
+    return FileResponse(png_path, media_type="image/png")
 
 
 @app.get("/api/svg/{filename}")
@@ -685,7 +756,7 @@ INTAKE_HTML = r"""<!DOCTYPE html>
   .anno-shape:hover { opacity: 1 !important; stroke-width: 3px !important;
                       filter: brightness(1.2); cursor: pointer; }
   .anno-shape.selected { opacity: 1 !important; stroke-width: 3px !important;
-                         stroke: #3b82f6 !important;
+                         stroke: #3b82f6 !important; fill: rgba(59,130,246,0.2) !important;
                          stroke-dasharray: none !important;
                          filter: drop-shadow(0 0 8px rgba(59,130,246,0.9));
                          animation: pulse-shape 1s ease-in-out 3; }
@@ -760,6 +831,25 @@ INTAKE_HTML = r"""<!DOCTYPE html>
   .anno-item .anno-edit-btn { background: none; border: none; cursor: pointer;
                               font-size: 14px; color: #94a3b8; padding: 2px; }
   .anno-item .anno-edit-btn:hover { color: #3b82f6; }
+
+  /* Multi-select checkbox */
+  .anno-item .anno-check { width: 14px; height: 14px; flex-shrink: 0; accent-color: #3b82f6;
+                           cursor: pointer; margin: 0; }
+  .anno-item.multi-selected { border-color: #f59e0b; background: #fffbeb; }
+
+  /* Shape toolbar */
+  .anno-toolbar { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap;
+                  align-items: center; }
+  .anno-toolbar .toolbar-btn { padding: 4px 12px; border: 1px solid #e2e8f0; border-radius: 5px;
+                                font-size: 12px; font-weight: 600; cursor: pointer;
+                                background: #fff; transition: all 0.15s; display: flex;
+                                align-items: center; gap: 4px; }
+  .anno-toolbar .toolbar-btn:hover:not(:disabled) { border-color: #3b82f6; background: #eff6ff; }
+  .anno-toolbar .toolbar-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .anno-toolbar .toolbar-btn.danger { color: #dc2626; }
+  .anno-toolbar .toolbar-btn.danger:hover:not(:disabled) { border-color: #dc2626; background: #fef2f2; }
+  .anno-toolbar .toolbar-sep { width: 1px; height: 20px; background: #e2e8f0; }
+  .anno-toolbar .select-count { font-size: 11px; color: #64748b; margin-left: 4px; }
 
   /* Learn button row */
   .anno-actions { margin-top: 16px; padding-top: 12px; border-top: 1px solid #e2e8f0;
@@ -859,6 +949,22 @@ INTAKE_HTML = r"""<!DOCTYPE html>
           <span class="cat-pill" data-cat="visual">Visual</span>
           <span class="cat-pill" data-cat="decorative">Decorative</span>
           <span class="cat-pill" data-cat="contextual">Contextual</span>
+        </div>
+        <div class="anno-toolbar" id="annoToolbar">
+          <button class="toolbar-btn" id="tbSelectAll" onclick="toggleSelectAll()" title="Select/deselect all visible">
+            <input type="checkbox" style="pointer-events:none; margin:0;" id="tbSelectAllCb"> All
+          </button>
+          <div class="toolbar-sep"></div>
+          <button class="toolbar-btn danger" id="tbDelete" disabled onclick="deleteSelected()" title="Delete selected shapes">
+            &#128465; Delete
+          </button>
+          <button class="toolbar-btn" id="tbGroup" disabled onclick="groupSelected()" title="Group selected shapes into one group">
+            &#128193; Group
+          </button>
+          <button class="toolbar-btn" id="tbUngroup" disabled onclick="ungroupSelected()" title="Ungroup selected group into children">
+            &#128194; Ungroup
+          </button>
+          <span class="select-count" id="tbSelectCount"></span>
         </div>
         <div class="anno-list" id="annoList">
           <!-- Items rendered by JS -->
@@ -988,6 +1094,8 @@ let annoState = {
   selectedShapeId: null,
   editingShapeId: null,
   filterCat: 'all',
+  multiSelected: new Set(),       // shape_id strings for multi-select
+  pendingOps: [],                 // {op: 'delete'|'group'|'ungroup', shape_ids: [...], group_name: ''}
 };
 
 // =============================================================================
@@ -1030,6 +1138,8 @@ annoForm.addEventListener('submit', async (e) => {
       annoState.pptxId = data.pptx_id;
       annoState.annotations = data.annotations;
       annoState.selectedShapeId = null;
+      annoState.multiSelected = new Set();
+      annoState.pendingOps = [];
 
       // Set detected info
       document.getElementById('annoDetectedInfo').textContent =
@@ -1111,7 +1221,7 @@ function setupSvgInteractivity() {
 
   // Click on SVG background deselects
   annoSvgWrap.addEventListener('click', (e) => {
-    if (e.target === annoSvgWrap || e.target.tagName === 'svg' || e.target.tagName === 'rect' && !e.target.classList.contains('anno-shape')) {
+    if (e.target === annoSvgWrap || e.target.tagName === 'svg' || e.target.tagName === 'image' || (e.target.tagName === 'rect' && !e.target.classList.contains('anno-shape'))) {
       selectShape(null);
     }
   });
@@ -1165,23 +1275,31 @@ function renderAnnoList() {
 
   // Render items
   annoList.innerHTML = anns.map(ann => {
-    const isEditing = annoState.editingShapeId === String(ann.shape_id);
-    const isSelected = annoState.selectedShapeId === String(ann.shape_id);
+    const sid = String(ann.shape_id);
+    const isEditing = annoState.editingShapeId === sid;
+    const isSelected = annoState.selectedShapeId === sid;
+    const isMulti = annoState.multiSelected.has(sid);
+    const depthPad = (ann.depth || 0) * 12;
+    const isGroup = ann.xml_tag === 'grpSp';
     return `
-      <div class="anno-item ${isSelected ? 'selected' : ''} ${isEditing ? 'editing' : ''}"
-           data-shape-id="${ann.shape_id}">
+      <div class="anno-item ${isSelected ? 'selected' : ''} ${isEditing ? 'editing' : ''} ${isMulti ? 'multi-selected' : ''}"
+           data-shape-id="${sid}" style="padding-left:${10 + depthPad}px">
+        <input type="checkbox" class="anno-check" ${isMulti ? 'checked' : ''}
+               onclick="event.stopPropagation(); toggleMultiSelect('${sid}')"
+               data-shape-id="${sid}">
         <div class="cat-dot" data-cat="${ann.category}"></div>
+        ${isGroup ? '<span style="font-size:10px;color:#94a3b8;margin-right:2px;" title="Group">&#128193;</span>' : ''}
         <div class="anno-name">
           ${isEditing
             ? `<input type="text" value="${escapeHtml(ann.suggested_name)}"
-                      data-shape-id="${ann.shape_id}"
-                      onkeydown="handleNameKeydown(event, '${ann.shape_id}')"
-                      onblur="commitNameEdit('${ann.shape_id}', this.value)">`
+                      data-shape-id="${sid}"
+                      onkeydown="handleNameKeydown(event, '${sid}')"
+                      onblur="commitNameEdit('${sid}', this.value)">`
             : escapeHtml(ann.suggested_name)}
         </div>
         ${ann.stage_index >= 0 ? `<span class="anno-stage">S${ann.stage_index + 1}</span>` : ''}
         <span class="anno-conf">${Math.round(ann.confidence * 100)}%</span>
-        <button class="anno-edit-btn" onclick="event.stopPropagation(); startEditing('${ann.shape_id}')"
+        <button class="anno-edit-btn" onclick="event.stopPropagation(); startEditing('${sid}')"
                 title="Edit name">&#9998;</button>
       </div>
     `;
@@ -1229,6 +1347,190 @@ function commitNameEdit(shapeId, newName) {
   renderAnnoList();
 }
 
+// =============================================================================
+// Multi-select & Toolbar (Delete / Group / Ungroup)
+// =============================================================================
+function toggleMultiSelect(shapeId) {
+  if (annoState.multiSelected.has(shapeId)) {
+    annoState.multiSelected.delete(shapeId);
+  } else {
+    annoState.multiSelected.add(shapeId);
+  }
+  updateToolbar();
+  renderAnnoList();
+}
+
+function toggleSelectAll() {
+  const filter = annoState.filterCat;
+  const visible = annoState.annotations.filter(a =>
+    filter === 'all' || a.category === filter);
+  const allChecked = visible.every(a => annoState.multiSelected.has(String(a.shape_id)));
+  if (allChecked) {
+    visible.forEach(a => annoState.multiSelected.delete(String(a.shape_id)));
+  } else {
+    visible.forEach(a => annoState.multiSelected.add(String(a.shape_id)));
+  }
+  updateToolbar();
+  renderAnnoList();
+}
+
+function updateToolbar() {
+  const count = annoState.multiSelected.size;
+  document.getElementById('tbSelectCount').textContent =
+    count > 0 ? `${count} selected` : '';
+  document.getElementById('tbDelete').disabled = count === 0;
+  document.getElementById('tbGroup').disabled = count < 2;
+  // Ungroup: enabled only if exactly 1 grpSp is selected
+  const sel = [...annoState.multiSelected];
+  const singleGroup = sel.length === 1 &&
+    annoState.annotations.find(a => String(a.shape_id) === sel[0] && a.xml_tag === 'grpSp');
+  document.getElementById('tbUngroup').disabled = !singleGroup;
+  // Update select-all checkbox
+  const filter = annoState.filterCat;
+  const visible = annoState.annotations.filter(a =>
+    filter === 'all' || a.category === filter);
+  const cb = document.getElementById('tbSelectAllCb');
+  cb.checked = visible.length > 0 && visible.every(a => annoState.multiSelected.has(String(a.shape_id)));
+  cb.indeterminate = !cb.checked && visible.some(a => annoState.multiSelected.has(String(a.shape_id)));
+}
+
+async function deleteSelected() {
+  const ids = [...annoState.multiSelected];
+  if (ids.length === 0) return;
+  if (!confirm(`Delete ${ids.length} shape(s)? They will be removed from the PPTX and excluded from learning.`)) return;
+
+  // Add pending delete op
+  annoState.pendingOps.push({ op: 'delete', shape_ids: ids });
+
+  // Remove from annotations list
+  annoState.annotations = annoState.annotations.filter(a => !ids.includes(String(a.shape_id)));
+  annoState.multiSelected.clear();
+
+  // Remove from SVG
+  ids.forEach(sid => {
+    const svgEl = annoSvgWrap.querySelector(`.anno-shape[data-shape-id="${sid}"]`);
+    if (svgEl) svgEl.remove();
+    // Also remove associated text labels
+    const textEls = annoSvgWrap.querySelectorAll(`text`);
+    // Text elements don't have shape-id, just visually disappear with the shape
+  });
+
+  updateToolbar();
+  renderAnnoList();
+  annoStatusBar.className = 'status success';
+  annoStatusBar.textContent = `Deleted ${ids.length} shape(s). Changes will apply when you click "Apply & Learn".`;
+}
+
+async function groupSelected() {
+  const ids = [...annoState.multiSelected];
+  if (ids.length < 2) return;
+  const groupName = prompt('Enter a name for the new group:', 'New Group');
+  if (!groupName) return;
+
+  // Add pending group op
+  annoState.pendingOps.push({ op: 'group', shape_ids: ids, group_name: groupName });
+
+  // In the annotations, compute bounding box of selected shapes
+  const selected = annoState.annotations.filter(a => ids.includes(String(a.shape_id)));
+  const minX = Math.min(...selected.map(a => a.x));
+  const minY = Math.min(...selected.map(a => a.y));
+  const maxX = Math.max(...selected.map(a => a.x + a.cx));
+  const maxY = Math.max(...selected.map(a => a.y + a.cy));
+
+  // Create a synthetic group annotation
+  const groupId = 'grp_' + Date.now();
+  const groupAnn = {
+    shape_id: groupId,
+    current_name: groupName,
+    suggested_name: groupName,
+    confidence: 1.0,
+    category: 'structural',
+    x: minX, y: minY, cx: maxX - minX, cy: maxY - minY,
+    depth: Math.min(...selected.map(a => a.depth || 0)),
+    stage_index: selected[0].stage_index,
+    role: 'group',
+    xml_tag: 'grpSp',
+    fill_color: '',
+    has_text: false,
+    text_preview: '',
+    _children: ids,  // track children for the backend
+  };
+
+  // Increase depth of grouped children
+  selected.forEach(a => { a.depth = (a.depth || 0) + 1; });
+
+  // Insert group annotation before its first child, then move children after it
+  const firstIdx = Math.min(...ids.map(id =>
+    annoState.annotations.findIndex(a => String(a.shape_id) === id)));
+  // Remove selected from current positions
+  annoState.annotations = annoState.annotations.filter(a => !ids.includes(String(a.shape_id)));
+  // Insert group + children at the first position
+  annoState.annotations.splice(firstIdx, 0, groupAnn, ...selected);
+
+  annoState.multiSelected.clear();
+  updateToolbar();
+  renderAnnoList();
+  // Refresh SVG via server
+  await refreshSvg();
+  annoStatusBar.className = 'status success';
+  annoStatusBar.textContent = `Grouped ${ids.length} shapes into "${groupName}". Changes apply on "Apply & Learn".`;
+}
+
+async function ungroupSelected() {
+  const ids = [...annoState.multiSelected];
+  if (ids.length !== 1) return;
+  const groupId = ids[0];
+  const groupAnn = annoState.annotations.find(a => String(a.shape_id) === groupId);
+  if (!groupAnn || groupAnn.xml_tag !== 'grpSp') {
+    alert('Please select exactly one group to ungroup.');
+    return;
+  }
+  if (!confirm(`Ungroup "${groupAnn.suggested_name}"? Its children will be promoted to the parent level.`)) return;
+
+  // Add pending ungroup op
+  annoState.pendingOps.push({ op: 'ungroup', shape_ids: [groupId] });
+
+  // Find children (annotations right after the group with higher depth)
+  const groupIdx = annoState.annotations.indexOf(groupAnn);
+  const groupDepth = groupAnn.depth || 0;
+  const children = [];
+  for (let i = groupIdx + 1; i < annoState.annotations.length; i++) {
+    if ((annoState.annotations[i].depth || 0) > groupDepth) {
+      children.push(annoState.annotations[i]);
+    } else {
+      break;
+    }
+  }
+
+  // Decrease depth of children
+  children.forEach(a => { a.depth = Math.max(0, (a.depth || 0) - 1); });
+
+  // Remove the group annotation itself (keep children in place)
+  annoState.annotations = annoState.annotations.filter(a => String(a.shape_id) !== groupId);
+
+  annoState.multiSelected.clear();
+  updateToolbar();
+  renderAnnoList();
+  await refreshSvg();
+  annoStatusBar.className = 'status success';
+  annoStatusBar.textContent = `Ungrouped "${groupAnn.suggested_name}". ${children.length} children promoted. Changes apply on "Apply & Learn".`;
+}
+
+async function refreshSvg() {
+  if (!annoState.pptxId) return;
+  try {
+    const formData = new FormData();
+    formData.append('pptx_id', annoState.pptxId);
+    formData.append('annotations', JSON.stringify(annoState.annotations));
+    const resp = await fetch('/api/annotate/update', { method: 'POST', body: formData });
+    const data = await resp.json();
+    if (data.status === 'ok') {
+      annoSvgWrap.innerHTML = data.svg_html;
+      setupSvgInteractivity();
+    }
+  } catch (err) { /* ignore refresh errors */ }
+}
+
 // Category filter
 document.getElementById('annoCatFilters').addEventListener('click', (e) => {
   const pill = e.target.closest('.cat-pill');
@@ -1237,6 +1539,7 @@ document.getElementById('annoCatFilters').addEventListener('click', (e) => {
   pill.classList.add('active');
   annoState.filterCat = pill.dataset.cat;
   renderAnnoList();
+  updateToolbar();
 });
 
 // =============================================================================
@@ -1261,6 +1564,7 @@ annoLearnBtn.addEventListener('click', async () => {
   const formData = new FormData();
   formData.append('pptx_id', annoState.pptxId);
   formData.append('annotations', JSON.stringify(annoState.annotations));
+  formData.append('pending_ops', JSON.stringify(annoState.pendingOps));
   formData.append('name', name);
   formData.append('template_type', type);
 
@@ -1271,6 +1575,8 @@ annoLearnBtn.addEventListener('click', async () => {
     if (data.status === 'ok') {
       annoStatusBar.className = 'status success';
       annoStatusBar.textContent = `Template "${data.template_id}" learned successfully!`;
+      annoState.pendingOps = [];
+      annoState.multiSelected.clear();
 
       // Show learn results
       const svgFilename = data.svg_url.split('/').pop();
@@ -1410,6 +1716,40 @@ function renderSummary(s, panel) {
         `<tr><td>${k}</td><td>${v}</td></tr>`).join('')}
     </table>
   </div>`;
+
+  // Genome completeness (Phase 6)
+  const genome = s.genome;
+  if (genome) {
+    const pct = Math.round(genome.score * 100);
+    const statusColor = genome.complete ? '#22c55e' : (pct >= 70 ? '#f59e0b' : '#ef4444');
+    const statusText = genome.complete ? 'COMPLETE' : `${genome.missing.length} MISSING`;
+    html += `<div class="section"><h4>Template Genome</h4>
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px;">
+        <div style="width:48px;height:48px;border-radius:50%;background:${statusColor};
+             display:flex;align-items:center;justify-content:center;color:white;font-weight:bold;font-size:14px;">
+          ${pct}%
+        </div>
+        <div>
+          <div style="font-weight:600;color:${statusColor}">${statusText}</div>
+          <div style="font-size:12px;color:#94a3b8">${genome.populated.length} of ${genome.populated.length + genome.missing.length} mandatory fields</div>
+        </div>
+      </div>`;
+    if (genome.missing.length > 0) {
+      html += `<table class="detail">
+        <tr><th>Missing Field</th><th>Category</th></tr>
+        ${genome.missing.map(m => `<tr><td style="color:#ef4444">${m.field}</td><td>${m.category}</td></tr>`).join('')}
+      </table>`;
+    }
+    html += `<table class="detail" style="margin-top:8px;">
+      <tr><th>Populated Field</th><th>Value</th></tr>
+      ${genome.populated.map(p => {
+        const val = typeof p.value === 'object' ? JSON.stringify(p.value) : String(p.value);
+        const short = val.length > 40 ? val.substring(0,37) + '...' : val;
+        return `<tr><td style="color:#22c55e">${p.field}</td><td title="${val.replace(/"/g,'&quot;')}">${short}</td></tr>`;
+      }).join('')}
+    </table>
+    </div>`;
+  }
 
   html += `<div class="section"><h4>All Elements</h4>
     <table class="detail">

@@ -612,7 +612,11 @@ class AutoScaler:
         # Circular infographics use custom Bezier freeform geometry arranged
         # in a ring. Detect BEFORE companion families so radial elements can
         # be excluded from companion processing.
-        radial_result = find_radial_infographic(sp_tree, verbose=self.verbose)
+        radial_result = None
+        if desc.axis not in ('vertical', 'horizontal'):
+            radial_result = find_radial_infographic(sp_tree, verbose=self.verbose)
+        elif self.verbose:
+            print(f"\n  Skipping radial detection: descriptor axis={desc.axis}")
         radial_container = None
         radial_source_els = []
         radial_generated_els = []

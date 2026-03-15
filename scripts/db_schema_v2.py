@@ -142,6 +142,12 @@ class ShapeElement:
     parent_id: Optional[str]
     z_order: int
 
+    # Element role (Phase 2: unified element registry)
+    element_role: Optional[str] = None  # stage_unit, stage_internal, stage_companion, external_companion, fixed, structural_decoration
+
+    # Multi-family support (Phase 4)
+    family_index: int = 0  # 0 = primary family, 1+ = additional families
+
     created_at: str = ""
 
 
@@ -295,6 +301,12 @@ class TemplateDB:
                 parent_id TEXT REFERENCES shape_elements(id),
                 z_order INTEGER,
 
+                -- Element role (Phase 2)
+                element_role TEXT,
+
+                -- Multi-family support (Phase 4)
+                family_index INTEGER DEFAULT 0,
+
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -345,6 +357,8 @@ class TemplateDB:
             ("auto_fit", "TEXT DEFAULT 'normal'"),
             ("max_chars", "INTEGER DEFAULT 0"),
             ("content_hint", "TEXT DEFAULT ''"),
+            ("element_role", "TEXT"),
+            ("family_index", "INTEGER DEFAULT 0"),
         ]
         for col_name, col_type in new_cols:
             if col_name not in existing:
@@ -551,8 +565,8 @@ class TemplateDB:
                 text_runs, paragraph_count, line_spacing,
                 space_before, space_after, text_inset,
                 text_wrap, auto_fit, max_chars, content_hint,
-                parent_id, z_order, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                parent_id, z_order, element_role, family_index, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             element.id, element.template_id,
             element.semantic_name, element.semantic_pattern,
@@ -570,7 +584,8 @@ class TemplateDB:
             element.text_runs, element.paragraph_count, element.line_spacing,
             element.space_before, element.space_after, element.text_inset,
             element.text_wrap, element.auto_fit, element.max_chars, element.content_hint,
-            element.parent_id, element.z_order, element.created_at or now
+            element.parent_id, element.z_order, element.element_role,
+            element.family_index, element.created_at or now
         ))
 
         conn.commit()
@@ -642,6 +657,8 @@ class TemplateDB:
                 content_hint=row['content_hint'] or '',
                 parent_id=row['parent_id'],
                 z_order=row['z_order'] or 0,
+                element_role=row['element_role'] if 'element_role' in row.keys() else None,
+                family_index=row['family_index'] if 'family_index' in row.keys() else 0,
                 created_at=row['created_at']
             ))
 

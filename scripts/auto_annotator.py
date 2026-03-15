@@ -13,6 +13,7 @@ Usage:
 
 import json
 import math
+import os
 import re
 import sys
 from copy import deepcopy
@@ -33,12 +34,89 @@ from slide_analyzer import (
     _get_preset_geom, _get_text_content, _get_custgeom_path_d,
     _svg_escape, resolve_color, ROLE_COLORS,
 )
+from layout_descriptor import find_repeating_structure, learn as ld_learn
 
 # OOXML namespaces (for sp_tree lookup)
 NS = {
     'a': NS_A,
     'p': NS_P,
 }
+
+# ---------------------------------------------------------------------------
+# Slide-to-PNG rendering via PowerPoint COM
+# ---------------------------------------------------------------------------
+
+def render_slide_to_png(pptx_path: str, output_png: str,
+                        slide_index: int = 0,
+                        width_px: int = 1920):
+    """Render a PPTX slide to PNG using PowerPoint COM automation.
+
+    Returns (success: bool, shape_positions: dict).
+    shape_positions maps shape_id (str) → (x, y, cx, cy) in EMU,
+    giving the ACTUAL rendered position of every shape as PowerPoint sees it.
+    """
+    try:
+        import win32com.client
+        import pythoncom
+    except ImportError:
+        return False, {}
+
+    abs_pptx = str(Path(pptx_path).resolve())
+    abs_png = str(Path(output_png).resolve())
+
+    # Ensure output directory exists
+    os.makedirs(os.path.dirname(abs_png) or '.', exist_ok=True)
+
+    # 1 point = 12700 EMU
+    PT_TO_EMU = 12700
+
+    def _collect_shape_positions(shapes):
+        """Recursively collect shape positions in EMU (absolute slide coords).
+
+        PowerPoint COM gives GroupItems positions in absolute slide coordinates
+        (not relative to group), so no offset accumulation needed.
+        """
+        positions = {}
+        for i in range(1, shapes.Count + 1):
+            shape = shapes(i)
+            sid = str(shape.Id)
+            positions[sid] = (
+                int(shape.Left * PT_TO_EMU),
+                int(shape.Top * PT_TO_EMU),
+                int(shape.Width * PT_TO_EMU),
+                int(shape.Height * PT_TO_EMU),
+            )
+            # Recurse into groups (try GroupItems regardless of Type)
+            try:
+                positions.update(_collect_shape_positions(shape.GroupItems))
+            except Exception:
+                pass
+        return positions
+
+    try:
+        pythoncom.CoInitialize()
+        pp = win32com.client.Dispatch("PowerPoint.Application")
+        pres = pp.Presentations.Open(abs_pptx, ReadOnly=True, WithWindow=False)
+        slide = pres.Slides(slide_index + 1)  # 1-based
+
+        # Export slide as PNG
+        slide.Export(abs_png, "PNG", width_px)
+
+        # Collect shape positions from PowerPoint's layout engine
+        shape_positions = _collect_shape_positions(slide.Shapes)
+
+        pres.Close()
+        pp.Quit()
+        return os.path.exists(abs_png), shape_positions
+    except Exception as e:
+        print(f"[render_slide_to_png] PowerPoint COM failed: {e}")
+        return False, {}
+    finally:
+        try:
+            pythoncom.CoUninitialize()
+        except Exception:
+            pass
+
 
 # ---------------------------------------------------------------------------
 # Template type -> Item keyword mapping
@@ -265,8 +343,18 @@ def auto_annotate(pptx_path: str, template_type: str = 'auto') -> dict:
         '{%s}cSld/{%s}spTree' % (NS_P, NS_P))
 
     theme_colors = extract_theme_colors(prs)
-    elements = classify_elements(sp_tree, theme_colors, verbose=False)
-    metadata = compute_metadata(elements)
+
+    # Run descriptor analysis first — authoritative structure detection
+    descriptor = None
+    try:
+        parent_grp, is_virtual, _ = find_repeating_structure(sp_tree)
+        descriptor = ld_learn(parent_grp, source_template=pptx_path)
+    except Exception:
+        pass  # Fallback to heuristic path
+
+    elements = classify_elements(sp_tree, theme_colors, verbose=False,
+                                 descriptor=descriptor)
+    metadata = compute_metadata(elements, descriptor=descriptor)
 
     # Determine item keyword
     keyword = _detect_item_keyword(metadata.template_class, template_type)
@@ -367,12 +455,205 @@ def apply_annotations(pptx_path: str, annotations: list, output_path: str):
     return renamed
 
 
+def apply_shape_modifications(pptx_path: str, operations: list,
+                              output_path: str) -> int:
+    """Apply structural modifications (delete/group/ungroup) to a PPTX file.
+
+    Args:
+        pptx_path: Source PPTX file
+        operations: List of operation dicts:
+            - {'op': 'delete', 'shape_ids': [str, ...]}
+            - {'op': 'group', 'shape_ids': [str, ...], 'group_name': str}
+            - {'op': 'ungroup', 'shape_ids': [str]}  (single grpSp id)
+        output_path: Where to save the modified PPTX
+
+    Returns:
+        Number of modifications applied
+    """
+    prs = Presentation(pptx_path)
+    slide = prs.slides[0]
+    sp_tree = slide._element.find(
+        '{%s}cSld/{%s}spTree' % (NS_P, NS_P))
+
+    mod_count = 0
+
+    def _find_element_by_id(root, shape_id):
+        """Find the sp/grpSp/cxnSp/pic element whose cNvPr has the given id."""
+        for el in root.iter():
+            tag = _get_tag(el)
+            if tag in ('sp', 'grpSp', 'cxnSp', 'pic'):
+                for child in el:
+                    if _get_tag(child) in ('nvSpPr', 'nvGrpSpPr', 'nvCxnSpPr', 'nvPicPr'):
+                        cnv = child.find('{%s}cNvPr' % NS_P)
+                        if cnv is None:
+                            cnv = child.find('{%s}cNvPr' % NS_A)
+                        if cnv is not None and cnv.get('id') == str(shape_id):
+                            return el
+        return None
+
+    def _find_parent(root, target):
+        """Find the parent element of target in the XML tree."""
+        for el in root.iter():
+            for child in el:
+                if child is target:
+                    return el
+        return None
+
+    for op in operations:
+        op_type = op.get('op')
+        shape_ids = op.get('shape_ids', [])
+
+        if op_type == 'delete':
+            for sid in shape_ids:
+                el = _find_element_by_id(sp_tree, sid)
+                if el is not None:
+                    parent = _find_parent(sp_tree, el)
+                    if parent is not None:
+                        parent.remove(el)
+                        mod_count += 1
+                        print(f'  Deleted shape id={sid}')
+
+        elif op_type == 'group':
+            group_name = op.get('group_name', 'Group')
+            elements_to_group = []
+            for sid in shape_ids:
+                el = _find_element_by_id(sp_tree, sid)
+                if el is not None:
+                    elements_to_group.append((sid, el))
+
+            if len(elements_to_group) < 2:
+                continue
+
+            # Find the common parent (should all be siblings)
+            parents = set()
+            for _, el in elements_to_group:
+                p = _find_parent(sp_tree, el)
+                if p is not None:
+                    parents.add(id(p))
+
+            if len(parents) != 1:
+                print(f'  Warning: Cannot group shapes from different parents, skipping')
+                continue
+
+            common_parent = _find_parent(sp_tree, elements_to_group[0][1])
+
+            # Compute bounding box in EMU
+            xs, ys, x2s, y2s = [], [], [], []
+            for _, el in elements_to_group:
+                xf = _get_xfrm_vals(el)
+                if xf:
+                    xs.append(xf[0]); ys.append(xf[1])
+                    x2s.append(xf[0] + xf[2]); y2s.append(xf[1] + xf[3])
+            if not xs:
+                continue
+            grp_x = min(xs); grp_y = min(ys)
+            grp_cx = max(x2s) - grp_x; grp_cy = max(y2s) - grp_y
+
+            # Find insertion index (where the first element currently is)
+            first_el = elements_to_group[0][1]
+            insert_idx = list(common_parent).index(first_el)
+
+            # Build grpSp XML
+            A = NS_A
+            P = NS_P
+            nsmap = {
+                'a': A,
+                'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+                'p': P,
+            }
+
+            # Allocate a new unique id for the group
+            max_id = 0
+            for cnv in sp_tree.iter('{%s}cNvPr' % P):
+                try:
+                    max_id = max(max_id, int(cnv.get('id', '0')))
+                except ValueError:
+                    pass
+            for cnv in sp_tree.iter('{%s}cNvPr' % A):
+                try:
+                    max_id = max(max_id, int(cnv.get('id', '0')))
+                except ValueError:
+                    pass
+            new_id = max_id + 1
+
+            grp_sp = etree.SubElement(common_parent, '{%s}grpSp' % P)
+            # nvGrpSpPr
+            nv = etree.SubElement(grp_sp, '{%s}nvGrpSpPr' % P)
+            cnvpr = etree.SubElement(nv, '{%s}cNvPr' % P)
+            cnvpr.set('id', str(new_id))
+            cnvpr.set('name', group_name)
+            etree.SubElement(nv, '{%s}cNvGrpSpPr' % P)
+            etree.SubElement(nv, '{%s}nvPr' % P)
+
+            # grpSpPr with transform
+            grp_sp_pr = etree.SubElement(grp_sp, '{%s}grpSpPr' % P)
+            xfrm = etree.SubElement(grp_sp_pr, '{%s}xfrm' % A)
+            off = etree.SubElement(xfrm, '{%s}off' % A)
+            off.set('x', str(grp_x)); off.set('y', str(grp_y))
+            ext = etree.SubElement(xfrm, '{%s}ext' % A)
+            ext.set('cx', str(grp_cx)); ext.set('cy', str(grp_cy))
+            ch_off = etree.SubElement(xfrm, '{%s}chOff' % A)
+            ch_off.set('x', str(grp_x)); ch_off.set('y', str(grp_y))
+            ch_ext = etree.SubElement(xfrm, '{%s}chExt' % A)
+            ch_ext.set('cx', str(grp_cx)); ch_ext.set('cy', str(grp_cy))
+
+            # Move elements into group (remove from parent, append to grpSp)
+            for _, el in elements_to_group:
+                common_parent.remove(el)
+                grp_sp.append(el)
+
+            # Move grpSp to the correct position
+            common_parent.remove(grp_sp)
+            common_parent.insert(insert_idx, grp_sp)
+
+            mod_count += 1
+            print(f'  Grouped {len(elements_to_group)} shapes into "{group_name}" (id={new_id})')
+
+        elif op_type == 'ungroup':
+            if not shape_ids:
+                continue
+            sid = shape_ids[0]
+            grp_el = _find_element_by_id(sp_tree, sid)
+            if grp_el is None or _get_tag(grp_el) != 'grpSp':
+                print(f'  Warning: Shape id={sid} is not a grpSp, cannot ungroup')
+                continue
+
+            parent = _find_parent(sp_tree, grp_el)
+            if parent is None:
+                continue
+
+            # Get insertion position
+            insert_idx = list(parent).index(grp_el)
+
+            # Collect children (skip nvGrpSpPr, grpSpPr — only shape elements)
+            children = []
+            for child in list(grp_el):
+                ctag = _get_tag(child)
+                if ctag in ('sp', 'grpSp', 'cxnSp', 'pic'):
+                    children.append(child)
+
+            # Remove group, insert children at its position
+            parent.remove(grp_el)
+            for i, child in enumerate(children):
+                grp_el.remove(child)  # detach from old parent
+                parent.insert(insert_idx + i, child)
+
+            mod_count += 1
+            print(f'  Ungrouped "{sid}": {len(children)} children promoted')
+
+    prs.save(output_path)
+    print(f'Applied {mod_count} shape modifications, saved to {output_path}')
+    return mod_count
+
+
 # ---------------------------------------------------------------------------
 # Interactive SVG generation with data attributes
 # ---------------------------------------------------------------------------
 
 def export_interactive_svg(pptx_path: str, annotations: list,
-                           metadata_info: dict) -> str:
+                           metadata_info: dict,
+                           bg_image_url: str = None,
+                           shape_positions: dict = None) -> str:
     """Generate an interactive SVG string with data attributes on each shape.
 
     Each shape element gets:
@@ -382,6 +663,9 @@ def export_interactive_svg(pptx_path: str, annotations: list,
       - data-stage
       - class="anno-shape"
 
+    When bg_image_url is provided, the slide is rendered as a background image
+    and all shape overlays become transparent (visible only on hover/select).
+
     Returns the SVG as a string.
     """
     prs = Presentation(pptx_path)
@@ -389,8 +673,18 @@ def export_interactive_svg(pptx_path: str, annotations: list,
     sp_tree = slide._element.find(
         '{%s}cSld/{%s}spTree' % (NS_P, NS_P))
     theme_colors = extract_theme_colors(prs)
-    elements = classify_elements(sp_tree, theme_colors, verbose=False)
-    metadata = compute_metadata(elements)
+
+    # Run descriptor analysis for authoritative stage/layout detection
+    descriptor = None
+    try:
+        parent_grp, is_virtual, _ = find_repeating_structure(sp_tree)
+        descriptor = ld_learn(parent_grp, source_template=pptx_path)
+    except Exception:
+        pass
+
+    elements = classify_elements(sp_tree, theme_colors, verbose=False,
+                                 descriptor=descriptor)
+    metadata = compute_metadata(elements, descriptor=descriptor)
 
     # Build lookup: shape_id -> annotation
     ann_map = {}
@@ -435,8 +729,27 @@ def export_interactive_svg(pptx_path: str, annotations: list,
     sx, sy = emu_to_svg(0, 0)
     sw = SLIDE_W * scale
     sh = SLIDE_H * scale
-    lines.append(f'  <rect x="{sx:.1f}" y="{sy:.1f}" width="{sw:.1f}" '
-                 f'height="{sh:.1f}" fill="#ffffff" stroke="#444" stroke-width="1"/>')
+
+    if bg_image_url:
+        # Background image mode: render the actual slide image
+        # pointer-events:none so clicks pass through to shape overlays
+        lines.append(f'  <image href="{bg_image_url}" '
+                     f'x="{sx:.1f}" y="{sy:.1f}" '
+                     f'width="{sw:.1f}" height="{sh:.1f}" '
+                     f'preserveAspectRatio="xMidYMid meet" '
+                     f'pointer-events="none"/>')
+        # Hover/selection styles for transparent overlays
+        lines.append('  <style>')
+        lines.append('    .anno-shape { pointer-events: all; cursor: pointer; }')
+        lines.append('    .anno-shape:hover { fill: currentColor; fill-opacity: 0.18; '
+                     'stroke-opacity: 1; stroke-width: 2.5; }')
+        lines.append('    .anno-shape.selected { fill: #3b82f6; fill-opacity: 0.25; '
+                     'stroke: #3b82f6; stroke-width: 2.5; }')
+        lines.append('  </style>')
+    else:
+        # Fallback: white slide background
+        lines.append(f'  <rect x="{sx:.1f}" y="{sy:.1f}" width="{sw:.1f}" '
+                     f'height="{sh:.1f}" fill="#ffffff" stroke="#444" stroke-width="1"/>')
 
     # Render each element as an interactive shape
     for i, ce in enumerate(elements):
@@ -456,9 +769,17 @@ def export_interactive_svg(pptx_path: str, annotations: list,
         if not ann:
             continue
 
-        sx_el, sy_el = emu_to_svg(ce.x, ce.y)
-        sw_el = ce.cx * scale
-        sh_el = ce.cy * scale
+        # Use PowerPoint COM positions when available (pixel-perfect alignment
+        # with the background image), fall back to classifier coordinates
+        if shape_positions and shape_id in shape_positions:
+            pp_x, pp_y, pp_cx, pp_cy = shape_positions[shape_id]
+            sx_el, sy_el = emu_to_svg(pp_x, pp_y)
+            sw_el = pp_cx * scale
+            sh_el = pp_cy * scale
+        else:
+            sx_el, sy_el = emu_to_svg(ce.x, ce.y)
+            sw_el = ce.cx * scale
+            sh_el = ce.cy * scale
         cat = ann.get('category', 'other')
         cat_color = CAT_COLORS.get(cat, '#888')
         suggested = _svg_escape(ann.get('suggested_name', ''))
@@ -477,75 +798,103 @@ def export_interactive_svg(pptx_path: str, annotations: list,
         )
 
         # Render based on element type
-        if ce.xml_tag == 'cxnSp':
-            if ce.cx < 1000:
-                # Vertical connector (zero width)
-                x1, y1 = emu_to_svg(ce.x, ce.y)
-                x2, y2 = emu_to_svg(ce.x, ce.y + ce.cy)
-            elif ce.cy < 1000:
-                # Horizontal connector (zero height)
-                x1, y1 = emu_to_svg(ce.x, ce.y)
-                x2, y2 = emu_to_svg(ce.x + ce.cx, ce.y)
-            else:
-                x1, y1 = emu_to_svg(ce.x, ce.y)
-                x2, y2 = emu_to_svg(ce.x + ce.cx, ce.y + ce.cy)
-            lines.append(
-                f'  <line x1="{x1:.1f}" y1="{y1:.1f}" '
-                f'x2="{x2:.1f}" y2="{y2:.1f}" '
-                f'stroke="{cat_color}" stroke-width="3" '
-                f'opacity="0.8" style="cursor:pointer" {data_attrs}/>')
-        elif ce.has_custom_geom:
-            d = _get_custgeom_path_d(ce.element, x_off=off_x, y_off=off_y,
-                                     scale_x=scale, scale_y=scale)
-            if d:
-                fill = ce.fill_color if ce.fill_color else '#CCC'
+        if bg_image_url:
+            # Image background mode: all shapes are transparent bounding boxes.
+            # The CSS <style> block handles hover/selection highlighting.
+            color_attr = f'color="{cat_color}"'  # for currentColor on hover
+            if ce.xml_tag == 'cxnSp':
+                if ce.cx < 1000:
+                    x1, y1 = emu_to_svg(ce.x, ce.y)
+                    x2, y2 = emu_to_svg(ce.x, ce.y + ce.cy)
+                elif ce.cy < 1000:
+                    x1, y1 = emu_to_svg(ce.x, ce.y)
+                    x2, y2 = emu_to_svg(ce.x + ce.cx, ce.y)
+                else:
+                    x1, y1 = emu_to_svg(ce.x, ce.y)
+                    x2, y2 = emu_to_svg(ce.x + ce.cx, ce.y + ce.cy)
                 lines.append(
-                    f'  <path d="{d}" fill="{fill}" '
-                    f'stroke="{cat_color}" stroke-width="1.5" '
-                    f'opacity="0.85" style="cursor:pointer" {data_attrs}/>')
+                    f'  <line x1="{x1:.1f}" y1="{y1:.1f}" '
+                    f'x2="{x2:.1f}" y2="{y2:.1f}" '
+                    f'stroke="{cat_color}" stroke-width="3" '
+                    f'opacity="0.4" {color_attr} {data_attrs}/>')
             else:
-                fill = ce.fill_color if ce.fill_color else '#EEE'
+                lines.append(
+                    f'  <rect x="{sx_el:.1f}" y="{sy_el:.1f}" '
+                    f'width="{sw_el:.1f}" height="{sh_el:.1f}" '
+                    f'fill="none" stroke="{cat_color}" '
+                    f'stroke-width="1" opacity="0.3" rx="2" '
+                    f'{color_attr} {data_attrs}/>')
+        else:
+            # Fallback mode: render shapes with fills (original behavior)
+            if ce.xml_tag == 'cxnSp':
+                if ce.cx < 1000:
+                    x1, y1 = emu_to_svg(ce.x, ce.y)
+                    x2, y2 = emu_to_svg(ce.x, ce.y + ce.cy)
+                elif ce.cy < 1000:
+                    x1, y1 = emu_to_svg(ce.x, ce.y)
+                    x2, y2 = emu_to_svg(ce.x + ce.cx, ce.y)
+                else:
+                    x1, y1 = emu_to_svg(ce.x, ce.y)
+                    x2, y2 = emu_to_svg(ce.x + ce.cx, ce.y + ce.cy)
+                lines.append(
+                    f'  <line x1="{x1:.1f}" y1="{y1:.1f}" '
+                    f'x2="{x2:.1f}" y2="{y2:.1f}" '
+                    f'stroke="{cat_color}" stroke-width="3" '
+                    f'opacity="0.8" style="cursor:pointer" {data_attrs}/>')
+            elif ce.has_custom_geom:
+                d = _get_custgeom_path_d(ce.element, x_off=off_x, y_off=off_y,
+                                         scale_x=scale, scale_y=scale,
+                                         abs_x=ce.x, abs_y=ce.y,
+                                         abs_cx=ce.cx, abs_cy=ce.cy)
+                if d:
+                    fill = ce.fill_color if ce.fill_color else '#CCC'
+                    lines.append(
+                        f'  <path d="{d}" fill="{fill}" '
+                        f'stroke="{cat_color}" stroke-width="1.5" '
+                        f'opacity="0.85" style="cursor:pointer" {data_attrs}/>')
+                else:
+                    fill = ce.fill_color if ce.fill_color else '#EEE'
+                    lines.append(
+                        f'  <rect x="{sx_el:.1f}" y="{sy_el:.1f}" '
+                        f'width="{sw_el:.1f}" height="{sh_el:.1f}" '
+                        f'fill="{fill}" stroke="{cat_color}" '
+                        f'stroke-width="1.5" opacity="0.7" rx="3" '
+                        f'style="cursor:pointer" {data_attrs}/>')
+            elif ce.has_preset_geom == 'roundRect':
+                fill = ce.fill_color if ce.fill_color else '#F5F5F5'
+                r = min(sw_el, sh_el) * 0.15
                 lines.append(
                     f'  <rect x="{sx_el:.1f}" y="{sy_el:.1f}" '
                     f'width="{sw_el:.1f}" height="{sh_el:.1f}" '
                     f'fill="{fill}" stroke="{cat_color}" '
-                    f'stroke-width="1.5" opacity="0.7" rx="3" '
+                    f'stroke-width="1.5" opacity="0.7" rx="{r:.1f}" '
                     f'style="cursor:pointer" {data_attrs}/>')
-        elif ce.has_preset_geom == 'roundRect':
-            fill = ce.fill_color if ce.fill_color else '#F5F5F5'
-            r = min(sw_el, sh_el) * 0.15
-            lines.append(
-                f'  <rect x="{sx_el:.1f}" y="{sy_el:.1f}" '
-                f'width="{sw_el:.1f}" height="{sh_el:.1f}" '
-                f'fill="{fill}" stroke="{cat_color}" '
-                f'stroke-width="1.5" opacity="0.7" rx="{r:.1f}" '
-                f'style="cursor:pointer" {data_attrs}/>')
-        elif ce.xml_tag == 'grpSp':
-            lines.append(
-                f'  <rect x="{sx_el:.1f}" y="{sy_el:.1f}" '
-                f'width="{sw_el:.1f}" height="{sh_el:.1f}" '
-                f'fill="none" stroke="{cat_color}" '
-                f'stroke-width="1.5" stroke-dasharray="6,3" '
-                f'opacity="0.6" style="cursor:pointer" {data_attrs}/>')
-        elif ce.xml_tag == 'pic':
-            lines.append(
-                f'  <rect x="{sx_el:.1f}" y="{sy_el:.1f}" '
-                f'width="{sw_el:.1f}" height="{sh_el:.1f}" '
-                f'fill="#E8E8E8" stroke="{cat_color}" '
-                f'stroke-width="1.5" opacity="0.5" '
-                f'style="cursor:pointer" {data_attrs}/>')
-        else:
-            fill = ce.fill_color if ce.fill_color else 'none'
-            fill_attr = f'fill="{fill}"' if fill != 'none' else 'fill="rgba(200,200,200,0.1)"'
-            lines.append(
-                f'  <rect x="{sx_el:.1f}" y="{sy_el:.1f}" '
-                f'width="{sw_el:.1f}" height="{sh_el:.1f}" '
-                f'{fill_attr} stroke="{cat_color}" '
-                f'stroke-width="1.5" opacity="0.6" rx="2" '
-                f'style="cursor:pointer" {data_attrs}/>')
+            elif ce.xml_tag == 'grpSp':
+                lines.append(
+                    f'  <rect x="{sx_el:.1f}" y="{sy_el:.1f}" '
+                    f'width="{sw_el:.1f}" height="{sh_el:.1f}" '
+                    f'fill="none" stroke="{cat_color}" '
+                    f'stroke-width="1.5" stroke-dasharray="6,3" '
+                    f'opacity="0.6" style="cursor:pointer" {data_attrs}/>')
+            elif ce.xml_tag == 'pic':
+                lines.append(
+                    f'  <rect x="{sx_el:.1f}" y="{sy_el:.1f}" '
+                    f'width="{sw_el:.1f}" height="{sh_el:.1f}" '
+                    f'fill="#E8E8E8" stroke="{cat_color}" '
+                    f'stroke-width="1.5" opacity="0.5" '
+                    f'style="cursor:pointer" {data_attrs}/>')
+            else:
+                fill = ce.fill_color if ce.fill_color else 'none'
+                fill_attr = f'fill="{fill}"' if fill != 'none' else 'fill="rgba(200,200,200,0.1)"'
+                lines.append(
+                    f'  <rect x="{sx_el:.1f}" y="{sy_el:.1f}" '
+                    f'width="{sw_el:.1f}" height="{sh_el:.1f}" '
+                    f'{fill_attr} stroke="{cat_color}" '
+                    f'stroke-width="1.5" opacity="0.6" rx="2" '
+                    f'style="cursor:pointer" {data_attrs}/>')
 
-        # Show short text for text-bearing elements
-        if ce.has_text and sw_el > 30 and sh_el > 12:
+        # Show short text for text-bearing elements (skip in image mode)
+        if not bg_image_url and ce.has_text and sw_el > 30 and sh_el > 12:
             txt = ce.text_content[:18]
             tx = sx_el + sw_el / 2
             ty = sy_el + sh_el / 2 + 3

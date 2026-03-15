@@ -1127,8 +1127,11 @@ _ROLE_TO_CATEGORY = {
 }
 
 
-def _run_semantic_classification(prs, sp_tree, verbose=False):
+def _run_semantic_classification(prs, sp_tree, verbose=False, descriptor=None):
     """Run slide_analyzer on the slide and return classification + metadata.
+
+    If descriptor (LayoutDescriptor) is provided, stage detection uses
+    the descriptor's authoritative unit positions instead of heuristics.
 
     Returns:
         sa_by_name_pos: dict keyed by (name, x, y) → {element_category, zone_type,
@@ -1136,8 +1139,9 @@ def _run_semantic_classification(prs, sp_tree, verbose=False):
         metadata: SlideMetadata object
     """
     theme_colors = extract_theme_colors(prs)
-    elements = sa_classify(sp_tree, theme_colors, verbose=False)
-    metadata = sa_metadata(elements)
+    elements = sa_classify(sp_tree, theme_colors, verbose=False,
+                           descriptor=descriptor)
+    metadata = sa_metadata(elements, descriptor=descriptor)
 
     if verbose:
         print(f"\n  Semantic classification (slide_analyzer):")
@@ -1630,7 +1634,11 @@ def _store_grpsp_children(grp_el, grp_xf, grp_elem_id, template_id,
             x=child_xf['x'], y=child_xf['y'],
             width=child_xf['cx'], height=child_xf['cy'],
             rotation=child_enh['rotation'],
-            x_ratio=0, y_ratio=0, width_ratio=0, height_ratio=0,
+            # Phase 8: stage-relative ratios for children
+            x_ratio=parent_offset['x_ratio'],
+            y_ratio=parent_offset['y_ratio'],
+            width_ratio=parent_offset['width_ratio'],
+            height_ratio=parent_offset['height_ratio'],
             progression_x_delta=0, progression_y_delta=0,
             progression_width_scale=1.0, progression_height_scale=1.0,
             fill_type=child_ft, fill_colors=child_fc,
@@ -1658,6 +1666,7 @@ def _store_grpsp_children(grp_el, grp_xf, grp_elem_id, template_id,
             content_hint=child_content_hint,
             parent_id=grp_elem_id,
             z_order=z_order,
+            element_role='stage_internal',
         )
         db.save_element(child_elem)
         element_count += 1
@@ -1739,8 +1748,9 @@ def learn_template(pptx_path: str, template_name: str = None,
         spatial_by_name_z[key] = meta
 
     # Phase 2b: Semantic classification (slide_analyzer)
+    # Pass the descriptor so SA uses authoritative stage/layout detection
     sa_by_name_pos, sa_metadata_obj = _run_semantic_classification(
-        prs, sp_tree, verbose=verbose)
+        prs, sp_tree, verbose=verbose, descriptor=desc)
 
     # Merge semantic results into spatial — SA overrides spatial when available
     for key, sa_info in sa_by_name_pos.items():
@@ -1800,14 +1810,18 @@ def learn_template(pptx_path: str, template_name: str = None,
             else:
                 body_font, body_size = fn, fs
 
-    # Derive orientation and template type from semantic metadata
-    sa_orientation = 'vertical'
-    if sa_metadata_obj.layout_type == 'linear_h':
-        sa_orientation = 'horizontal'
-    elif sa_metadata_obj.layout_type == 'radial':
-        sa_orientation = 'radial'
-    elif sa_metadata_obj.layout_type == 'grid':
-        sa_orientation = 'grid'
+    # Derive orientation — use descriptor axis when available (authoritative),
+    # fall back to SA metadata for backward compatibility
+    if desc:
+        sa_orientation = desc.axis  # 'vertical', 'horizontal', 'grid'
+    else:
+        sa_orientation = 'vertical'
+        if sa_metadata_obj.layout_type == 'linear_h':
+            sa_orientation = 'horizontal'
+        elif sa_metadata_obj.layout_type == 'radial':
+            sa_orientation = 'radial'
+        elif sa_metadata_obj.layout_type == 'grid':
+            sa_orientation = 'grid'
 
     # Use SA template_class for type if user passed default 'funnel'
     effective_type = template_type
@@ -1953,9 +1967,35 @@ def learn_template(pptx_path: str, template_name: str = None,
         if parsed.get('zone_type'):
             elem_zone = parsed['zone_type']
 
+        # Force zero-size elements and placeholders to fixed (never repeat them)
+        if (xf['cx'] == 0 and xf['cy'] == 0) or 'placeholder' in name.lower():
+            elem_repeatable = False
+            elem_stage_idx = None
+
         rich_text = _get_rich_text_info(top_el)
         max_chars = _estimate_max_chars(xf['cx'], xf['cy'], font_size, rich_text['line_spacing'])
         content_hint = _infer_content_hint(elem_zone, font_size, text, xf['cx'], xf['cy'], elem_stage_idx)
+
+        # Phase 8: Add stage-anchor ratios for companion elements
+        if elem_repeatable and elem_stage_idx and stage_positions and elem_stage_idx <= len(stage_positions):
+            anchor_stage = stage_positions[elem_stage_idx - 1]
+            anchor_ratios = {
+                'anchor_stage_index': elem_stage_idx,
+                'p_ratio': ((xf['x'] - anchor_stage['x']) / anchor_stage['cx']
+                           if anchor_stage['cx'] else 0) if desc.axis == "horizontal"
+                          else ((xf['y'] - anchor_stage['y']) / anchor_stage['cy']
+                               if anchor_stage['cy'] else 0),
+                'c_offset_ratio': ((xf['y'] - anchor_stage['y']) / anchor_stage['cy']
+                                  if anchor_stage['cy'] else 0) if desc.axis == "horizontal"
+                                else ((xf['x'] - anchor_stage['x']) / anchor_stage['cx']
+                                     if anchor_stage['cx'] else 0),
+                'width_ratio_to_stage': xf['cx'] / anchor_stage['cx'] if anchor_stage['cx'] else 0,
+                'height_ratio_to_stage': xf['cy'] / anchor_stage['cy'] if anchor_stage['cy'] else 0,
+            }
+            # Merge into path_data
+            pd = json.loads(enh['path_data_json']) if enh['path_data_json'] else {}
+            pd['stage_anchor'] = anchor_ratios
+            enh['path_data_json'] = json.dumps(pd)
 
         elem = ShapeElement(
             id=str(uuid.uuid4()),
@@ -2001,6 +2041,7 @@ def learn_template(pptx_path: str, template_name: str = None,
             content_hint=content_hint,
             parent_id=None,
             z_order=z_order,
+            element_role='external_companion' if elem_repeatable else 'fixed',
         )
         db.save_element(elem)
         element_count += 1
@@ -2111,6 +2152,7 @@ def learn_template(pptx_path: str, template_name: str = None,
             content_hint=stage_content_hint,
             parent_id=None,
             z_order=z_order,
+            element_role='stage_unit',
         )
         db.save_element(stage_elem)
         element_count += 1
@@ -2213,7 +2255,11 @@ def learn_template(pptx_path: str, template_name: str = None,
                     x=child_xf['x'], y=child_xf['y'],
                     width=child_xf['cx'], height=child_xf['cy'],
                     rotation=child_enh['rotation'],
-                    x_ratio=0, y_ratio=0, width_ratio=0, height_ratio=0,
+                    # Phase 8: stage-relative ratios for non-stage children
+                    x_ratio=parent_offset['x_ratio'],
+                    y_ratio=parent_offset['y_ratio'],
+                    width_ratio=parent_offset['width_ratio'],
+                    height_ratio=parent_offset['height_ratio'],
                     progression_x_delta=0, progression_y_delta=0,
                     progression_width_scale=1.0, progression_height_scale=1.0,
                     fill_type=child_ft, fill_colors=child_fc,
@@ -2241,6 +2287,7 @@ def learn_template(pptx_path: str, template_name: str = None,
                     content_hint=sc_content_hint,
                     parent_id=stage_elem.id,
                     z_order=z_order,
+                    element_role='stage_internal',
                 )
                 db.save_element(child_elem)
                 element_count += 1
@@ -2299,17 +2346,15 @@ def learn_template(pptx_path: str, template_name: str = None,
         nsc_enh = _extract_enhanced(nsc)
 
         # Find nearest stage by progression-axis center distance (Gap 3)
+        # Parametric: use Y for vertical, X for horizontal
         anchor_stage = None
         nearest_stage_xf = None
         if stage_xforms_spatial:
-            if desc.axis == 'vertical':
-                nsc_center = nsc_xf['y'] + nsc_xf['cy'] / 2
-                best = min(stage_xforms_spatial,
-                           key=lambda t: abs((t[1]['y'] + t[1]['cy'] / 2) - nsc_center))
-            else:
-                nsc_center = nsc_xf['x'] + nsc_xf['cx'] / 2
-                best = min(stage_xforms_spatial,
-                           key=lambda t: abs((t[1]['x'] + t[1]['cx'] / 2) - nsc_center))
+            p_pos = 'y' if desc.axis == 'vertical' else 'x'
+            p_size = 'cy' if desc.axis == 'vertical' else 'cx'
+            nsc_center = nsc_xf[p_pos] + nsc_xf[p_size] / 2
+            best = min(stage_xforms_spatial,
+                       key=lambda t: abs((t[1][p_pos] + t[1][p_size] / 2) - nsc_center))
             anchor_stage = best[0]
             nearest_stage_xf = best[1]
 
@@ -2320,6 +2365,25 @@ def learn_template(pptx_path: str, template_name: str = None,
             nsc_offset['anchor_stage'] = anchor_stage
         nsc_path_data = _enrich_path_data_with_offset(
             nsc_enh['path_data_json'], nsc_offset)
+
+        # Phase 8: Add stage_anchor ratios for non-stage children
+        if anchor_stage and nearest_stage_xf:
+            anchor_ratios = {
+                'anchor_stage_index': anchor_stage,
+                'p_ratio': ((nsc_xf['x'] - nearest_stage_xf['x']) / nearest_stage_xf['cx']
+                           if nearest_stage_xf['cx'] else 0) if desc.axis == "horizontal"
+                          else ((nsc_xf['y'] - nearest_stage_xf['y']) / nearest_stage_xf['cy']
+                               if nearest_stage_xf['cy'] else 0),
+                'c_offset_ratio': ((nsc_xf['y'] - nearest_stage_xf['y']) / nearest_stage_xf['cy']
+                                  if nearest_stage_xf['cy'] else 0) if desc.axis == "horizontal"
+                                else ((nsc_xf['x'] - nearest_stage_xf['x']) / nearest_stage_xf['cx']
+                                     if nearest_stage_xf['cx'] else 0),
+                'width_ratio_to_stage': nsc_xf['cx'] / nearest_stage_xf['cx'] if nearest_stage_xf['cx'] else 0,
+                'height_ratio_to_stage': nsc_xf['cy'] / nearest_stage_xf['cy'] if nearest_stage_xf['cy'] else 0,
+            }
+            pd = json.loads(nsc_path_data) if nsc_path_data else {}
+            pd['stage_anchor'] = anchor_ratios
+            nsc_path_data = json.dumps(pd)
 
         # For grpSp, store child count in path_data
         nsc_tag_str = nsc.tag.split('}')[-1] if '}' in nsc.tag else nsc.tag
@@ -2387,6 +2451,8 @@ def learn_template(pptx_path: str, template_name: str = None,
             content_hint=nsc_content_hint,
             parent_id=None,
             z_order=z_order,
+            element_role=('stage_companion' if anchor_stage is not None
+                          else 'structural_decoration'),
         )
         db.save_element(nsc_elem)
         element_count += 1
@@ -2407,6 +2473,89 @@ def learn_template(pptx_path: str, template_name: str = None,
     print(f"  Total elements stored: {element_count}")
     print(f"  Database: {db.db_path}")
     return template_id
+
+
+def check_genome_completeness(template_name: str) -> dict:
+    """Check if a template's genome has all mandatory fields populated.
+
+    Returns:
+        {
+            "complete": bool,
+            "missing": [{"field": str, "description": str, "category": str}],
+            "populated": [{"field": str, "value": any, "category": str}],
+            "score": float,  # 0.0-1.0 completeness ratio
+        }
+    """
+    db = get_db()
+    template = db.get_template_by_name(template_name)
+    if not template:
+        return {"complete": False, "missing": [{"field": "template",
+                "description": "Template not found", "category": "system"}],
+                "populated": [], "score": 0.0}
+
+    # Parse layout descriptor
+    desc_dict = {}
+    if template.layout_descriptor_json:
+        try:
+            desc_dict = json.loads(template.layout_descriptor_json)
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    cg = desc_dict.get("canonical_geometry", {})
+
+    # Define mandatory genome fields with descriptions
+    MANDATORY_FIELDS = [
+        # Template-level (from DB record)
+        ("stage_count", "Number of repeating stages", "structure",
+         lambda: template.stage_count),
+        ("progression_axis", "Layout axis (vertical/horizontal/radial/grid)", "structure",
+         lambda: desc_dict.get("axis")),
+
+        # Canonical geometry (from layout descriptor)
+        ("visual_center", "Visual center point of infographic", "geometry",
+         lambda: cg.get("visual_center")),
+        ("envelope", "Bounding envelope of infographic region", "geometry",
+         lambda: cg.get("envelope")),
+        ("width_ratios", "Per-stage width as ratio of max (0-1)", "geometry",
+         lambda: cg.get("width_ratios")),
+        ("height_ratios", "Per-stage height as ratio of max (0-1)", "geometry",
+         lambda: cg.get("height_ratios")),
+        ("taper_type", "Taper pattern (none/linear/custom)", "geometry",
+         lambda: cg.get("taper_type")),
+        ("centering_rule", "How stages align on cross-axis", "geometry",
+         lambda: cg.get("centering_rule")),
+        ("spacing_mode", "How stages are spaced (uniform/overlap/proportional)", "geometry",
+         lambda: cg.get("spacing_mode")),
+    ]
+
+    missing = []
+    populated = []
+
+    for field_name, description, category, getter in MANDATORY_FIELDS:
+        value = getter()
+        if value is None or value == "" or value == [] or value == {}:
+            missing.append({
+                "field": field_name,
+                "description": description,
+                "category": category,
+            })
+        else:
+            populated.append({
+                "field": field_name,
+                "value": value if not isinstance(value, list) or len(value) <= 10
+                         else f"[{len(value)} items]",
+                "category": category,
+            })
+
+    total = len(MANDATORY_FIELDS)
+    score = len(populated) / total if total > 0 else 0.0
+
+    return {
+        "complete": len(missing) == 0,
+        "missing": missing,
+        "populated": populated,
+        "score": score,
+    }
 
 
 def list_templates():

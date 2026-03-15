@@ -2,7 +2,7 @@
 
 > **Hybrid Architecture: Python Learns, PptxGenJS Generates, AI Orchestrates**
 >
-> Last updated: 2026-03-11 — Cohesive rewrite (v3)
+> Last updated: 2026-03-13 — Added descriptor-first classification + PowerPoint background rendering status
 
 ---
 
@@ -36,6 +36,10 @@ The AI **composes** from these layers rather than memorizing templates. A single
 - `template_generator.py` — reconstructs PPTX from DB using deepcopy + transform
 - `slide_analyzer.py` — classifies elements, detects layout type/direction, generates diagnostic SVG
 - `name_parser.py` — parses annotation naming convention (`Stage N ElementType SubType`)
+- **Descriptor-first classification** (2026-03-13) — `layout_descriptor.learn()` runs before `classify_elements()`, providing authoritative stage count, axis, taper, and layout type. Eliminates brittle heuristic guessing. All 4 dependent files updated (`slide_analyzer.py`, `auto_annotator.py`, `template_learner.py`, `intake_ui.py`).
+- **PowerPoint background rendering** (2026-03-13, in progress) — Intake UI renders actual slide via PowerPoint COM as PNG background, with transparent interactive SVG overlays. Shape positions extracted from COM for pixel-perfect alignment.
+- **Opaque mode piecewise interpolation** (2026-03-13) — For non-identity transform groups, geometry is interpolated in XML/depth order using piecewise linear interpolation across the source envelope. Replaces broken extrapolation approach. Z-order preserved via sequential append in depth order.
+- **Pipeline refactor in progress** (2026-03-13) — 4-phase refactor to fix element duplication, add role-based dispatch, axis-neutral geometry, and complex slide support. See `docs/learning_pipeline_plan.md` for details.
 
 ### What Doesn't Work
 - Cannot create shapes from scratch (all geometry comes from deepcopied XML)
@@ -44,13 +48,21 @@ The AI **composes** from these layers rather than memorizing templates. A single
 - AI has no control point — no structured format to read/write
 - No way to generate a template the system hasn't seen before
 - No understanding of visual treatments (glass, glow, shadow, outline styles)
+- **Element duplication** — Three independent systems (internal_companions, detect_families, reposition_callout_elements) handle the same elements, causing duplicate icons. Being fixed in pipeline refactor Phase 1.
+- **No element role registry** — Classification relies on heuristic combos of `is_repeatable` + `parent_id` + `element_category`. Being fixed in Phase 2.
+- **Axis-specific conditionals** — Hardcoded `if axis == "vertical"` blocks prevent scaling to diagonal or complex layouts. Being fixed in Phase 3.
 
 ### Templates Currently Learned
-| Template | Type | Stages | Status |
-|----------|------|--------|--------|
-| uploadfunnel.pptx | Funnel (vertical, tapered) | 4 | Fully annotated, learns + generates |
-| upload_circular.pptx | Cycle (radial, 2×2 grid) | 4 | Partially annotated, learns but generation limited |
-| uploadchevron.pptx | Timeline (horizontal) | 8 | Partially annotated, learns + generates |
+| Template | Type | Stages | Layout | Status |
+|----------|------|--------|--------|--------|
+| uploadfunnel.pptx | Funnel (vertical, tapered) | 4 | linear_v | Fully annotated, learns + generates |
+| uploadfunnel1.pptx | Funnel (opaque, non-identity transforms) | 4 | linear_v | Learns + generates (opaque mode) |
+| upload_circular.pptx | Comparison (2×2 grid) | 4 | grid | Learns, generation limited (freeform preservation) |
+| uploadchevron.pptx | Timeline (horizontal) | 8 | linear_h | Partially annotated, learns + generates |
+| uploadfunnel2.pptx | Funnel (3D horizontal, opaque) | 4 | linear_h | Learns + generates (opaque mode, piecewise interpolation) |
+| upload_circular1.pptx | Circular (3-stage) | 3 | circular | Learns, preserved (no rescaling) |
+| upload_circular2.pptx | Circular (2-stage asymmetric) | 2 | circular | Learns, companion scaling |
+| process_circular.pptx | Process (8-step circular) | 8 | circular | Learns, 86 elements classified |
 
 ---
 
@@ -1008,3 +1020,159 @@ AI OUTPUTS RECIPE:
   "style": { "palette": ["#E8D5F5", "#C084FC", "#9333EA", "#6B21A8"] }
 }
 ```
+
+---
+
+## Next Steps: Complete Layout Engine Coverage
+
+> Added: 2026-03-12 — Brainstorming analysis of full infographic taxonomy
+
+### The Insight: 6 Coordinate Systems Cover Everything
+
+Every infographic layout in existence maps to one of 6 mathematical coordinate systems. The 9 engines already planned in this document are parameterized variants of these 6 primitives:
+
+| Coordinate System | Engines (from plan) | Math |
+|---|---|---|
+| **Cartesian 1D** | `linear`, `zigzag`, `stacked` | `pos[i] = start + i * step` along one axis |
+| **Cartesian 2D** | `grid` | `pos[i] = (col * cell_w, row * cell_h)` |
+| **Polar (angle)** | `radial`, `hub_spoke` | `pos[i] = center + R * (cos θᵢ, sin θᵢ)` |
+| **Polar (radius)** | `spiral` (≈ concentric) | `pos[i] = center + rᵢ * (cos θ, sin θ)` varying radius |
+| **Hierarchical** | `tree` | `pos[i] = (level * gap, fan_offset[i])` parent-child |
+| **Parametric** | `freeform_path` | `pos[i] = bezier(tᵢ)` sampled along curve |
+
+### Full Taxonomy Mapping (70+ types → 6 coordinate systems)
+
+Every infographic type from the comprehensive taxonomy maps to an engine:
+
+#### Cartesian 1D → `linear` / `zigzag` / `stacked` (WORKING in Python pipeline)
+
+| Infographic Type | Engine Variant | Key Parameters |
+|---|---|---|
+| Linear / Sequential / Step-by-step | `linear(axis='h')` or `linear(axis='v')` | spacing, alignment |
+| Chevron process | `linear(axis='h')` + chevron kit | overlap for arrow continuation |
+| Timeline | `linear(axis='h')` + date_marker companions | connector companions |
+| Milestone | `linear(axis='h')` + diamond_milestone kit | sparse positioning |
+| Funnel / Inverted funnel | `linear(axis='v', taper<1)` | taper_ratio, overlap_ratio |
+| Pyramid / Inverted pyramid | `stacked(taper, center_align)` | taper + center alignment |
+| Waterfall / Cascade | `linear` + stepped Y offset | cumulative positioning |
+| Stage-gate | `linear` + gate companions between stages | gate markers |
+| Ranked list / Ladder / Staircase | `linear` + diagonal step offset | step_x, step_y per unit |
+| Maturity model | `stacked` or `linear` | level-based sizing |
+| Spectrum / Continuum | `linear(axis='h')` + gradient fill | continuous color mapping |
+| Value chain / Supply chain | `linear(axis='h')` + arrow connectors | directional companions |
+| Layered / Stack | `stacked(overlap_ratio)` | vertical overlap |
+| IPO (Input-Process-Output) | `linear(axis='h', stages=3)` | fixed 3-block |
+| Iceberg | `stacked(stages=2)` + divider line | waterline companion |
+| Zigzag (many steps) | `zigzag(amplitude, period)` | alternating Y offset |
+| Journey map (linear variant) | `zigzag` or `linear` with decorative path | path companion |
+
+#### Cartesian 2D → `grid` (WORKING in Python pipeline)
+
+| Infographic Type | Engine Variant | Key Parameters |
+|---|---|---|
+| Grid | `grid(cols, rows)` | uniform cells |
+| Matrix | `grid(cols, rows)` + header row/col | labeled axes |
+| 2×2 Quadrant | `grid(2, 2)` + axis labels | axis companions |
+| Multi-axis matrix | `grid(3+, 3+)` | larger grid |
+| Table | `grid` + header styling | alternating row colors |
+| Comparison / A vs B | `grid(2, N)` | 2-column |
+| Pros-and-cons | `grid(2, N)` + green/red palette | side-by-side |
+| Before-and-after | `grid(2, 1)` | 2 columns, arrow between |
+| Swimlane | `grid(cols=stages, rows=lanes)` + lane headers | row = owner |
+| Dashboard | `grid` with mixed cell spans | irregular cells |
+| Cluster | `grid` with semantic grouping | grouped cells |
+| Scorecard | `grid` + rating indicators | metric cells |
+| Heatmap | `grid` + intensity-mapped colors | color = value |
+
+#### Polar (angle) → `radial` / `hub_spoke` (PLANNED — needs building)
+
+| Infographic Type | Engine Variant | Key Parameters |
+|---|---|---|
+| Cycle / Circular flow | `radial(direction='CW')` | full 360° sweep |
+| Loop / Feedback loop | `radial(sweep=360)` + return arrow | arrow companion |
+| Radial (central idea) | `hub_spoke(spokes=N)` | center + radial spokes |
+| Hub-and-spoke | `hub_spoke(hub_size, spoke_length)` | explicit hub element |
+
+#### Polar (radius) → `concentric` / `spiral` (PLANNED — needs building)
+
+| Infographic Type | Engine Variant | Key Parameters |
+|---|---|---|
+| Concentric circles | `concentric(rings=N)` | increasing radii |
+| Nested layers | `concentric` + containment | rings as containers |
+| Spiral | `spiral(growth_rate, turns)` | radius increases per step |
+
+#### Hierarchical → `tree` (PLANNED — needs building)
+
+| Infographic Type | Engine Variant | Key Parameters |
+|---|---|---|
+| Hierarchical / Org chart | `tree(direction='top-down')` | level_gap, fan_out |
+| Tree (branching) | `tree(direction='left-right')` | branch_angle |
+| Decision tree | `tree` + yes/no branch labels | binary branching |
+| Logic tree / Issue tree | `tree` + MECE grouping | structured decomposition |
+| Fishbone / Cause-effect | `tree(direction='left-right', spine='horizontal')` | angled branches off spine |
+| Dependency map | `tree` with cross-links | DAG, not pure tree |
+
+#### Parametric → `freeform_path` (PLANNED — needs building)
+
+| Infographic Type | Engine Variant | Key Parameters |
+|---|---|---|
+| Journey map (curved) | `freeform_path(path=bezier_curve)` | S-curve or custom path |
+| Curved timeline | `freeform_path` + date companions | path as spine |
+| Storyboard | `freeform_path(path=zigzag)` | scene sequence |
+
+#### Cannot Be Templated (out of scope)
+
+| Infographic Type | Why |
+|---|---|
+| Network / Web | Arbitrary many-to-many connections — no repeating unit to scale |
+| Venn diagram | Fixed 2-3 circle geometry with computed overlap — better as a special-case kit than an engine |
+| Charts (bar, line, pie, radar, etc.) | Data-driven visualization, not layout engines — use charting libraries |
+
+### What the Current Python Pipeline Handles vs. What Needs PptxGenJS
+
+The current Python pipeline (`layout_descriptor.py` + `template_generator.py`) handles **Cartesian 1D and 2D** completely. These are the "learn from XML, deepcopy + transform" engines.
+
+The PptxGenJS pipeline (this plan's Phases 1-6) is needed for everything else because:
+1. **Radial** needs parametric arc generation (Bezier curves computed from angles)
+2. **Tree** needs dynamic branching (variable fan-out per level)
+3. **Freeform path** needs curve sampling (Bezier evaluation at arbitrary t)
+4. **All engines** benefit from shape kit composition (kit + engine + treatment)
+
+### Implementation Priority for New Engines
+
+Based on frequency in commercial PPTX template packs and user demand:
+
+| Priority | Engine | Coverage Added | Cumulative | Effort |
+|---|---|---|---|---|
+| **P0** (now) | Radial fix in Python pipeline | Cycle, circular flow | ~80% | Done (radial detection false-positive fixed) |
+| **P1** | `radial` in PptxGenJS | + hub-spoke, loop | ~85% | 2-3 sessions |
+| **P2** | `tree` in PptxGenJS | + org chart, hierarchy, decision tree | ~92% | 3-4 sessions |
+| **P3** | `concentric` in PptxGenJS | + layered, nested, onion | ~96% | 1-2 sessions |
+| **P4** | `freeform_path` in PptxGenJS | + curved journey, spiral | ~98% | 2-3 sessions |
+| — | Venn (special kit) | + Venn, intersection | ~99% | 1 session |
+| — | Network | would need graph layout algo | ~100% | Out of scope |
+
+### Radial Engine: Bridging Python → PptxGenJS
+
+The radial engine has a unique situation: `radial_engine.py` already exists in Python and works for detection + preservation, but the PptxGenJS side needs to generate arcs from scratch.
+
+**Short-term (Python pipeline):** The fix applied today (skip radial detection when descriptor says linear) keeps existing templates working. For actual circular templates, the Python pipeline does deepcopy preservation for roundtrips only — it cannot rescale to different stage counts.
+
+**Long-term (PptxGenJS pipeline):** The `radial` layout engine in Phase 2b will compute positions + rotations. The `arc_segment` parametric kit (Phase 5b) will generate the actual arc geometry from `(inner_radius, outer_radius, start_angle, sweep_angle)`. This is the path to true radial rescaling.
+
+### Venn Diagram: Kit, Not Engine
+
+Venn diagrams are an exception — they don't follow the "N units positioned by an engine" pattern. A 3-circle Venn is always 3 circles with mathematically constrained overlaps. This is better modeled as:
+
+- A **special shape kit** (`venn_2circle`, `venn_3circle`) with pre-computed overlap positions
+- The "engine" is trivial: place 2-3 circles at fixed relative positions
+- Treatment controls fill opacity (must be semi-transparent for overlap to work)
+- Stage count is fixed (2 or 3) — no scaling needed
+
+### Summary: Can We Cover All Types?
+
+**Yes.** With the 9 engines already planned (which reduce to 6 coordinate system primitives), plus Venn as a special kit, the system covers every infographic type in the taxonomy except:
+- **Network/Web** diagrams (arbitrary graph layout — out of scope, needs force-directed algorithms)
+- **Charts** (data visualization — separate domain, use charting libraries)
+
+The 9 engines are the right design. The implementation order should follow the priority table above: radial first (highest demand), then tree (org charts are everywhere), then concentric and freeform path.
