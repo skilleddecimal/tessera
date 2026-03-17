@@ -14,6 +14,7 @@ Usage:
 
 import argparse
 import json
+import math
 import re
 import sys
 import uuid
@@ -42,6 +43,7 @@ from enhanced_extraction import (
     extract_fill, extract_flip, GradientInfo, ShapeEffects,
     TypographyInfo, BorderStyle,
 )
+from repeat_family_detector import detect_companion_families
 
 
 # =============================================================================
@@ -1678,6 +1680,371 @@ def _store_grpsp_children(grp_el, grp_xf, grp_elem_id, template_id,
     return element_count, z_order
 
 
+def _detect_opaque_internal_companions(all_elements, desc):
+    """Phase 14b: Detect callout sub-groups inside opaque stage groups.
+
+    For opaque templates, callouts are children of the stage groups (not
+    top-level siblings). This function identifies internal children that
+    appear structurally similar across stages but at varying positions,
+    detects their cross-stage placement pattern (alternating, constant),
+    and returns the pattern for post-assembly repositioning.
+
+    Type-agnostic: identifies companions by structural signature comparison,
+    not by name or template type.
+    """
+    if not desc.is_opaque:
+        return []
+
+    # Find stage units and their children
+    stage_units = sorted(
+        [e for e in all_elements if e.element_role == 'stage_unit'],
+        key=lambda e: e.stage_index or 0)
+
+    if len(stage_units) < 2:
+        return []
+
+    axis = getattr(desc, 'axis', 'vertical') or 'vertical'
+
+    # For each stage, get direct children
+    stage_children = {}
+    for s in stage_units:
+        children = [e for e in all_elements if str(e.parent_id) == str(s.id)]
+        stage_children[s.stage_index] = (s, children)
+
+    # Compare structural signatures of children across stages
+    def _child_signature(child, all_elems):
+        grandchildren = [e for e in all_elems if str(e.parent_id) == str(child.id)]
+        gc_types = sorted([getattr(gc, 'shape_type', '') or '' for gc in grandchildren])
+        return tuple(gc_types)
+
+    # Collect all unique signatures from the first stage's children
+    first_stage_idx = stage_units[0].stage_index
+    if first_stage_idx not in stage_children:
+        return []
+    _, first_children = stage_children[first_stage_idx]
+
+    internal_companions = []
+
+    for ref_child_idx, ref_child in enumerate(first_children):
+        ref_sig = _child_signature(ref_child, all_elements)
+
+        # Find matching child by SIGNATURE in each stage (not by index)
+        child_positions = []
+        matches_all = True
+
+        for s in stage_units:
+            si = s.stage_index
+            if si not in stage_children:
+                matches_all = False
+                break
+            parent, children = stage_children[si]
+            # Find child with matching signature
+            matched_child = None
+            for ch in children:
+                if _child_signature(ch, all_elements) == ref_sig:
+                    matched_child = ch
+                    break
+            if matched_child is None:
+                matches_all = False
+                break
+
+            # For opaque groups, children are positioned in the parent's
+            # chOff/chExt internal space. We need TWO representations:
+            #   1. SLIDE-space position (for variability check — is this child
+            #      structurally consistent or does it move?)
+            #   2. chOff/chExt ratio (for actually repositioning during generation)
+            p_ch_off_x, p_ch_off_y = 0, 0
+            p_ch_cx = float(parent.width) if parent.width else 1.0
+            p_ch_cy = float(parent.height) if parent.height else 1.0
+            p_off_x = float(parent.x or 0)
+            p_off_y = float(parent.y or 0)
+            p_ext_cx = float(parent.width) if parent.width else 1.0
+            p_ext_cy = float(parent.height) if parent.height else 1.0
+            if parent.xml_blob:
+                try:
+                    p_xml = etree.fromstring(parent.xml_blob)
+                    p_xfrm = p_xml.find(
+                        '{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
+                    if p_xfrm is not None:
+                        _co = p_xfrm.find('{%s}chOff' % NS['a'])
+                        _ce = p_xfrm.find('{%s}chExt' % NS['a'])
+                        if _co is not None:
+                            p_ch_off_x = int(_co.get('x', 0))
+                            p_ch_off_y = int(_co.get('y', 0))
+                        if _ce is not None:
+                            p_ch_cx = float(_ce.get('cx', 1))
+                            p_ch_cy = float(_ce.get('cy', 1))
+                except Exception:
+                    pass
+            cx = float(matched_child.x or 0)
+            cy = float(matched_child.y or 0)
+            # chOff/chExt-space ratio (for generation repositioning)
+            x_ratio = (cx - p_ch_off_x) / p_ch_cx if p_ch_cx > 0 else 0
+            y_ratio = (cy - p_ch_off_y) / p_ch_cy if p_ch_cy > 0 else 0
+            # Slide-space position of child's center (for variability check)
+            scale_x = p_ext_cx / p_ch_cx if p_ch_cx > 0 else 1
+            scale_y = p_ext_cy / p_ch_cy if p_ch_cy > 0 else 1
+            child_w = float(matched_child.width or 0)
+            child_h = float(matched_child.height or 0)
+            slide_cx = p_off_x + (cx - p_ch_off_x) * scale_x + child_w * scale_x / 2
+            slide_cy = p_off_y + (cy - p_ch_off_y) * scale_y + child_h * scale_y / 2
+            child_positions.append({
+                "stage_index": si,
+                "x_ratio": x_ratio,
+                "y_ratio": y_ratio,
+                "slide_cx": slide_cx,
+                "slide_cy": slide_cy,
+            })
+
+        if not matches_all or len(child_positions) < 2:
+            continue
+
+        # Use ABSOLUTE SLIDE-SPACE center positions for variability check.
+        # The structural core has consistent absolute slide position on the
+        # cross-axis (e.g., always centered at x≈6100000 for a vertical
+        # funnel), while callouts alternate left/right across the slide.
+        # chOff/chExt ratios are unreliable because each stage has a
+        # completely different internal coordinate system.
+        slide_cxs = [p['slide_cx'] for p in child_positions]
+        slide_cys = [p['slide_cy'] for p in child_positions]
+        # Normalize spread as fraction of slide dimensions
+        SLIDE_W = 12192000  # standard PPTX width in EMU
+        SLIDE_H = 6858000   # standard PPTX height in EMU
+        cross_axis_slide = slide_cxs if axis == 'vertical' else slide_cys
+        cross_dim = SLIDE_W if axis == 'vertical' else SLIDE_H
+        cross_spread = (max(cross_axis_slide) - min(cross_axis_slide)) / cross_dim if cross_dim > 0 else 0
+
+        if cross_spread < 0.05:
+            continue  # Consistent cross-axis slide position = structural core
+
+        # This child varies across stages — it's an internal companion
+        # Detect its placement pattern using slide-space cross-axis positions
+        # Use median as center since absolute positions aren't zero-centered
+        cross_axis_vals_slide = cross_axis_slide
+        median_cv = sorted(cross_axis_vals_slide)[len(cross_axis_vals_slide) // 2]
+        if len(cross_axis_vals_slide) % 2 == 0:
+            sv = sorted(cross_axis_vals_slide)
+            median_cv = (sv[len(sv) // 2 - 1] + sv[len(sv) // 2]) / 2.0
+        signs = [1 if v > median_cv else -1 for v in cross_axis_vals_slide]
+        is_alternating = (len(signs) >= 3 and
+                          all(signs[i] != signs[i+1] for i in range(len(signs)-1)))
+
+        # For 2 stages, check if they're on opposite sides
+        if len(signs) == 2:
+            is_alternating = (signs[0] != signs[1])
+
+        if is_alternating:
+            # Store the sign of the first stage so generation knows
+            # whether even stages are "right" (+1) or "left" (-1).
+            # Generation uses MIRRORING, not absolute positioning,
+            # so we only need to know the starting side pattern.
+            pattern = "alternating"
+            params = {
+                "first_stage_sign": signs[0],
+                "mirror_axis": "x" if axis == 'vertical' else "y",
+            }
+        else:
+            pattern = "per_instance"
+            params = {}
+
+        internal_companions.append({
+            "family_id": len(internal_companions),
+            "child_index_in_stage": ref_child_idx,
+            "signature": list(ref_sig),
+            "placement_pattern": pattern,
+            "placement_params": params,
+            "source_positions": child_positions,
+        })
+
+    return internal_companions
+
+
+def _detect_protected_regions(all_elements):
+    """Phase 14d: Detect title/footer/fixed element regions that companions
+    should not overlap. Returns list of {role, y_min, y_max, x_min, x_max}.
+
+    Type-agnostic: identifies regions by element_role / content_role, not by
+    template type. Works for any template that has title/footer elements.
+    """
+    regions = []
+    for elem in all_elements:
+        role = getattr(elem, 'element_role', '') or ''
+        content_role = getattr(elem, 'content_role', '') or ''
+        name = (getattr(elem, 'name', '') or '').lower()
+        x = float(getattr(elem, 'x', 0) or 0)
+        y = float(getattr(elem, 'y', 0) or 0)
+        w = float(getattr(elem, 'width', 0) or getattr(elem, 'cx', 0) or 0)
+        h = float(getattr(elem, 'height', 0) or getattr(elem, 'cy', 0) or 0)
+
+        if w < 1 or h < 1:
+            continue
+
+        region_role = None
+        if content_role in ('title', 'subtitle') or 'title' in name:
+            region_role = 'title'
+        elif content_role == 'footer' or 'footer' in name:
+            region_role = 'footer'
+        elif 'slide number' in name or content_role == 'slide_number':
+            region_role = 'slide_number'
+
+        if region_role:
+            regions.append({
+                "role": region_role,
+                "x_min": int(x),
+                "y_min": int(y),
+                "x_max": int(x + w),
+                "y_max": int(y + h),
+            })
+
+    # Also detect the infographic's own bounding box from stage_unit elements.
+    # Companions should not overlap the main infographic body.
+    stage_elems = [e for e in all_elements
+                   if (getattr(e, 'element_role', '') or '') == 'stage_unit']
+    if stage_elems:
+        ig_x_min = min(float(e.x or 0) for e in stage_elems)
+        ig_y_min = min(float(e.y or 0) for e in stage_elems)
+        ig_x_max = max(float(e.x or 0) + float(e.width or 0) for e in stage_elems)
+        ig_y_max = max(float(e.y or 0) + float(e.height or 0) for e in stage_elems)
+        if ig_x_max > ig_x_min and ig_y_max > ig_y_min:
+            regions.append({
+                "role": "infographic",
+                "x_min": int(ig_x_min),
+                "y_min": int(ig_y_min),
+                "x_max": int(ig_x_max),
+                "y_max": int(ig_y_max),
+            })
+
+    return regions
+
+
+def _detect_and_store_companion_families(template_id, desc, parent_grp,
+                                          stage_positions, db, verbose=False):
+    """Phase 13b: Detect companion families and store results in the genome.
+
+    Runs after all elements are saved. Detects structural clusters among
+    non-stage elements that track stage positions, then:
+      1. Stores companion_families in canonical_geometry
+      2. Sets companion_family_id / companion_member_idx on DB elements
+      3. Re-saves the updated layout_descriptor_json
+    """
+    # Load all elements for this template from DB
+    all_elements = db.get_elements(template_id)
+    if not all_elements:
+        if verbose:
+            print("  Phase 13b: No elements found, skipping companion detection")
+        return
+
+    # Build stage element ID set
+    stage_element_ids = {e.id for e in all_elements if e.element_role == 'stage_unit'}
+
+    # Get visual_center from canonical_geometry
+    visual_center = None
+    if hasattr(desc, 'canonical_geometry') and desc.canonical_geometry:
+        vc = desc.canonical_geometry.get('visual_center')
+        if vc:
+            visual_center = vc
+
+    # Augment stage_positions with angle_deg ONLY for radial topologies
+    is_radial_topo = (hasattr(desc, 'axis') and desc.axis == 'radial')
+    if is_radial_topo and visual_center and stage_positions:
+        vc_x = visual_center.get('x', 0)
+        vc_y = visual_center.get('y', 0)
+        for sp in stage_positions:
+            if 'angle_deg' not in sp:
+                sp['angle_deg'] = math.degrees(math.atan2(
+                    sp['center_y'] - vc_y, sp['center_x'] - vc_x))
+    elif not is_radial_topo:
+        # Non-radial: don't pass visual_center to avoid false radial detection
+        visual_center = None
+
+
+    # Detect companion families (pass axis for cross-axis aware detection)
+    template_axis = getattr(desc, 'axis', 'vertical') or 'vertical'
+    companion_families = detect_companion_families(
+        elements=all_elements,
+        stage_elements=stage_element_ids,
+        stage_positions=stage_positions,
+        stage_count=desc.source_unit_count,
+        visual_center=visual_center,
+        axis=template_axis,
+    )
+
+    if verbose:
+        print(f"  Phase 13b: Detected {len(companion_families)} companion families")
+
+    # Build serializable companion family data for canonical_geometry
+    cf_data = []
+    for cf in (companion_families or []):
+        sig_key = str(cf.signature.similarity_key()) if cf.signature else ""
+        cf_entry = {
+            "family_id": cf.family_id,
+            "signature_hash": sig_key,
+            "source_count": cf.source_count,
+            "count_relationship": cf.count_relationship,
+            "transform_pattern": cf.transform_pattern,
+            "transform_params": cf.transform_params if cf.transform_params else {},
+            "members": [
+                {
+                    "element_id": m.element_id,
+                    "stage_index": m.stage_index,
+                    "dx": m.dx,
+                    "dy": m.dy,
+                    "dx_ratio": m.dx_ratio,
+                    "dy_ratio": m.dy_ratio,
+                }
+                for m in cf.members
+            ],
+        }
+        cf_data.append(cf_entry)
+
+        if verbose:
+            print(f"    Family {cf.family_id}: {cf.source_count} members, "
+                  f"{cf.count_relationship}, pattern={cf.transform_pattern}")
+            for m in cf.members:
+                print(f"      Stage {m.stage_index}: dx_ratio={m.dx_ratio:+.3f}, "
+                      f"dy_ratio={m.dy_ratio:+.3f}")
+
+    # Detect protected regions from title/footer/fixed elements (Phase 14d)
+    protected_regions = _detect_protected_regions(all_elements)
+
+    # Detect opaque internal companions (Phase 14b)
+    internal_companions = _detect_opaque_internal_companions(all_elements, desc)
+    if internal_companions and verbose:
+        print(f"  Phase 14b: Detected {len(internal_companions)} opaque internal companions")
+        for ic in internal_companions:
+            print(f"    Child {ic['child_index_in_stage']}: pattern={ic['placement_pattern']}")
+
+    # Update canonical_geometry on the descriptor
+    if not hasattr(desc, 'canonical_geometry') or desc.canonical_geometry is None:
+        desc.canonical_geometry = {}
+    if cf_data:
+        desc.canonical_geometry["companion_families"] = cf_data
+    if protected_regions:
+        desc.canonical_geometry["protected_regions"] = protected_regions
+    if internal_companions:
+        desc.canonical_geometry["opaque_internal_companions"] = internal_companions
+
+    # Only update DB if we have something to store
+    if cf_data or protected_regions or internal_companions:
+        # Re-serialize and update the template's layout_descriptor_json
+        updated_desc_json = json.dumps(desc.to_dict(), indent=2)
+        db.update_template_descriptor(template_id, updated_desc_json)
+
+    # Update individual elements with family_id and member_idx
+    for cf in (companion_families or []):
+        for idx, m in enumerate(cf.members):
+            db.update_element_field(m.element_id, 'companion_family_id', cf.family_id)
+            db.update_element_field(m.element_id, 'companion_member_idx', idx)
+
+    if verbose:
+        if cf_data:
+            print(f"  Phase 13b: Stored {len(cf_data)} companion families in genome")
+        if internal_companions:
+            print(f"  Phase 14b: Stored {len(internal_companions)} internal companions in genome")
+        if protected_regions:
+            print(f"  Phase 14d: Stored {len(protected_regions)} protected regions in genome")
+
+
 def learn_template(pptx_path: str, template_name: str = None,
                    template_type: str = 'funnel',
                    verbose: bool = False) -> str:
@@ -2471,6 +2838,11 @@ def learn_template(pptx_path: str, template_name: str = None,
             element_count += child_count
 
     print(f"  Total elements stored: {element_count}")
+
+    # Phase 13b: Detect companion families and store in genome
+    _detect_and_store_companion_families(
+        template_id, desc, parent_grp, stage_positions, db, verbose=verbose)
+
     print(f"  Database: {db.db_path}")
     return template_id
 

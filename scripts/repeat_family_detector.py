@@ -13,6 +13,7 @@ Architecture:
   - Each family gets its own LayoutDescriptor for independent learn/generate
 """
 
+import math
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Tuple, Any
@@ -896,6 +897,697 @@ def _set_element_position(el, x: int, y: int, cx: int, cy: int):
         old_off_y = off.get('y') if off is not None else None
         # Just set it — for companion families we keep the display transform
         pass
+
+
+# ---------------------------------------------------------------------------
+# Phase 13a: Structural Companion Family Detection (DB-based)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CompanionMember:
+    """A single member element within a companion family."""
+    element_id: str           # DB element ID
+    stage_index: int          # 1-based stage assignment (spatial proximity)
+    dx: float                 # raw X offset from stage center (EMU)
+    dy: float                 # raw Y offset from stage center (EMU)
+    dx_ratio: float           # normalized X offset (dx / avg_stage_cx)
+    dy_ratio: float           # normalized Y offset (dy / avg_stage_cy)
+    xml_blob: str = ""        # stored XML for cloning
+
+
+@dataclass
+class CompanionFamily:
+    """A structurally similar set of non-stage elements that track stages."""
+    family_id: int
+    signature: ElementSignature
+    source_count: int              # number of members in source
+    count_relationship: str        # "1:1", "2:1", "partial", "singleton", "no_alignment"
+    transform_pattern: str         # "constant", "alternating", "progressive", "rotational", "mirrored", "clustered", "per_instance"
+    transform_params: dict         # pattern-specific parameters
+    members: list                  # list of CompanionMember objects
+
+
+def _element_signature_from_db(elem) -> Optional[ElementSignature]:
+    """Compute ElementSignature from a ShapeElement DB object.
+
+    Works with objects that have .shape_type, .width, .height, and .xml_blob
+    attributes. Parses the xml_blob to count children and check for text/image
+    content.
+
+    Returns None if the element lacks required geometry data.
+    """
+    if elem.width is None or elem.height is None:
+        return None
+    if not elem.width and not elem.height:
+        return None
+
+    # Determine tag from shape_type or xml_blob
+    tag = ''
+    n_grp = 0
+    n_sp = 0
+    n_cxn = 0
+    n_pic = 0
+    prst = ''
+    has_text = False
+    has_image = False
+    child_tags = []
+
+    xml_blob = getattr(elem, 'xml_blob', None) or getattr(elem, 'xml', None) or ''
+    if xml_blob:
+        try:
+            root = etree.fromstring(xml_blob.encode('utf-8')
+                                    if isinstance(xml_blob, str) else xml_blob)
+            tag = root.tag.split('}')[-1] if '}' in root.tag else root.tag
+
+            P = NS['p']
+            A = NS['a']
+            n_grp = len(root.findall('{%s}grpSp' % P))
+            n_sp = len(root.findall('{%s}sp' % P))
+            n_cxn = len(root.findall('{%s}cxnSp' % P))
+            n_pic = len(root.findall('{%s}pic' % P))
+
+            if tag == 'sp':
+                prst = _get_prst_geom(root)
+
+            # Check for text content (txBody in p: or a: namespace)
+            for ns_uri in [P, A]:
+                for tx_body in root.iter('{%s}txBody' % ns_uri):
+                    # Check if there is any actual text
+                    for r_el in tx_body.iter('{%s}r' % A):
+                        t_el = r_el.find('{%s}t' % A)
+                        if t_el is not None and t_el.text and t_el.text.strip():
+                            has_text = True
+                            break
+                    if has_text:
+                        break
+                if has_text:
+                    break
+
+            # Check for image (blipFill)
+            for ns_uri in [P, A]:
+                if root.find('.//{%s}blipFill' % ns_uri) is not None:
+                    has_image = True
+                    break
+            if not has_image:
+                # Also check in drawingml namespace directly
+                if root.find('.//{%s}blipFill' % A) is not None:
+                    has_image = True
+
+            # Collect child tag sequence (direct children, sorted)
+            for ch in root:
+                ch_tag = ch.tag.split('}')[-1] if '}' in ch.tag else ch.tag
+                if ch_tag not in ('nvGrpSpPr', 'grpSpPr', 'nvSpPr', 'spPr',
+                                  'nvCxnSpPr', 'nvPicPr', 'extLst'):
+                    child_tags.append(ch_tag)
+
+        except etree.XMLSyntaxError:
+            pass
+
+    # Fallback tag from shape_type if xml parsing didn't work
+    if not tag:
+        st = getattr(elem, 'shape_type', '') or ''
+        if 'group' in st.lower():
+            tag = 'grpSp'
+        elif 'picture' in st.lower() or 'image' in st.lower():
+            tag = 'pic'
+        elif 'connector' in st.lower():
+            tag = 'cxnSp'
+        else:
+            tag = 'sp'
+
+    sig = ElementSignature(
+        tag=tag,
+        n_children_grp=n_grp,
+        n_children_sp=n_sp,
+        n_children_cxn=n_cxn,
+        n_children_pic=n_pic,
+        approx_cx=_round_emu(int(elem.width)),
+        approx_cy=_round_emu(int(elem.height)),
+        prst_geom=prst,
+    )
+    # Attach extended fields as attributes (keep dataclass backward-compatible)
+    sig.has_text = has_text
+    sig.has_image = has_image
+    sig.child_tag_sequence = tuple(sorted(child_tags))
+
+    return sig
+
+
+def _extended_signature_key(sig: ElementSignature) -> tuple:
+    """Build clustering key that includes extended fields (has_text, has_image,
+    child_tag_sequence) when present."""
+    base = sig.similarity_key()
+    ht = getattr(sig, 'has_text', False)
+    hi = getattr(sig, 'has_image', False)
+    cts = getattr(sig, 'child_tag_sequence', ())
+    return base + (ht, hi, cts)
+
+
+def _assign_member_to_stage(elem_x, elem_y, elem_cx, elem_cy,
+                             stage_positions, visual_center=None):
+    """Assign a companion element to its nearest stage.
+
+    Uses Euclidean distance for grid layouts, angular proximity for radial
+    (when visual_center provided and stages have angle_deg), and
+    progression-axis proximity for linear layouts.
+
+    Returns (stage_index_1based, dx, dy) where dx/dy are from stage center
+    to element center.
+    """
+    elem_mid_x = elem_x + elem_cx / 2.0
+    elem_mid_y = elem_y + elem_cy / 2.0
+
+    # Check if radial (visual_center provided and stages have angle_deg)
+    is_radial = (visual_center is not None
+                 and len(stage_positions) > 0
+                 and 'angle_deg' in stage_positions[0])
+
+    if is_radial:
+        vc_x = visual_center['x']
+        vc_y = visual_center['y']
+        elem_angle = math.degrees(math.atan2(elem_mid_y - vc_y,
+                                             elem_mid_x - vc_x))
+        best_j = 0
+        best_diff = float('inf')
+        for j, sp in enumerate(stage_positions):
+            sa = sp.get('angle_deg', 0)
+            diff = abs((elem_angle - sa + 180) % 360 - 180)
+            if diff < best_diff:
+                best_diff = diff
+                best_j = j
+        sp = stage_positions[best_j]
+        s_cx = sp['center_x'] if 'center_x' in sp else sp['x'] + sp['cx'] / 2.0
+        s_cy = sp['center_y'] if 'center_y' in sp else sp['y'] + sp['cy'] / 2.0
+        return best_j + 1, elem_mid_x - s_cx, elem_mid_y - s_cy
+
+    # Euclidean distance (works for grid and linear)
+    best_j = 0
+    best_dist = float('inf')
+    for j, sp in enumerate(stage_positions):
+        s_cx = sp.get('center_x', sp['x'] + sp['cx'] / 2.0)
+        s_cy = sp.get('center_y', sp['y'] + sp['cy'] / 2.0)
+        d = math.hypot(elem_mid_x - s_cx, elem_mid_y - s_cy)
+        if d < best_dist:
+            best_dist = d
+            best_j = j
+
+    sp = stage_positions[best_j]
+    s_cx = sp.get('center_x', sp['x'] + sp['cx'] / 2.0)
+    s_cy = sp.get('center_y', sp['y'] + sp['cy'] / 2.0)
+    return best_j + 1, elem_mid_x - s_cx, elem_mid_y - s_cy
+
+
+def _cross_val(member, axis):
+    """Get the cross-axis offset value for a member based on template axis."""
+    if axis == 'horizontal':
+        return member.dy
+    return member.dx  # vertical or default
+
+
+def _cross_ratio(member, axis):
+    """Get the cross-axis offset ratio for a member based on template axis."""
+    if axis == 'horizontal':
+        return member.dy_ratio
+    return member.dx_ratio
+
+
+def _avg_offsets(member_list):
+    """Compute average dx_ratio and dy_ratio for a list of members."""
+    if not member_list:
+        return {"dx_ratio": 0.0, "dy_ratio": 0.0}
+    return {
+        "dx_ratio": sum(m.dx_ratio for m in member_list) / len(member_list),
+        "dy_ratio": sum(m.dy_ratio for m in member_list) / len(member_list),
+    }
+
+
+def _check_alternating(sorted_members, axis):
+    """Check if cross-axis values alternate signs across stage sequence.
+
+    Returns (is_alternating, params_dict) or (False, None).
+    Type-agnostic: uses axis to determine which coordinate is the cross-axis.
+    - vertical → cross-axis is dx (left/right alternation)
+    - horizontal → cross-axis is dy (above/below alternation)
+    """
+    if len(sorted_members) < 3:
+        return False, None
+
+    cross_vals = [_cross_val(m, axis) for m in sorted_members]
+    signs = [0 if abs(v) < 1000 else (1 if v > 0 else -1) for v in cross_vals]
+    non_zero = [s for s in signs if s != 0]
+
+    if len(non_zero) < 3:
+        return False, None
+
+    is_alt = all(non_zero[i] != non_zero[i + 1] for i in range(len(non_zero) - 1))
+    if not is_alt:
+        return False, None
+
+    # Split into side_a (first non-zero sign) and side_b
+    first_positive = non_zero[0] > 0
+    side_a = [m for m in sorted_members
+              if (_cross_val(m, axis) > 0) == first_positive
+              and abs(_cross_val(m, axis)) >= 1000]
+    side_b = [m for m in sorted_members
+              if (_cross_val(m, axis) > 0) != first_positive
+              and abs(_cross_val(m, axis)) >= 1000]
+    return True, {
+        "first_side_a": True,
+        "offset_a": _avg_offsets(side_a),
+        "offset_b": _avg_offsets(side_b),
+        "alternation_axis": "cross",
+        "detection_method": "sign_alternation",
+    }
+
+
+def _group_offset_coherent(members):
+    """Check if a group of members has consistent offsets (low spread).
+
+    Returns True if both dx_ratio and dy_ratio spreads are small relative
+    to their means or absolute magnitude.
+    """
+    if len(members) <= 1:
+        return True
+    dx_rs = [m.dx_ratio for m in members]
+    dy_rs = [m.dy_ratio for m in members]
+    # Spread as fraction of range — if spread > 1.0 ratio units, not coherent
+    dx_spread = max(dx_rs) - min(dx_rs)
+    dy_spread = max(dy_rs) - min(dy_rs)
+    # Coherent if both axes have spread < 0.8 (generous threshold)
+    return dx_spread < 0.8 and dy_spread < 0.8
+
+
+def _check_sign_grouping(sorted_members, axis):
+    """Relaxed alternating check: members split by cross-axis sign into two
+    near-equal groups with no stage overlap AND consistent within-group offsets.
+
+    Type-agnostic: uses axis to determine cross-axis.
+    Prevents false positives where each member has a unique position
+    (e.g., corner callouts on circular templates).
+    """
+    if len(sorted_members) < 3:
+        return False, None
+
+    positive = [m for m in sorted_members if _cross_val(m, axis) > 0]
+    negative = [m for m in sorted_members if _cross_val(m, axis) < 0]
+
+    if not positive or not negative:
+        return False, None
+    if abs(len(positive) - len(negative)) > 1:
+        return False, None
+
+    # Ensure no stage appears in both groups
+    pos_stages = set(m.stage_index for m in positive)
+    neg_stages = set(m.stage_index for m in negative)
+    if pos_stages & neg_stages:
+        return False, None
+
+    # Verify within-group offset consistency (prevents false positives)
+    if not _group_offset_coherent(positive) or not _group_offset_coherent(negative):
+        return False, None
+
+    # Determine parity: which group has lower stage indices?
+    pos_min = min(pos_stages)
+    neg_min = min(neg_stages)
+    first_side_a = (pos_min < neg_min)
+
+    if first_side_a:
+        side_a, side_b = positive, negative
+    else:
+        side_a, side_b = negative, positive
+
+    return True, {
+        "first_side_a": True,
+        "offset_a": _avg_offsets(side_a),
+        "offset_b": _avg_offsets(side_b),
+        "alternation_axis": "cross",
+        "detection_method": "sign_grouping",
+    }
+
+
+def _detect_transform_pattern(members, stage_positions, visual_center=None,
+                               axis='vertical'):
+    """Infer placement pattern from observed (dx, dy) vectors.
+
+    Phase 14a: axis-aware cross-axis alternating detection.
+    Phase 14c: sign-grouping fallback, radial_outward pattern.
+
+    Args:
+        members: List of CompanionMember with dx, dy, dx_ratio, dy_ratio.
+        stage_positions: List of stage position dicts.
+        visual_center: Optional {x, y} for radial transforms.
+        axis: Template axis ('vertical', 'horizontal', 'radial').
+              Determines which coordinate is the cross-axis for alternating.
+
+    Returns (pattern_name, params_dict).
+    Pattern names: "alternating", "constant", "progressive", "rotational",
+                   "radial_outward", "clustered", "per_instance".
+    """
+    if len(members) < 2:
+        return "per_instance", {}
+
+    dxs = [m.dx for m in members]
+    dys = [m.dy for m in members]
+
+    # Sort members by stage_index for sequential analysis
+    sorted_members = sorted(members, key=lambda m: m.stage_index)
+    sorted_dxs = [m.dx for m in sorted_members]
+    sorted_dys = [m.dy for m in sorted_members]
+
+    # --- Check ALTERNATING on cross-axis (axis-aware) ---
+    is_alt, alt_params = _check_alternating(sorted_members, axis)
+    if is_alt:
+        return "alternating", alt_params
+
+    # --- Check CONSTANT: coefficient of variation < 0.15 ---
+    def _cv(vals):
+        if not vals:
+            return 0.0
+        mean = sum(vals) / len(vals)
+        if abs(mean) < 1000:
+            # Mean near zero: check absolute spread instead
+            spread = max(vals) - min(vals) if vals else 0
+            avg_stage_size = 1000000  # 1 inch fallback
+            if stage_positions:
+                sizes = [sp.get('cx', 1000000) for sp in stage_positions]
+                avg_stage_size = sum(sizes) / len(sizes) if sizes else 1000000
+            return spread / avg_stage_size if avg_stage_size > 0 else 0.0
+        variance = sum((v - mean) ** 2 for v in vals) / len(vals)
+        return (variance ** 0.5) / abs(mean)
+
+    cv_dx = _cv(dxs)
+    cv_dy = _cv(dys)
+    if cv_dx < 0.15 and cv_dy < 0.15:
+        mean_dx_ratio = sum(m.dx_ratio for m in members) / len(members)
+        mean_dy_ratio = sum(m.dy_ratio for m in members) / len(members)
+        return "constant", {"dx_ratio": mean_dx_ratio, "dy_ratio": mean_dy_ratio}
+
+    # --- Check PROGRESSIVE: dx or dy is monotonic ---
+    def _is_monotonic(vals):
+        if len(vals) < 2:
+            return True
+        increasing = all(vals[i] <= vals[i + 1] for i in range(len(vals) - 1))
+        decreasing = all(vals[i] >= vals[i + 1] for i in range(len(vals) - 1))
+        return increasing or decreasing
+
+    if _is_monotonic(sorted_dxs) or _is_monotonic(sorted_dys):
+        direction = "dx" if _is_monotonic(sorted_dxs) else "dy"
+        first_m = sorted_members[0]
+        last_m = sorted_members[-1]
+        return "progressive", {
+            "direction": direction,
+            "start_dx_ratio": first_m.dx_ratio,
+            "end_dx_ratio": last_m.dx_ratio,
+            "start_dy_ratio": first_m.dy_ratio,
+            "end_dy_ratio": last_m.dy_ratio,
+        }
+
+    # --- Check ROTATIONAL: angular offset from stage is consistent ---
+    if (visual_center is not None
+            and len(stage_positions) > 0
+            and 'angle_deg' in stage_positions[0]):
+        vc_x = visual_center['x']
+        vc_y = visual_center['y']
+        angular_offsets = []
+        for m in members:
+            si = m.stage_index - 1
+            if 0 <= si < len(stage_positions):
+                sp = stage_positions[si]
+                s_cx = sp.get('center_x', sp['x'] + sp['cx'] / 2.0)
+                s_cy = sp.get('center_y', sp['y'] + sp['cy'] / 2.0)
+                elem_cx = s_cx + m.dx
+                elem_cy = s_cy + m.dy
+            else:
+                elem_cx, elem_cy = 0.0, 0.0
+            elem_angle = math.degrees(math.atan2(elem_cy - vc_y,
+                                                  elem_cx - vc_x))
+            stage_angle = stage_positions[si].get('angle_deg', 0) if 0 <= si < len(stage_positions) else 0
+            ang_off = (elem_angle - stage_angle + 180) % 360 - 180
+            angular_offsets.append(ang_off)
+
+        if angular_offsets:
+            mean_ang = sum(angular_offsets) / len(angular_offsets)
+            ang_spread = max(angular_offsets) - min(angular_offsets)
+            if ang_spread < 20:  # within 20 degrees
+                return "rotational", {"mean_angular_offset": mean_ang}
+
+    # --- Check CLUSTERED: all members far from stages ---
+    if stage_positions:
+        avg_stage_cx = sum(sp.get('cx', 0) for sp in stage_positions) / len(stage_positions)
+        avg_stage_cy = sum(sp.get('cy', 0) for sp in stage_positions) / len(stage_positions)
+        avg_stage_size = (avg_stage_cx + avg_stage_cy) / 2.0
+        all_far = all(
+            math.hypot(m.dx, m.dy) > 2.0 * avg_stage_size
+            for m in members
+        )
+        if all_far:
+            return "clustered", {}
+
+    # --- Check SLIDE_ANCHORED: absolute positions cluster tightly despite
+    #     high stage-relative offset variance. Companions are at fixed slide
+    #     locations (e.g., corners, margins) independent of stage positions. ---
+    if stage_positions and len(sorted_members) >= 2:
+        abs_xs = []
+        abs_ys = []
+        for m in sorted_members:
+            si = m.stage_index - 1
+            if 0 <= si < len(stage_positions):
+                sp = stage_positions[si]
+                s_cx = sp.get('center_x', sp['x'] + sp['cx'] / 2.0)
+                s_cy = sp.get('center_y', sp['y'] + sp['cy'] / 2.0)
+                abs_xs.append(s_cx + m.dx)
+                abs_ys.append(s_cy + m.dy)
+        if len(abs_xs) >= 2:
+            # Check: do absolute positions cluster into a small number of
+            # distinct locations? For slide-anchored, we expect positions
+            # to fall into a grid pattern (e.g., 2 x-positions × 2 y-positions)
+            # Use tolerance-based clustering instead of naive rounding to handle
+            # templates where positions differ by small amounts (< 300k EMU)
+            def _cluster_vals(vals, tolerance=300000):
+                """Group nearby values into clusters, return cluster means."""
+                sv = sorted(vals)
+                clusters = [[sv[0]]]
+                for v in sv[1:]:
+                    if abs(v - clusters[-1][-1]) <= tolerance:
+                        clusters[-1].append(v)
+                    else:
+                        clusters.append([v])
+                return [sum(c) / len(c) for c in clusters]
+
+            unique_x = _cluster_vals(abs_xs)
+            unique_y = _cluster_vals(abs_ys)
+            n_unique_x = len(unique_x)
+            n_unique_y = len(unique_y)
+            # Slide-anchored: few unique positions relative to member count
+            # AND high relative offset variance
+            rel_offset_spread = max(
+                max(m.dx_ratio for m in sorted_members) - min(m.dx_ratio for m in sorted_members),
+                max(m.dy_ratio for m in sorted_members) - min(m.dy_ratio for m in sorted_members),
+            )
+            if (n_unique_x * n_unique_y <= len(sorted_members)
+                    and rel_offset_spread > 1.5):
+                # Store absolute positions as slide-anchored grid
+                positions = []
+                for m in sorted_members:
+                    si = m.stage_index - 1
+                    if 0 <= si < len(stage_positions):
+                        sp = stage_positions[si]
+                        s_cx = sp.get('center_x', sp['x'] + sp['cx'] / 2.0)
+                        s_cy = sp.get('center_y', sp['y'] + sp['cy'] / 2.0)
+                        positions.append({
+                            "stage_index": m.stage_index,
+                            "abs_x": s_cx + m.dx,
+                            "abs_y": s_cy + m.dy,
+                        })
+                return "slide_anchored", {
+                    "positions": positions,
+                    "grid_xs": unique_x,
+                    "grid_ys": unique_y,
+                }
+
+    # --- Phase 14c: sign-grouping fallback (relaxed alternating) ---
+    is_sg, sg_params = _check_sign_grouping(sorted_members, axis)
+    if is_sg:
+        return "alternating", sg_params
+
+    # --- Phase 14c: radial_outward (offsets point away from center) ---
+    if visual_center:
+        vc_x = visual_center.get('x', 0)
+        vc_y = visual_center.get('y', 0)
+        outward_count = 0
+        for m in sorted_members:
+            si = m.stage_index - 1
+            if 0 <= si < len(stage_positions):
+                sp = stage_positions[si]
+                stage_to_center_x = sp.get('center_x', 0) - vc_x
+                stage_to_center_y = sp.get('center_y', 0) - vc_y
+                dot = m.dx * stage_to_center_x + m.dy * stage_to_center_y
+                if dot > 0:
+                    outward_count += 1
+        if outward_count >= len(sorted_members) * 0.8:
+            avg_radial_ratio = sum(
+                math.hypot(m.dx_ratio, m.dy_ratio) for m in sorted_members
+            ) / len(sorted_members)
+            return "radial_outward", {
+                "radial_distance_ratio": avg_radial_ratio,
+                "detection_method": "dot_product",
+            }
+
+    # --- Default: per_instance with stored offsets for interpolation ---
+    return "per_instance", {
+        "offsets": [{"stage_index": m.stage_index,
+                     "dx_ratio": m.dx_ratio,
+                     "dy_ratio": m.dy_ratio} for m in sorted_members],
+    }
+
+
+def detect_companion_families(elements, stage_elements, stage_positions,
+                               stage_count, visual_center=None, axis='vertical'):
+    """Detect companion families from non-stage elements using structural clustering.
+
+    Args:
+        elements: List of ShapeElement objects (all top-level elements from DB).
+                  Each must have: element_id (or id), parent_id, element_role,
+                  x, y, width (or cx), height (or cy), xml_blob (or xml).
+        stage_elements: Set of element IDs that are stage units (to exclude).
+        stage_positions: List of stage position dicts with
+                        {x, y, cx, cy, center_x, center_y}.
+                        May include angle_deg for radial topologies.
+        stage_count: Number of stages in the source template.
+        visual_center: Optional dict {x, y} for radial angular computation.
+        axis: Template axis ('vertical', 'horizontal', 'radial').
+              Passed to _detect_transform_pattern for cross-axis awareness.
+
+    Returns:
+        List[CompanionFamily]
+    """
+    if stage_count < 1 or not stage_positions:
+        return []
+
+    # a. Pool = top-level, non-stage, non-stage_internal elements
+    pool = []
+    for elem in elements:
+        eid = getattr(elem, 'element_id', None) or getattr(elem, 'id', None) or ''
+        pid = getattr(elem, 'parent_id', None)
+        role = getattr(elem, 'element_role', None) or ''
+
+        if pid is not None and str(pid) != '' and str(pid) != '0':
+            continue  # not top-level
+        if str(eid) in stage_elements or eid in stage_elements:
+            continue
+        if role == 'stage_internal':
+            continue
+
+        pool.append(elem)
+
+    if not pool:
+        return []
+
+    # b. Compute signatures for all pooled elements
+    # Use id(elem) as dict key to avoid unhashable dataclass issues
+    sig_map = {}    # id(elem) -> signature
+    elem_by_id = {} # id(elem) -> elem
+    for elem in pool:
+        sig = _element_signature_from_db(elem)
+        if sig is not None:
+            sig_map[id(elem)] = sig
+            elem_by_id[id(elem)] = elem
+
+    # c. Group by extended signature equality
+    clusters = {}  # key -> [elem, ...]
+    for eid, sig in sig_map.items():
+        elem = elem_by_id[eid]
+        key = _extended_signature_key(sig)
+        if key not in clusters:
+            clusters[key] = []
+        clusters[key].append(elem)
+
+    # d. Count alignment test
+    families = []
+    family_id = 0
+
+    # Precompute average stage dimensions for normalization
+    avg_stage_cx = sum(sp.get('cx', 1) for sp in stage_positions) / len(stage_positions)
+    avg_stage_cy = sum(sp.get('cy', 1) for sp in stage_positions) / len(stage_positions)
+    # Avoid division by zero
+    if avg_stage_cx < 1:
+        avg_stage_cx = 1.0
+    if avg_stage_cy < 1:
+        avg_stage_cy = 1.0
+
+    for key, cluster_elems in clusters.items():
+        count = len(cluster_elems)
+
+        # Determine count relationship
+        if count == stage_count:
+            count_rel = "1:1"
+        elif count == 2 * stage_count:
+            count_rel = "2:1"
+        elif count == stage_count - 1 and stage_count >= 2:
+            count_rel = "partial"
+        elif count == 1:
+            continue  # singleton, skip
+        else:
+            continue  # no_alignment, skip
+
+        sig = sig_map[id(cluster_elems[0])]
+
+        # e. Assign each member to nearest stage, compute offsets
+        #    Prefer element's existing stage_index from semantic/spatial classifier
+        #    when available, as it's more accurate than re-computing from proximity
+        #    (especially for elements far from stages, like corner callouts).
+        members = []
+        for elem in cluster_elems:
+            eid = str(getattr(elem, 'element_id', None) or getattr(elem, 'id', ''))
+            ex = float(getattr(elem, 'x', 0) or 0)
+            ey = float(getattr(elem, 'y', 0) or 0)
+            ecx = float(getattr(elem, 'width', 0) or getattr(elem, 'cx', 0) or 0)
+            ecy = float(getattr(elem, 'height', 0) or getattr(elem, 'cy', 0) or 0)
+            xml_blob = getattr(elem, 'xml_blob', None) or getattr(elem, 'xml', None) or ''
+
+            # Use existing stage_index if valid (1-based, within range)
+            existing_si = getattr(elem, 'stage_index', None)
+            if existing_si is not None and 1 <= existing_si <= len(stage_positions):
+                stage_idx = existing_si
+                sp = stage_positions[stage_idx - 1]
+                sp_cx = sp.get('center_x', sp.get('x', 0))
+                sp_cy = sp.get('center_y', sp.get('y', 0))
+                elem_cx = ex + ecx / 2
+                elem_cy = ey + ecy / 2
+                dx = elem_cx - sp_cx
+                dy = elem_cy - sp_cy
+            else:
+                stage_idx, dx, dy = _assign_member_to_stage(
+                    ex, ey, ecx, ecy, stage_positions, visual_center
+                )
+
+            members.append(CompanionMember(
+                element_id=eid,
+                stage_index=stage_idx,
+                dx=dx,
+                dy=dy,
+                dx_ratio=dx / avg_stage_cx,
+                dy_ratio=dy / avg_stage_cy,
+                xml_blob=xml_blob if isinstance(xml_blob, str) else '',
+            ))
+
+        # f. Detect transform pattern (axis-aware for cross-axis alternating)
+        pattern, params = _detect_transform_pattern(
+            members, stage_positions, visual_center, axis=axis
+        )
+
+        families.append(CompanionFamily(
+            family_id=family_id,
+            signature=sig,
+            source_count=count,
+            count_relationship=count_rel,
+            transform_pattern=pattern,
+            transform_params=params,
+            members=members,
+        ))
+        family_id += 1
+
+    return families
 
 
 # ---------------------------------------------------------------------------

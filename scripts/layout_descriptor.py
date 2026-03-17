@@ -232,6 +232,10 @@ class LayoutDescriptor:
     grid_cell_cx: int = 0   # uniform cell width
     grid_cell_cy: int = 0   # uniform cell height
 
+    # Shape-First type inference (Phase 10B)
+    fine_type: str = ""
+    type_confidence: float = 0.0
+
     # Cap-to-next-stage relationship
     # Cap children within each stage wrap the next stage with a small overshoot.
     # This ratio = (cap_width - next_stage_width) / next_stage_width
@@ -815,8 +819,45 @@ def _is_monotonic(values: List, tolerance: float = 0.02) -> bool:
             all(d <= tolerance for d in norm_diffs))
 
 
+def _circle_fit_center(units: List) -> Optional[Tuple[int, int, float]]:
+    """Least-squares circle fit through stage bbox centers (Kåsa method).
+
+    Returns (center_x, center_y, radius) in EMU, or None if underdetermined.
+    Geometry-aware: pure math, no shape knowledge needed.
+    """
+    import numpy as np
+    centers = [(u.x + u.cx // 2, u.y + u.cy // 2) for u in units]
+    n = len(centers)
+    if n < 3:
+        # For 2 points, use midpoint as center
+        if n == 2:
+            cx = (centers[0][0] + centers[1][0]) // 2
+            cy = (centers[0][1] + centers[1][1]) // 2
+            r = math.hypot(centers[0][0] - cx, centers[0][1] - cy)
+            return (cx, cy, r)
+        return None
+    # Kåsa algebraic circle fit: solve A·[Cx, Cy, D]^T = b
+    # where Ai = [2xi, 2yi, 1], bi = xi^2 + yi^2, R = sqrt(Cx^2 + Cy^2 + D)
+    A = []
+    b = []
+    for x, y in centers:
+        A.append([2.0 * x, 2.0 * y, 1.0])
+        b.append(float(x * x + y * y))
+    A = np.array(A)
+    b = np.array(b)
+    try:
+        result, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
+        cx = round(result[0])
+        cy = round(result[1])
+        r = math.sqrt(max(0, result[0] ** 2 + result[1] ** 2 + result[2]))
+        return (cx, cy, r)
+    except (np.linalg.LinAlgError, ValueError):
+        return None
+
+
 def _detect_structural_core_ratios(
-    unit_elements: List, units: List[UnitInfo], axis: str
+    unit_elements: List, units: List[UnitInfo], axis: str,
+    visual_center: Optional[Dict] = None,
 ) -> Optional[List[float]]:
     """Detect the structural core child within each opaque stage group.
 
@@ -833,6 +874,8 @@ def _detect_structural_core_ratios(
         unit_elements: XML elements for each stage group (spatial order)
         units: UnitInfo list (spatial order, matching unit_elements)
         axis: "vertical" or "horizontal"
+        visual_center: Dict with "x" and "y" keys (from canonical_geometry).
+                       If None, falls back to mean of group centers.
 
     Returns:
         List of ratios (one per stage): the structural core's cross-axis center
@@ -846,12 +889,16 @@ def _detect_structural_core_ratios(
     if N == 0:
         return None
 
-    # Compute visual_center on the cross axis (mean of all group bbox centers)
-    if is_vertical:
-        group_centers = [u.x + u.cx // 2 for u in units]
+    # Fix 3: Use the canonical visual_center if provided (consistent with
+    # _compute_canonical_geometry). Fall back to mean of group centers.
+    if visual_center:
+        visual_center_cross = visual_center.get("x" if is_vertical else "y", 0)
     else:
-        group_centers = [u.y + u.cy // 2 for u in units]
-    visual_center_cross = sum(group_centers) / len(group_centers)
+        if is_vertical:
+            group_centers = [u.x + u.cx // 2 for u in units]
+        else:
+            group_centers = [u.y + u.cy // 2 for u in units]
+        visual_center_cross = sum(group_centers) / len(group_centers)
 
     core_ratios = []
     has_significant_offset = False
@@ -1071,6 +1118,23 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
         for u in desc.units
     )
 
+    # ── Early radial check (before grid detection) ──
+    # Radial layouts can appear grid-like (e.g., 4 cards in 2×2).
+    # Check radial signal first to prevent false grid detection.
+    _early_radial = False
+    try:
+        from type_geometry import infer_fine_type_early, _TYPE_AXIS_MAP
+        _early_type = infer_fine_type_early(desc.units, unit_elements, parent_grp)
+        if _early_type and _early_type.confidence >= 0.7:
+            _mapped = _TYPE_AXIS_MAP.get(_early_type.fine_type)
+            if _mapped == "radial":
+                _early_radial = True
+                if verbose:
+                    print(f"  Early radial detected: {_early_type.fine_type} "
+                          f"(conf={_early_type.confidence:.2f}), skipping grid check")
+    except ImportError:
+        pass
+
     # Detect layout axis — check for grid layout first
     xs = [u.x for u in desc.units]
     ys = [u.y for u in desc.units]
@@ -1079,7 +1143,7 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
 
     # Grid detection: bucket X and Y positions, check if cols × rows ≈ unit count
     grid_detected = False
-    if len(desc.units) >= 4:
+    if len(desc.units) >= 4 and not _early_radial:
         grid_detected, g_cols, g_rows, col_pos, row_pos = _detect_grid(desc.units)
         if grid_detected:
             desc.axis = "grid"
@@ -1279,6 +1343,42 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
         desc, _p_pos, _p_size, _c_pos, _c_size,
         unit_elements=unit_elements_spatial,
     )
+
+    # ── Shape-First Type Detection + Radial Geometry (Phase 10B) ──
+    # Runs AFTER canonical_geometry so visual_center is available.
+    try:
+        from type_geometry import infer_fine_type_early, detect_type_geometry
+        type_inf = infer_fine_type_early(desc.units, unit_elements_spatial, parent_grp)
+        if type_inf and type_inf.confidence >= 0.7:
+            desc.fine_type = type_inf.fine_type
+            desc.type_confidence = type_inf.confidence
+            # Set axis to radial if type inference says so
+            from type_geometry import _TYPE_AXIS_MAP
+            mapped_axis = _TYPE_AXIS_MAP.get(type_inf.fine_type)
+            if mapped_axis == "radial":
+                desc.axis = "radial"
+                # Fix 1: Circle-fit center for radial templates.
+                # The linear median formula is wrong for radial — use
+                # least-squares circle fit through stage bbox centers.
+                fitted = _circle_fit_center(desc.units)
+                if fitted:
+                    desc.canonical_geometry["visual_center"] = {
+                        "x": fitted[0], "y": fitted[1]}
+                    if verbose:
+                        print(f"  Circle-fit center: ({fitted[0]}, {fitted[1]}) "
+                              f"R={fitted[2]:.0f}")
+            # Extract type-specific geometry (cycle_*, arc_* fields for radials)
+            # For radial: runs AFTER circle-fit so angles/radii use correct center.
+            type_data = detect_type_geometry(
+                type_inf.fine_type, desc, desc.units,
+                unit_elements_spatial, parent_grp)
+            if type_data:
+                desc.canonical_geometry["type_specific"] = type_data
+            if verbose:
+                print(f"  Shape-First: axis={desc.axis} from fine_type="
+                      f"{type_inf.fine_type} (conf={type_inf.confidence:.2f})")
+    except ImportError:
+        pass
 
     if verbose:
         print(f"LayoutDescriptor learned:")
@@ -1583,7 +1683,8 @@ def _compute_canonical_geometry(desc, _p_pos, _p_size, _c_pos, _c_size,
         structural_core_ratios = None
         if unit_elements is not None:
             structural_core_ratios = _detect_structural_core_ratios(
-                unit_elements, units, desc.axis
+                unit_elements, units, desc.axis,
+                visual_center=visual_center,
             )
 
         opaque_transforms = {
@@ -1814,28 +1915,14 @@ def _compute_canonical_targets(desc: LayoutDescriptor, target_count: int) -> Lis
     opaque_xf = cg.get("opaque_transforms")
 
     if centering in ("center_x", "center_y", "center_both"):
-        core_ratios = opaque_xf.get("structural_core_ratios") if opaque_xf else None
-        if core_ratios and clone_indices:
-            # Phase 9E: Structural core centering for opaque templates.
-            # Position each group so its structural core child (not bbox center)
-            # is centered at visual_center. The core_ratio tells us where the
-            # structural core sits within the child coordinate space.
-            # Formula: off = visual_center - core_ratio * ext_cx
-            for i, cs in enumerate(cross_sizes):
-                src_idx = clone_indices[i]
-                alpha = core_ratios[src_idx]
-                cross_positions.append(round(center_cross - alpha * cs))
-        elif opaque_xf and opaque_xf.get("cross_center_offsets"):
-            # Fallback for opaque templates without structural core ratios:
-            # use interpolated cross-center offsets (legacy behavior).
-            source_offsets = opaque_xf["cross_center_offsets"]
-            target_offsets = _interpolate_values_raw(source_offsets, target_count)
-            for i, cs in enumerate(cross_sizes):
-                cross_positions.append(center_cross + round(target_offsets[i]) - cs // 2)
-        else:
-            # Non-opaque: simple centering at visual center
-            for cs in cross_sizes:
-                cross_positions.append(center_cross - cs // 2)
+        # Fix 2: Unified centering — always use simple geometric centering.
+        # For opaque 3D perspective templates (funnel1), structural_core_ratios
+        # alternate L/R due to perspective transforms. Using them for GROUP
+        # positioning causes zigzag. The groups should be geometrically centered;
+        # the perspective is a visual illusion handled by PowerPoint's ext:chExt.
+        # Formula: off = center_cross - size / 2
+        for cs in cross_sizes:
+            cross_positions.append(center_cross - cs // 2)
     else:
         # Not centered: use x_fn from descriptor (preserves original behavior)
         for i, cs in enumerate(cross_sizes):
@@ -1934,6 +2021,121 @@ def _compute_grid_geometry(desc: LayoutDescriptor, target_count: int) -> List[Di
     return targets
 
 
+def _compute_radial_targets(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
+    """Compute target geometry for radial layout using polar parametric model.
+
+    Core radial system (universal for ALL radial subtypes):
+      θᵢ = θ₀ + i · 360°/N          (equal angular distribution)
+      x = Cx + R·cos(θᵢ) - w/2      (center-aligned placement)
+      y = Cy + R·sin(θᵢ) - h/2
+
+    The placement radius R, center (Cx, Cy), start angle θ₀, gap angle,
+    and flow direction all come from genome type_specific fields.
+
+    Returns targets with 'angle_deg' and 'clone_source' for downstream
+    polar vertex transform.
+    """
+    cg = desc.canonical_geometry
+    ts = cg.get("type_specific", {})
+    if not ts:
+        return None
+
+    # ── Core parameters from genome ──
+    vc = cg.get("visual_center", {})
+    center_x = vc.get("x", 0)
+    center_y = vc.get("y", 0)
+    # Fix 5: If visual_center missing, compute from unit bboxes
+    if center_x == 0 and center_y == 0 and desc.units:
+        fitted = _circle_fit_center(desc.units)
+        if fitted:
+            center_x, center_y = fitted[0], fitted[1]
+        else:
+            return None
+
+    outer_r = ts.get("cycle_outer_radius", 0)
+    inner_r = ts.get("cycle_inner_radius", 0)
+    gap_angle = ts.get("cycle_gap_angle", 0)
+    flow_dir = ts.get("cycle_flow_direction", "clockwise")
+    source_angles = ts.get("cycle_stage_angles", [])
+
+    # Placement radius: use arc_mid_radius if available (arc ring templates),
+    # otherwise midpoint of outer/inner, or outer alone
+    arc_mid = ts.get("arc_mid_radius", 0)
+    if arc_mid > 0:
+        avg_radius = arc_mid
+    elif inner_r > 0:
+        avg_radius = (outer_r + inner_r) / 2
+    else:
+        avg_radius = outer_r
+
+    if avg_radius <= 0:
+        return None
+
+    N = target_count
+
+    # ── θᵢ = θ₀ + i · (360/N) — equal angular distribution ──
+    total_gap = gap_angle * N
+    if total_gap >= 360:
+        total_gap = 0
+        gap_angle = 0
+    sweep = (360.0 - total_gap) / N if N > 0 else 360.0
+
+    # Start angle θ₀
+    start_angle = ts.get("arc_start_angle",
+                         source_angles[0] if source_angles else 0.0)
+
+    # Fallback dimensions
+    raw = cg.get("raw_positions", [])
+    bboxes = cg.get("object_bbox", raw)
+    if bboxes:
+        fallback_cx = round(sum(b["cx"] for b in bboxes) / len(bboxes))
+        fallback_cy = round(sum(b["cy"] for b in bboxes) / len(bboxes))
+    else:
+        fallback_cx = fallback_cy = round(avg_radius / 2)
+
+    # Circular distance helper
+    def _circ_dist(a, b):
+        d = abs(a - b) % 360
+        return min(d, 360 - d)
+
+    source_count = len(source_angles) if source_angles else len(desc.units)
+
+    targets = []
+    for i in range(N):
+        if flow_dir == "counterclockwise":
+            angle_deg = start_angle - i * (sweep + gap_angle)
+        else:
+            angle_deg = start_angle + i * (sweep + gap_angle)
+        angle_rad = math.radians(angle_deg)
+
+        # Clone source: closest source stage by angular distance
+        if source_angles:
+            clone_idx = min(range(len(source_angles)),
+                            key=lambda j: _circ_dist(angle_deg, source_angles[j]))
+        else:
+            clone_idx = i % source_count
+
+        # Dimensions from clone source
+        if bboxes and clone_idx < len(bboxes):
+            s_cx = bboxes[clone_idx]["cx"]
+            s_cy = bboxes[clone_idx]["cy"]
+        else:
+            s_cx, s_cy = fallback_cx, fallback_cy
+
+        # x = Cx + R·cos(θ) - w/2,  y = Cy + R·sin(θ) - h/2
+        cx_pos = round(center_x + avg_radius * math.cos(angle_rad) - s_cx / 2)
+        cy_pos = round(center_y + avg_radius * math.sin(angle_rad) - s_cy / 2)
+
+        targets.append({
+            "x": cx_pos, "y": cy_pos, "cx": s_cx, "cy": s_cy,
+            "rot": 0.0,
+            "clone_source": clone_idx,
+            "angle_deg": angle_deg,
+        })
+
+    return targets
+
+
 def compute_target_geometry(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
     """Evaluate the descriptor's progression functions to get target slot geometry."""
 
@@ -1947,6 +2149,12 @@ def compute_target_geometry(desc: LayoutDescriptor, target_count: int) -> List[D
     # Grid layout: distribute into rows × columns
     if desc.axis == "grid":
         return _compute_grid_geometry(desc, target_count)
+
+    # Radial layout: distribute around a center point
+    if desc.axis == "radial" and desc.canonical_geometry:
+        radial_targets = _compute_radial_targets(desc, target_count)
+        if radial_targets is not None:
+            return radial_targets
 
     # === CANONICAL PATH (Phase 9): genome is authoritative for ALL templates ===
     # The canonical path handles both opaque and non-opaque templates uniformly.
@@ -2371,6 +2579,309 @@ def _adjust_shell_taper(unit_el, ext_cx, desired_bottom_cx, cap_width_threshold)
                 pt_el.set('x', str(new_px))
 
 
+def _recompute_group_bounds(grp_el):
+    """Recompute a grpSp's xfrm off/ext/chOff/chExt from its children."""
+    A = NS['a']
+    P = NS['p']
+
+    min_x = float('inf')
+    min_y = float('inf')
+    max_x = float('-inf')
+    max_y = float('-inf')
+
+    for child in grp_el:
+        if child.tag not in ('{%s}sp' % P, '{%s}grpSp' % P, '{%s}pic' % P):
+            continue
+        for xfrm_path in ('{%s}spPr/{%s}xfrm' % (P, A),
+                          '{%s}grpSpPr/{%s}xfrm' % (P, A)):
+            xfrm = child.find(xfrm_path)
+            if xfrm is not None:
+                break
+        else:
+            continue
+        off = xfrm.find('{%s}off' % A)
+        ext = xfrm.find('{%s}ext' % A)
+        if off is None or ext is None:
+            continue
+        cx = int(off.get('x'))
+        cy = int(off.get('y'))
+        ccx = int(ext.get('cx'))
+        ccy = int(ext.get('cy'))
+        min_x = min(min_x, cx)
+        min_y = min(min_y, cy)
+        max_x = max(max_x, cx + ccx)
+        max_y = max(max_y, cy + ccy)
+
+    if min_x == float('inf'):
+        return
+
+    new_x = min_x
+    new_y = min_y
+    new_cx = max(1, max_x - min_x)
+    new_cy = max(1, max_y - min_y)
+
+    xfrm = grp_el.find('{%s}grpSpPr/{%s}xfrm' % (P, A))
+    if xfrm is None:
+        return
+
+    off = xfrm.find('{%s}off' % A)
+    ext = xfrm.find('{%s}ext' % A)
+    chOff = xfrm.find('{%s}chOff' % A)
+    chExt = xfrm.find('{%s}chExt' % A)
+
+    if off is not None:
+        off.set('x', str(new_x))
+        off.set('y', str(new_y))
+    if ext is not None:
+        ext.set('cx', str(new_cx))
+        ext.set('cy', str(new_cy))
+    if chOff is not None:
+        chOff.set('x', str(new_x))
+        chOff.set('y', str(new_y))
+    if chExt is not None:
+        chExt.set('cx', str(new_cx))
+        chExt.set('cy', str(new_cy))
+
+
+def _apply_polar_vertex_transform(built_units, targets, desc, verbose=False):
+    """Transform custGeom vertices using polar coordinate remapping.
+
+    Shape-agnostic: works for ANY custGeom (arrows, blunt, rounded, petals,
+    donuts) by remapping source vertices from source angle/sweep to target
+    angle/sweep.  Radii are preserved exactly — only angles change.
+
+    The universal polar parametric model:
+      x(θ) = Cx + r(θ)·cos(θ)
+      y(θ) = Cy + r(θ)·sin(θ)
+    where r(θ) is implicitly defined by the source template's vertices.
+
+    For each target stage:
+    1. Deep-copy source → flatten group to slide-space (identity transform)
+    2. For custGeom children: polar vertex transform via _transform_path_radial
+    3. For non-custGeom children: rotate position around visual center
+    4. Recompute group bounds
+    """
+    from radial_engine import _transform_path_radial
+
+    A = NS['a']
+    P = NS['p']
+
+    cg = desc.canonical_geometry
+    ts_fields = cg.get("type_specific", {})
+    vc = cg.get("visual_center", {})
+    center_x = vc.get("x", 0)
+    center_y = vc.get("y", 0)
+
+    source_angles = ts_fields.get("cycle_stage_angles", [])
+    source_count = len(source_angles) if source_angles else len(desc.units)
+    target_count = len(targets)
+    gap_angle = ts_fields.get("cycle_gap_angle", 0)
+
+    # Source sweep per stage
+    total_gap_src = gap_angle * source_count
+    if total_gap_src >= 360:
+        total_gap_src = 0
+    source_sweep = (360.0 - total_gap_src) / source_count if source_count > 0 else 90.0
+
+    # Target sweep per stage
+    total_gap_tgt = gap_angle * target_count
+    if total_gap_tgt >= 360:
+        total_gap_tgt = 0
+    target_sweep = (360.0 - total_gap_tgt) / target_count if target_count > 0 else 90.0
+
+    angular_scale = target_sweep / source_sweep if abs(source_sweep) > 1e-10 else 1.0
+
+    if verbose:
+        print(f"\n  POLAR VERTEX TRANSFORM: {target_count} stages, "
+              f"source_sweep={source_sweep:.1f} deg, target_sweep={target_sweep:.1f} deg, "
+              f"angular_scale={angular_scale:.3f}, center=({center_x}, {center_y})")
+
+    new_built = []
+    for i, unit_el in enumerate(built_units):
+        t = targets[i]
+        target_angle_deg = t.get('angle_deg', 0)
+        clone_idx = t.get('clone_source', i % source_count)
+
+        # Source center angle
+        if source_angles and clone_idx < len(source_angles):
+            source_angle_deg = source_angles[clone_idx]
+        else:
+            source_angle_deg = target_angle_deg
+
+        source_angle_rad = math.radians(source_angle_deg)
+        target_angle_rad = math.radians(target_angle_deg)
+        rotation_rad = target_angle_rad - source_angle_rad
+
+        # ── Flatten group to source slide-space ──
+        # The unit was cloned from source. Its group xfrm maps child-space
+        # to source slide-space.  Flatten children to slide-space, then
+        # set group to identity so _transform_path_radial works correctly.
+        grp_xfrm = unit_el.find('{%s}grpSpPr/{%s}xfrm' % (P, A))
+        if grp_xfrm is None:
+            new_built.append(unit_el)
+            continue
+
+        grp_off = grp_xfrm.find('{%s}off' % A)
+        grp_ext = grp_xfrm.find('{%s}ext' % A)
+        grp_chOff = grp_xfrm.find('{%s}chOff' % A)
+        grp_chExt = grp_xfrm.find('{%s}chExt' % A)
+        if grp_off is None or grp_ext is None:
+            new_built.append(unit_el)
+            continue
+
+        # Source slide position from the ORIGINAL source unit (not the opaque-modified one)
+        if clone_idx < len(desc.units):
+            src = desc.units[clone_idx]
+            src_off_x, src_off_y = src.x, src.y
+            src_ext_cx, src_ext_cy = src.cx, src.cy
+        else:
+            src_off_x = int(grp_off.get('x', 0))
+            src_off_y = int(grp_off.get('y', 0))
+            src_ext_cx = int(grp_ext.get('cx', 1))
+            src_ext_cy = int(grp_ext.get('cy', 1))
+
+        # Child-space origin and extent (unchanged by opaque assembly)
+        cox = int(grp_chOff.get('x', 0)) if grp_chOff is not None else src_off_x
+        coy = int(grp_chOff.get('y', 0)) if grp_chOff is not None else src_off_y
+        ccx = int(grp_chExt.get('cx', 1)) if grp_chExt is not None else src_ext_cx
+        ccy = int(grp_chExt.get('cy', 1)) if grp_chExt is not None else src_ext_cy
+
+        # Scale: child-space → source slide-space
+        scale_x = src_ext_cx / ccx if ccx else 1.0
+        scale_y = src_ext_cy / ccy if ccy else 1.0
+
+        # ── Two-pass child processing ──
+        # Pass 1: Transform custGeom shapes (the structural anchors)
+        # Pass 2: Reposition non-custGeom children (text, icons) relative to
+        #         the anchor's new position. This preserves their spatial
+        #         relationship to the arc/shape they belong to.
+
+        # Collect children info
+        child_infos = []  # (child_el, ch_xfrm, ch_off, ch_ext, slide_x, slide_y, slide_cx, slide_cy, has_cust)
+        for child in list(unit_el):
+            tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+            if tag not in ('sp', 'grpSp', 'pic', 'cxnSp'):
+                continue
+
+            ch_xfrm = None
+            for xp in ('{%s}spPr/{%s}xfrm' % (P, A),
+                       '{%s}grpSpPr/{%s}xfrm' % (P, A)):
+                ch_xfrm = child.find(xp)
+                if ch_xfrm is not None:
+                    break
+            if ch_xfrm is None:
+                continue
+
+            ch_off = ch_xfrm.find('{%s}off' % A)
+            ch_ext = ch_xfrm.find('{%s}ext' % A)
+            if ch_off is None or ch_ext is None:
+                continue
+
+            child_x = int(ch_off.get('x'))
+            child_y = int(ch_off.get('y'))
+            child_cx = int(ch_ext.get('cx'))
+            child_cy = int(ch_ext.get('cy'))
+
+            # Convert to SOURCE slide-space
+            slide_x = round(src_off_x + (child_x - cox) * scale_x)
+            slide_y = round(src_off_y + (child_y - coy) * scale_y)
+            slide_cx = max(1, round(child_cx * scale_x))
+            slide_cy = max(1, round(child_cy * scale_y))
+
+            has_cust = child.find('.//{%s}custGeom' % A) is not None
+            child_infos.append((child, ch_xfrm, ch_off, ch_ext,
+                                slide_x, slide_y, slide_cx, slide_cy, has_cust))
+
+        # Pass 1: Transform custGeom (anchor) shapes, record their movement
+        anchor_old_center = None  # (cx, cy) before transform
+        anchor_new_center = None  # (cx, cy) after transform
+        for (child, ch_xfrm, ch_off, ch_ext,
+             slide_x, slide_y, slide_cx, slide_cy, has_cust) in child_infos:
+            if not has_cust:
+                continue
+
+            # Record anchor center before transform
+            anchor_old_center = (slide_x + slide_cx / 2.0,
+                                 slide_y + slide_cy / 2.0)
+
+            # Set xfrm to source slide-space for _transform_path_radial
+            ch_off.set('x', str(slide_x))
+            ch_off.set('y', str(slide_y))
+            ch_ext.set('cx', str(slide_cx))
+            ch_ext.set('cy', str(slide_cy))
+
+            # Polar vertex transform
+            result = _transform_path_radial(
+                child, center_x, center_y,
+                source_angle_rad, angular_scale, rotation_rad)
+
+            # Record anchor center after transform
+            if result:
+                new_x, new_y, new_cx, new_cy = result
+                anchor_new_center = (new_x + new_cx / 2.0,
+                                     new_y + new_cy / 2.0)
+            else:
+                # _transform_path_radial returns None if no custGeom found
+                anchor_new_center = anchor_old_center
+
+        # Pass 2: Reposition non-custGeom children relative to anchor
+        for (child, ch_xfrm, ch_off, ch_ext,
+             slide_x, slide_y, slide_cx, slide_cy, has_cust) in child_infos:
+            if has_cust:
+                continue
+
+            if anchor_old_center and anchor_new_center:
+                # Preserve offset from anchor center
+                dx = slide_x + slide_cx / 2.0 - anchor_old_center[0]
+                dy = slide_y + slide_cy / 2.0 - anchor_old_center[1]
+
+                # Rotate the offset by the same rotation_rad
+                cos_r = math.cos(rotation_rad)
+                sin_r = math.sin(rotation_rad)
+                new_dx = dx * cos_r - dy * sin_r
+                new_dy = dx * sin_r + dy * cos_r
+
+                new_cx_center = anchor_new_center[0] + new_dx
+                new_cy_center = anchor_new_center[1] + new_dy
+            else:
+                # No anchor — rotate around visual center (fallback)
+                child_cx_center = slide_x + slide_cx / 2.0
+                child_cy_center = slide_y + slide_cy / 2.0
+
+                dx = child_cx_center - center_x
+                dy = child_cy_center - center_y
+                r = math.hypot(dx, dy)
+                theta = math.atan2(dy, dx)
+                theta_new = theta + rotation_rad
+
+                new_cx_center = center_x + r * math.cos(theta_new)
+                new_cy_center = center_y + r * math.sin(theta_new)
+
+            ch_off.set('x', str(round(new_cx_center - slide_cx / 2)))
+            ch_off.set('y', str(round(new_cy_center - slide_cy / 2)))
+            ch_ext.set('cx', str(slide_cx))
+            ch_ext.set('cy', str(slide_cy))
+
+            # Update chOff/chExt if group child
+            ch_chOff = ch_xfrm.find('{%s}chOff' % A)
+            if ch_chOff is not None:
+                ch_chOff.set('x', ch_off.get('x'))
+                ch_chOff.set('y', ch_off.get('y'))
+            ch_chExt = ch_xfrm.find('{%s}chExt' % A)
+            if ch_chExt is not None:
+                ch_chExt.set('cx', str(slide_cx))
+                ch_chExt.set('cy', str(slide_cy))
+
+        # Recompute group bounds from transformed children
+        _recompute_group_bounds(unit_el)
+        new_built.append(unit_el)
+
+    if verbose:
+        print(f"  Transformed {len(new_built)} stages via polar vertex remapping")
+
+    return new_built
+
+
 def generate(desc: LayoutDescriptor, target_count: int,
              source_units: List, parent_grp,
              verbose: bool = False):
@@ -2594,6 +3105,26 @@ def generate(desc: LayoutDescriptor, target_count: int,
 
             built_units.append(new_unit)
 
+        # ── Radial polar vertex transform (opaque path) ──
+        # For radial templates with custGeom: apply polar coordinate
+        # remapping to transform source-angle vertices → target-angle.
+        # This fires BEFORE appending to parent so bounds are correct.
+        _is_radial = (desc.axis == "radial"
+                      and any(t.get('angle_deg') is not None for t in targets))
+        if _is_radial:
+            geom_src = desc.canonical_geometry.get("type_specific", {}).get(
+                "geometry_source", desc.canonical_geometry.get("geometry_source", ""))
+            has_custom = "custom" in str(geom_src).lower()
+            # Even without explicit geometry_source, check for custGeom in source units
+            if not has_custom and source_units:
+                for su in source_units[:1]:
+                    if su.find('.//{%s}custGeom' % NS['a']) is not None:
+                        has_custom = True
+                        break
+            if has_custom:
+                built_units = _apply_polar_vertex_transform(
+                    built_units, targets, desc, verbose)
+
         # Append units in correct z-order.  built_units are in spatial
         # order (top→bottom / left→right).  Use the same _reverse_z flag
         # as the identity path: if the source's first spatial stage had a
@@ -2606,11 +3137,12 @@ def generate(desc: LayoutDescriptor, target_count: int,
             for u in built_units:
                 new_parent.append(u)
 
-        # Preserve parent off/chOff (keeps slide centering intact).
-        # Only expand ext/chExt if targets exceed original bounds.
-        # Targets are interpolated within the source envelope, so expansion
-        # is rare — but we handle it for safety.
-        if targets:
+        # ── Parent bounds update ──
+        if _is_radial:
+            # Radial: recompute parent bounds from all children
+            _recompute_group_bounds(new_parent)
+        elif targets:
+            # Linear: preserve parent off/chOff, only expand ext/chExt if needed
             np_xfrm = new_parent.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
             if np_xfrm is not None:
                 np_off = np_xfrm.find('{%s}off' % NS['a'])
@@ -2638,7 +3170,10 @@ def generate(desc: LayoutDescriptor, target_count: int,
                             np_ch_ext.set('cy', str(needed_cy))
 
         if verbose:
-            print(f"\n  OPAQUE MODE: Preserved internal transforms, only changed off/ext")
+            if _is_radial:
+                print(f"\n  OPAQUE+RADIAL MODE: polar vertex transform applied")
+            else:
+                print(f"\n  OPAQUE MODE: Preserved internal transforms, only changed off/ext")
 
 
         return new_parent
@@ -2653,8 +3188,11 @@ def generate(desc: LayoutDescriptor, target_count: int,
     for i in range(target_count):
         ts = targets[i]
 
-        # Pick clone source by role + size
-        if i == 0 and desc.has_lid:
+        # Pick clone source
+        if 'clone_source' in ts:
+            # Radial targets provide explicit clone source from angular proximity
+            best_src = ts['clone_source']
+        elif i == 0 and desc.has_lid:
             best_src = 0
         else:
             # Body: match from body sources by closest primary-axis size
@@ -2706,23 +3244,46 @@ def generate(desc: LayoutDescriptor, target_count: int,
                 ext.set('cx', str(ts['cx']))
                 ext.set('cy', str(ts['cy']))
 
-            # Set identity transform: chOff = off, chExt = ext
-            if old_ch_off is not None:
-                old_ch_off.set('x', str(ts['x']))
-                old_ch_off.set('y', str(ts['y']))
-            if old_ch_ext is not None:
-                old_ch_ext.set('cx', str(ts['cx']))
-                old_ch_ext.set('cy', str(ts['cy']))
+            # For radial templates, skip identity transform and child rescaling.
+            # The polar vertex transform handles coordinate mapping directly.
+            _skip_rescale = (desc.axis == "radial"
+                             and ts.get('angle_deg') is not None)
+            if not _skip_rescale:
+                # Set identity transform: chOff = off, chExt = ext
+                if old_ch_off is not None:
+                    old_ch_off.set('x', str(ts['x']))
+                    old_ch_off.set('y', str(ts['y']))
+                if old_ch_ext is not None:
+                    old_ch_ext.set('cx', str(ts['cx']))
+                    old_ch_ext.set('cy', str(ts['cy']))
 
-            # Rescale all children from source child space to target child space
-            if desc.unit_tag == "grpSp":
-                _rescale_children(
-                    new_unit,
-                    old_ch_x, old_ch_y, old_ch_cx, old_ch_cy,
-                    ts['x'], ts['y'], ts['cx'], ts['cy'],
-                )
+                # Rescale all children from source child space to target child space
+                if desc.unit_tag == "grpSp":
+                    _rescale_children(
+                        new_unit,
+                        old_ch_x, old_ch_y, old_ch_cx, old_ch_cy,
+                        ts['x'], ts['y'], ts['cx'], ts['cy'],
+                    )
 
         built_units.append(new_unit)
+
+    # ── Radial polar vertex transform (identity path) ──
+    _is_radial_id = (desc.axis == "radial"
+                     and any(t.get('angle_deg') is not None for t in targets))
+    if _is_radial_id:
+        has_custom_id = False
+        if source_units:
+            for su in source_units[:1]:
+                if su.find('.//{%s}custGeom' % NS['a']) is not None:
+                    has_custom_id = True
+                    break
+        if not has_custom_id:
+            geom_src = desc.canonical_geometry.get("type_specific", {}).get(
+                "geometry_source", desc.canonical_geometry.get("geometry_source", ""))
+            has_custom_id = "custom" in str(geom_src).lower()
+        if has_custom_id:
+            built_units = _apply_polar_vertex_transform(
+                built_units, targets, desc, verbose)
 
     # Append units to parent in correct z-order.
     # If source had reverse spatial ordering, append in reverse so that
@@ -2737,7 +3298,10 @@ def generate(desc: LayoutDescriptor, target_count: int,
     # Post-process: adjust shell taper and cap alignment.
     # Only applies when cross-axis has taper (envelope exists), not for pattern-based layouts.
     has_taper = bool(desc.envelope_curve) and desc.cap_transition_ratio != 1.0
-    if desc.unit_tag == "grpSp" and target_count >= 2 and has_taper:
+    # Seam alignment is for LINEAR layouts (funnels/pyramids) where stages stack
+    # and need caps to match the next stage's width. Skip for radial — stages
+    # are arranged in a circle, not stacked.
+    if desc.unit_tag == "grpSp" and target_count >= 2 and has_taper and desc.axis != "radial":
         center_x = desc.x_fn.params.get("center_x", targets[0]['x'] + targets[0]['cx'] // 2)
         new_units = new_parent.findall('{%s}grpSp' % NS['p'])
 
@@ -2807,8 +3371,11 @@ def generate(desc: LayoutDescriptor, target_count: int,
                         expected = round(next_cx * desc.cap_transition_ratio)
                         print(f"    Stage {i+1} {nm}: cx={ccx} expected={expected} next_group={next_cx}")
 
-    # Update parent group bounds along progression axis
-    if targets:
+    # Update parent group bounds
+    if _is_radial_id:
+        # Radial: recompute parent bounds from all children
+        _recompute_group_bounds(new_parent)
+    elif targets:
         last_target = targets[-1]
         is_vertical = (desc.axis == "vertical")
         # Progression axis: y/cy for vertical, x/cx for horizontal

@@ -1,11 +1,11 @@
 # End-to-End Template Learning & Generation System
 
 > **Master technical documentation for InfographAI.**
-> Last updated: 2026-03-12
+> Last updated: 2026-03-15
 
 ---
 
-## IMPLEMENTATION PROGRESS (Last updated: 2026-03-13)
+## IMPLEMENTATION PROGRESS (Last updated: 2026-03-15)
 
 > **READ THIS FIRST if starting a new session.** This section is the ground truth for what's built, what works, and what's next.
 
@@ -27,10 +27,37 @@
 | Intake | Intake UI | ✅ COMPLETE | `intake_ui.py` — FastAPI web UI for upload, annotate, edit, learn |
 | Intake | Descriptor-First Classification | ✅ COMPLETE | Run LayoutDescriptor BEFORE slide_analyzer — authoritative stage/layout detection |
 | Intake | PowerPoint Background Rendering | 🟡 IN PROGRESS | COM-rendered slide PNG as SVG background + shape position extraction |
-| Refactor | Pipeline Refactor Phase 1: Fix Duplication | 🟡 IN PROGRESS | Remove dual-handling of internal companions; single handler per element |
-| Refactor | Pipeline Refactor Phase 2: Element Registry | ❌ NOT STARTED | Add `element_role` column; role-based dispatch at generation time |
-| Refactor | Pipeline Refactor Phase 3: Axis-Neutral | ❌ NOT STARTED | Replace axis conditionals with parametric primary/cross axis abstraction |
-| Refactor | Pipeline Refactor Phase 4: Complex Slides | ❌ NOT STARTED | Multi-family primary, hierarchical companions, constraint-based positioning |
+| Refactor 1 | Fix Duplication | ✅ COMPLETE | Remove dual-handling of internal companions; single handler per element |
+| Refactor 2 | Element Registry | ✅ COMPLETE | `element_role` column; role-based dispatch at generation time |
+| Refactor 3 | Axis-Neutral | ✅ COMPLETE | Replace axis conditionals with parametric primary/cross axis abstraction |
+| Refactor 4 | Multi-Family | ✅ COMPLETE | Multi-family primary, hierarchical companions, constraint-based positioning |
+| Genome 5 | Geometry Normalization | ✅ COMPLETE | `canonical_geometry`: width_ratios, height_ratios, taper, centering, envelope |
+| Genome 6 | Mandatory Field Gate | ✅ COMPLETE | `check_genome_completeness`, UI genome status endpoint |
+| Genome 7 | Companion Normalization | ✅ COMPLETE | gap_ratio_a/b, width_ratio, height_ratio for companions |
+| Genome 8 | Size Standardization | ✅ COMPLETE | Stage-relative ratios for children, stage_anchor for companions |
+| Genome 9A | Opaque Axis Detection | ✅ COMPLETE | Taper-based axis detection for opaque templates (funnel1 fix) |
+| Genome 9B | Opaque Transform Metadata | ✅ COMPLETE | structural_core_ratios, cross_center_offsets, transform_scales |
+| Genome 9C | Canonical for All Templates | ✅ COMPLETE | Remove opaque bypass; monotonic clone source selection |
+| Genome 9D | Dead Code Cleanup | ✅ COMPLETE | Remove `_compute_opaque_geometry`; canonical is only path |
+| Genome 9E | Structural Core Centering | ✅ COMPLETE | Ring centers at visual_center with 0% deviation |
+| Genome 10A | Visual Taper Ratios | ✅ COMPLETE | structural_core_visual_ratios, structural_core_fractions for opaque templates |
+| Genome 10B | Type-Specific Detectors | ✅ COMPLETE | 56 detectors (Cat 38-93), funnel/chevron/cycle have full geometry capture |
+| Shape-First A | Type Inference Infrastructure | ✅ COMPLETE | `infer_fine_type_early()`, TypeInference, 5 signal priorities |
+| Shape-First B | Type Drives Axis | ✅ COMPLETE | Axis set from fine_type when confidence ≥ 0.7, circular→radial fix |
+| Shape-First C | Governance-Tactical Generation | ✅ COMPLETE | Field-driven generation: wall angles for funnels, radial math for circulars |
+| Shape-First D2 | Rotation/Flip + Radial Retirement | ✅ COMPLETE | rot/flipH/flipV capture, dual-orientation radial, radial engine retired |
+| Phase 12 | Layered Constraint Resolution | ✅ COMPLETE | Zero-code generation architecture. 4-layer engine + Layer 5 post-assembly |
+| Phase 13 | Companion Family System | ✅ COMPLETE | Structural clustering + transform inference for callouts/decoratives |
+| Phase 13a | Structural Family Detection | ✅ COMPLETE | ElementSignature clustering, count alignment, spatial proximity assignment |
+| Phase 13b | Genome Population | ✅ COMPLETE | companion_families in canonical_geometry, DB columns added |
+| Phase 13c | Family-Based Generation | ✅ COMPLETE | Transform-based positioning (alternating/constant/progressive/rotational/per_instance) |
+| Phase 13d | Radial Shape Fix | ✅ COMPLETE | custGeom vertex remap + non-custGeom child repositioning |
+| Phase 14 | Universal Companion Placement | 🔨 IN PROGRESS | Cross-axis pattern detection, opaque internal companions, per_instance→rule inference |
+| Phase 14a | Cross-Axis Aware Detection | ❌ NOT STARTED | Pass axis to detector, check cross-axis for alternating (not just dx) |
+| Phase 14b | Opaque Internal Companions | ❌ NOT STARTED | Detect callout sub-groups inside opaque stages, post-process after cloning |
+| Phase 14c | per_instance Rule Inference | ❌ NOT STARTED | Re-analyze per_instance as cross-axis alternating / radial-outward / edge-anchored |
+| Phase 14d | Slide Boundary Awareness | ❌ NOT STARTED | Prevent companions from overlapping title/footer regions |
+| Phase 13d | Radial Shape Fix | ❌ NOT STARTED | Reposition non-custGeom children after vertex remap |
 | Phase 4 | Semantic Search (ChromaDB) | ❌ NOT STARTED | Vector embeddings for template discovery |
 | Phase 5 | LLM Content Extraction | 🟡 PARTIAL | Claude integration exists in `slide_generator.py` but not wired to new pipeline |
 | Phase 6 | End-to-End Integration | 🟡 PARTIAL | `template_generator.py` generates from DB but needs Phase 4+5 |
@@ -498,12 +525,13 @@ For each element, category is resolved in this order (first non-"other" wins):
 
 ### Generation Pipeline
 
+> **Note**: Phase 12 (Layered Constraint Resolution) will replace the internal compute/assembly paths below with a unified constraint-driven pipeline. See the Phase 12 spec for the target architecture.
+
 ```
 auto_scaler.py:
   PPTX + target_stages → new PPTX
   │
   ├── find_parent_group() → parent_grp
-  ├── _check_radial() → if circular, deepcopy faithfully
   ├── detect_families() → primary + companion families
   ├── layout_descriptor.learn(primary_family) → desc
   ├── layout_descriptor.generate(desc, target_count) → new_group_xml
@@ -671,3 +699,1230 @@ If port 8100 is in use:
 netstat -ano | grep :8100
 taskkill //F //PID <pid>
 ```
+
+---
+
+## Template Genome — Type-Specific Geometry (Phase 10)
+
+> **Reference**: `docs/template_genome.xlsx` — Complete genome specification (1,167 fields, 93 categories)
+>
+> **Generator**: `scripts/generate_genome_excel.py` — Run to regenerate the Excel after field changes
+
+### Overview
+
+The Template Genome has two tiers:
+
+**Tier 1: Universal (Categories 1-36)** — Captured for every shape on every template. Covers OOXML fidelity, slide layout, geometry, fills, text, effects, connectors, groups, tables, charts, SmartArt, and roundtrip safety. 36 categories, ~600 fields.
+
+**Tier 2: Type-Specific (Categories 37-93)** — Additional fields captured when the infographic type is recognized. Each type gets its own category with fields specific to that visual structure. 57 categories, ~530 fields.
+
+### Why Type-Specific Geometry Matters
+
+The current taper bug in funnel1 exists because we capture **bounding box** width_ratios `[1.0, 0.90, 0.83, 0.73]` but the **visual ring** taper is much steeper: `[1.0, 0.83, 0.59, 0.43]`. Different clone sources have different internal ring-to-group proportions, so bounding box interpolation produces uneven visual steps at clone-group boundaries.
+
+For funnels specifically, we need: per-stage visual width (not bbox), wall angles, center spine, separator style. These fields let us interpolate the **visual silhouette** rather than just the container.
+
+### Type-Specific Categories (37-93)
+
+| # | Type | Key Fields |
+|---|------|-----------|
+| 37 | Baseline (all types) | Object frame, path model, adjustment handles, topology, symmetry, visual taper |
+| 38 | List / stacked cards | Block count, spacing, corner radii, alignment spine, alternating offsets |
+| 39 | Horizontal process | Stage order, step gaps, separator type, progression direction |
+| 40 | Chevron process | Head angle, tail angle, notch depth, overlap, seam positions |
+| 41 | Arrow process | Head/shaft dimensions, direction, segment boundaries |
+| 42 | Ribbon / banner | Fold lines, depth, front/back faces, tail cut angle |
+| 43 | Timeline (linear) | Axis endpoints, milestone positions, marker shapes, placement pattern |
+| 44 | Timeline (curved) | Spline path, curvature, tangent angles, direction reversals |
+| 45 | Roadmap / Gantt | Lanes, phase bands, bar positions, dependency connectors |
+| 46 | Step / staircase | Riser height, tread width, slope direction, cumulative profile |
+| 47 | Funnel | **Top/bottom width, wall angles, per-stage widths, visual taper ratios, 3D faces** |
+| 48 | Frustum / cone | Taper angle, arc depths, horizon line, wall curvature |
+| 49 | Pyramid | Base width, apex point, edge angles, tier boundaries, tier widths |
+| 50 | Triangle / wedge | Corner coords, apex angle, internal splits |
+| 51 | Hourglass / bow-tie | Left/right geometry, waist position, crossing angle |
+| 52 | Cycle (circular arrows) | Radii, segment sweeps, gap angles, arrowhead geometry, flow direction |
+| 53 | Donut / ring | Radii, segment sweeps, nested rings, radial dividers |
+| 54 | Pie / wedge | Center, radius, per-wedge angles, explode offsets |
+| 55 | Radial hub-and-spoke | Hub center/radius, spoke angles/lengths, angle distribution |
+| 56 | Wheel / orbit | Ring radii, node angular positions, satellite spacing |
+| 57 | Target / bullseye | Ring radii, ring thickness uniformity, marker positions |
+| 58 | Venn / Euler | Circle centers, radii, overlap regions, intersection contours |
+| 59 | Petal / flower | Petal count, angle spacing, rotation, symmetry order |
+| 60 | Matrix (NxM) | Row/col counts, cell sizes, gutters, central axes |
+| 61 | Quadrant / perceptual map | Axis intercepts, plot points, background bands |
+| 62 | Grid / heatmap | Cell positions, banding, merged cells, conditional markers |
+| 63 | Hierarchy / org chart | Node bboxes per level, parent-child links, branch routing |
+| 64 | Decision tree | Branch splits, label anchors, connector paths |
+| 65 | Flowchart | Node symbols, connector routing, directionality, swimlane assignment |
+| 66 | Swimlane | Lane boundaries, cross-lane connectors, node ordering |
+| 67 | Sankey / alluvial | Node heights, link thickness, bezier controls, split/merge ratios |
+| 68 | Network / graph | Node positions/sizes, edge list, cluster hulls, layout type |
+| 69 | Fishbone / Ishikawa | Spine path, rib angles/lengths, side alternation |
+| 70 | Bridge / continuum | Baseline path, stage blocks, deck curvature |
+| 71 | Mountain / peak | Path points, peak positions, terrain polygon |
+| 72 | Wave / sine | Amplitude, wavelength, crest/trough positions |
+| 73 | Spiral | Center, start/end radius, turn count, growth rate |
+| 74 | Infinity loop | Left/right radii, crossover coordinates, node positions |
+| 75 | Comparison | Panel widths, divider, mirrored geometry, internal spacing |
+| 76 | Table infographic | Row/col dimensions, merged cells, icon/text slots |
+| 77 | KPI cards | Card size, internal zones, progress bar, mini-chart |
+| 78 | Gauge / speedometer | Radii, sweep angle, needle, threshold bands |
+| 79 | Thermometer | Tube bbox, bulb radius, fill height, scale ticks |
+| 80 | Battery / progress | Shell bbox, segment count, fill index, direction |
+| 81 | Layer cake / stacked | Layer heights/widths, centerline, 3D depth offset |
+| 82 | Nested containers | Container tree, inset per level, containment depth |
+| 83 | Callout cluster | Primary bbox, leader paths, collision offsets |
+| 84 | Photo / picture | Frame geometry, crop mask, aspect treatment |
+| 85 | Device mockup | Frame path, screen inset, bezel thickness |
+| 86 | Map infographic | Region paths, pin coordinates, legend geometry |
+| 87 | Calendar | Cell grid, header bands, event spans |
+| 88 | Pyramid list / hybrid | Background shape, tier boundaries, overlay cards |
+| 89 | SmartArt-native | Layout type, node hierarchy, rendered geometry |
+| 90 | Grouped composite | Group bbox, child transforms, normalized positions |
+| 91 | Connector-driven | Rendered paths, site indices, elbow/spline controls |
+| 92 | Custom / freeform | Full path commands, guide formulas, handle ranges |
+| 93 | Stacked blocks | Block dimensions, stagger pattern, seam lines |
+
+### Implementation Status
+
+**Phase 10A — Visual Taper Ratios** ✅ COMPLETE
+Added `structural_core_visual_ratios` and `structural_core_fractions` to opaque_transforms in `canonical_geometry`. Back-computes ext from visual taper curve during generation. Fixed funnel taper bug.
+
+**Phase 10B — Type-Specific Detectors** ✅ COMPLETE
+Implemented 56 type-specific detectors (categories 38-93). Fields populated at learn time based on `infographic_type`. Funnel, chevron, and cycle types capture full geometry (wall angles, taper direction, radii, gap angles, flow direction).
+
+**Shape-First A — Type Inference Infrastructure** ✅ COMPLETE
+- `TypeInference` dataclass: `fine_type`, `confidence`, `candidates`, `source` signal
+- `infer_fine_type_early()` in `type_geometry.py` — runs BEFORE axis detection
+- 5 signal priorities: preset (0.95), radial (0.85), grid (0.80), taper (0.75), spread (0.50)
+- `_TYPE_AXIS_MAP` — 29 fine types → axis mappings (vertical/horizontal/radial/grid)
+- Anti-taper guard on radial signal to prevent funnels from misdetecting as radial
+
+**Shape-First B — Type Drives Axis** ✅ COMPLETE
+- When confidence ≥ 0.7 and type in `_TYPE_AXIS_MAP` → axis set from type (no spread fallback)
+- Grid detection only runs if type says grid or no confident result
+- Circular template correctly gets `axis=radial` instead of grid
+
+**Shape-First C — Governance-Tactical Generation** ✅ COMPLETE
+- **Governance layer**: Full geometric constraints from `type_specific` + `canonical_geometry` — envelope, wall angles, radii, centers, taper, flow direction, gap angles
+- **Tactical layer**: One unified `_compute_canonical_targets()` reads governance fields, computes stage positions/sizes for any N
+- Field-driven dispatch (no type name checks):
+  - `outer_radius + center` present → `_compute_radial_targets()` (angular distribution)
+  - `wall_angle + taper_direction` present → `_compute_governed_cross_sizes()` (taper from angles)
+  - Neither → ratio interpolation fallback (chevrons, lists, timelines)
+- Removed per-type `GENERATOR_REGISTRY` and all 7 pass-through generators
+- Wall angle governance: `width = top_width - y_offset × tan(left_angle) - y_offset × tan(right_angle)`
+- Radial governance: equal angular distribution with gap angles, avg radius positioning
+
+**Shape-First D2 — Rotation/Flip Pipeline + Genome Wiring** ✅ COMPLETE
+- **Rotation/flip capture**: `_read_xfrm()` reads `rot`, `flipH`, `flipV`. `UnitInfo` stores them. `raw_positions` includes them. `_apply_rotation()` sets them on generated groups.
+- **Radial engine retired**: Removed from `auto_scaler.py` assembly loop. All types use governance-tactical path.
+- **Dual-orientation radial**: Detects portrait vs landscape card classes, picks correct orientation per angular position.
+- **Spacing ratios wired**: `spacing_ratios` (previously dead) now drives non-uniform gap interpolation in `_compute_canonical_targets()`.
+- **Z-order rule wired**: `z_order_rule` from canonical_geometry now overrides XML-based z-order detection.
+- **Symmetry-driven centering**: `symmetry_vertical`/`symmetry_horizontal` (previously dead) now upgrade centering_rule when it's "none".
+- **Visual taper fallback**: `funnel_visual_taper_ratios` (previously dead) now used as mid-priority cross-size source between wall angles and ratio interpolation.
+- **Chevron overlap**: `chevron_overlap` (previously dead) now forces uniform cross-sizes for chevron types.
+- **Genome fields**: 10 canonical + 4-9 type-specific fields now flow through to generation per template type.
+- **Genome Excel**: 1,167 fields, 93 categories. 17 new fields for rotation governance, connectors, fill/text/effect progression.
+
+### Remaining Work
+
+**Phase E — User Confirmation in Intake UI** (PLANNED)
+When `needs_type_confirmation=True` (confidence < 0.7), show candidate types in intake UI for user selection. `/api/confirm_type` endpoint, override parameter on `learn()`.
+
+**Phase F — Grid as a Type** (PLANNED)
+Grid detection through type inference instead of `_detect_grid()` early return. Already registered in `_TYPE_AXIS_MAP`.
+
+---
+
+## Phase 12: Layered Constraint Resolution — Generation Architecture v2
+
+> **Status**: ARCHITECTURE SPEC — Approved for implementation
+> **Goal**: Zero-code template addition at 5M+ template scale
+> **Replaces**: The 4 separate compute paths + 3 assembly paths in `layout_descriptor.py`
+
+### Problem Statement
+
+The current generation code has **4 geometry compute paths** (`_compute_canonical_targets`, `_compute_radial_targets`, `_compute_grid_geometry`, `_compute_geometry_unified`) and **3 assembly paths** (opaque, identity, grid). Each path re-derives the same concepts (sizing, spacing, centering) independently. Adding a new geometric pattern requires touching multiple functions. At 5M templates, we need generation that:
+
+1. **Never requires new code** for a new template
+2. **Standardizes** the algorithm across ALL types (funnel, radial, grid, staircase, anything)
+3. **Uses all genome data** — every field captured during learning influences output
+4. **Preserves visual integrity** while scaling X stages → Y stages
+
+### Core Insight: Geometry-Implied Generation
+
+Type names are labels; geometry is the instruction set. A "funnel" is not generated because we know it's a funnel — it's generated because the genome contains `wall_angle=7.18°` and `centering_rule=center_x`. At 5M templates, type becomes noise. The genome fields present on a template determine which math runs, period.
+
+The fields themselves are **mutually exclusive by construction**: a template's stages are physically either arranged in a ring (`outer_radius` present) or along a line (not present) or in a grid (`grid_rows` present). Learning captures what exists. Generation applies what was captured.
+
+### Architecture: Layered Constraint Resolution
+
+Every template's generation is: **start with N target slots, apply all genome-driven constraints in layer order, stretch to fill envelope.**
+
+Constraints are organized into 4 layers that execute sequentially. Conflicts are impossible because:
+- Layers execute in strict order (1→2→3→4), each building on the previous
+- Within Layers 1-2, categories are **exclusive** (first matching constraint wins)
+- Within Layer 3, categories are **additive** (orthogonal refinements that touch different fields)
+- Layer 4 is **mandatory** (always runs, final authority)
+
+```
+LAYER 1: TOPOLOGY        How stages relate to each other
+                          Sets the COORDINATE SYSTEM for subsequent layers
+                          Exclusive: only ONE topology per template
+
+LAYER 2: DISTRIBUTION    Where within that topology stages are placed
+                          Sets RELATIVE positions and sizes
+                          Exclusive per category (one sizing strategy, one spacing strategy)
+
+LAYER 3: REFINEMENT      Adjustments to individual stage properties
+                          Modifies positions/orientations in-place
+                          Additive: all matching refinements run (they're orthogonal)
+
+LAYER 4: ENVELOPE        Absolute bounds enforcement
+                          Scales/clips everything to fit learned envelope
+                          Mandatory: always runs as final step
+```
+
+### Layer 1: Topology (Exclusive — first match wins)
+
+Determines the coordinate system. Only ONE topology per template.
+
+| Constraint | Required Fields | What It Does |
+|---|---|---|
+| `topology_radial` | `outer_radius` | Distribute N stages on circle at learned radius, compute angles |
+| `topology_grid` | `grid_rows`, `grid_cols` | Distribute N stages in R×C arrangement |
+| `topology_curve` | `curve_path_lengths`, `curve_curvature_ratio` | Distribute N stages along learned curved path |
+| `topology_tree` | `tree_levels`, `tree_stages_per_level` | Distribute N stages across hierarchy levels |
+| `topology_linear` | *(default, no fields required)* | Distribute N stages along progress axis (vertical or horizontal) |
+
+**Output**: Initial `{x, y}` positions for all N stages + coordinate context for Layer 2.
+
+**Why no conflicts**: A template's stages are physically in one arrangement. Learning captures what exists. Only one topology constraint's fields will be present.
+
+### Layer 2: Distribution (Exclusive per category)
+
+Refines sizes and spacing within the topology set in Layer 1. Three independent categories, each with exclusive alternatives:
+
+**Category: cross_size** — How wide/tall each stage is on the cross-axis
+
+| Constraint | Required Fields | What It Does |
+|---|---|---|
+| `cross_wall_taper` | `wall_angle` | Width decreases by `tan(angle)` per unit of progress |
+| `cross_visual_taper` | `visual_taper_ratios` | Width follows learned visual silhouette curve |
+| `cross_uniform` | `cross_uniform: true` or `chevron_overlap` | All stages same cross-axis size |
+| `cross_ratio` | *(default)* | Interpolate `width_ratios` to target count |
+
+**Category: progress_size** — How tall/wide each stage is on the progress-axis
+
+| Constraint | Required Fields | What It Does |
+|---|---|---|
+| `progress_ratio` | *(always, uses `height_ratios`)* | Interpolate learned height distribution to target count |
+
+**Category: spacing** — Gaps/overlaps between adjacent stages
+
+| Constraint | Required Fields | What It Does |
+|---|---|---|
+| `spacing_proportional` | `spacing_ratios` (with `spacing_mode=proportional`) | Non-uniform gaps interpolated from learned pattern |
+| `spacing_overlap` | *(default, uses `overlap_ratio`)* | Uniform overlap between adjacent stages |
+
+**Category: clone_source** — Which source stage to clone for each target
+
+| Constraint | Required Fields | What It Does |
+|---|---|---|
+| `clone_opaque` | `opaque_transforms` | Width-ratio-matched clone source with visual taper correction |
+| `clone_role` | *(default)* | Role-based (lid) + closest cross-axis size match |
+
+### Layer 3: Refinement (Additive — all matching run)
+
+Each refinement modifies a specific property. They're orthogonal by design.
+
+| Constraint | Required Fields | What It Does |
+|---|---|---|
+| `refine_centering` | `centering_rule` | Center stages on cross-axis using visual_center |
+| `refine_symmetry` | `symmetry_vertical` or `symmetry_horizontal` | Upgrade centering_rule when it's "none" |
+| `refine_rotation` | `rotation_rule` | Apply tangential/constant/none rotation to each stage |
+| `refine_z_order` | `z_order_rule` | Set XML append order (front_to_back / back_to_front) |
+| `refine_dual_orient` | `dual_orientation: true` | Pick portrait vs landscape card class per angular position |
+| `refine_opaque_center` | `structural_core_ratios` | Center opaque stages using core position, not bbox center |
+
+### Layer 4: Envelope (Mandatory — always runs)
+
+| Constraint | Required Fields | What It Does |
+|---|---|---|
+| `enforce_envelope` | `envelope` *(always present)* | Scale all positions/sizes so stages fill the learned bounding box |
+| `enforce_slide_bounds` | *(always)* | Clamp to slide dimensions (12192000 × 6858000 EMU) |
+
+### Data Flow: GenerationContext
+
+```python
+@dataclass
+class GenerationContext:
+    """Flows through all constraint layers, accumulating results."""
+    # Immutable inputs (set once at start)
+    desc: LayoutDescriptor
+    target_count: int
+    genome: dict              # Flattened: canonical_geometry + type_specific merged
+    envelope: dict            # {x, y, cx, cy}
+    source_count: int
+    is_vertical: bool
+    is_opaque: bool
+
+    # Populated by Layer 1 (Topology)
+    positions: List[dict]     # {x, y} per target stage
+    topology: str             # "linear" / "radial" / "grid" / "curve" / "tree"
+
+    # Populated by Layer 2 (Distribution)
+    sizes: List[dict]         # {cx, cy} per target stage
+    clone_sources: List[int]  # Which source stage to clone per target
+
+    # Populated by Layer 3 (Refinement)
+    orientations: List[dict]  # {rot, flipH, flipV} per target stage
+    z_reverse: bool           # Whether to reverse XML append order
+
+    # Populated by Layer 4 (Envelope)
+    targets: List[dict]       # Final merged {x, y, cx, cy, rot, ...} per target
+```
+
+### Genome Flattening
+
+Currently, genome data is split across two levels:
+- `canonical_geometry` (envelope, ratios, spacing, visual_center, opaque_transforms)
+- `canonical_geometry.type_specific` (wall_angle, outer_radius, symmetry, etc.)
+
+For constraint resolution, these are **flattened into a single dict** at the start of generation:
+
+```python
+def _flatten_genome(desc):
+    """Merge canonical_geometry + type_specific into one flat dict."""
+    genome = dict(desc.canonical_geometry)
+    ts = genome.pop("type_specific", {})
+    genome.update(ts)
+    # Promote nested fields
+    ot = genome.get("opaque_transforms", {})
+    if ot:
+        genome["structural_core_ratios"] = ot.get("structural_core_ratios")
+        genome["structural_core_fractions"] = ot.get("structural_core_fractions")
+        genome["visual_taper_ratios"] = ot.get("visual_taper_ratios")
+        genome["cross_center_offsets"] = ot.get("cross_center_offsets")
+    return genome
+```
+
+After flattening, constraint solvers read fields directly: `ctx.genome["wall_angle"]` — no nested lookups, no `ts.get()` vs `cg.get()` ambiguity.
+
+### Constraint Registry & Resolution Engine
+
+```python
+@dataclass
+class Constraint:
+    layer: int              # 1=topology, 2=distribution, 3=refinement, 4=envelope
+    category: str           # Groups mutually exclusive constraints
+    required_fields: List[str]  # ALL must be present and non-None to activate
+    priority: int           # Within same layer+category, higher priority wins (default 0)
+    solver: Callable        # function(ctx: GenerationContext) -> None (mutates ctx)
+
+CONSTRAINT_REGISTRY: List[Constraint] = []
+
+def constraint(layer, category, fields=None, priority=0):
+    """Decorator: register a constraint solver."""
+    def wrapper(fn):
+        CONSTRAINT_REGISTRY.append(Constraint(
+            layer=layer, category=category,
+            required_fields=fields or [],
+            priority=priority, solver=fn,
+        ))
+        return fn
+    return wrapper
+
+
+def resolve_constraints(ctx: GenerationContext):
+    """Execute all applicable constraints in layer order."""
+    by_layer = sorted(CONSTRAINT_REGISTRY, key=lambda c: (c.layer, -c.priority))
+
+    for layer_num in [1, 2, 3, 4]:
+        layer_constraints = [c for c in by_layer if c.layer == layer_num]
+
+        # Group by category
+        categories = {}
+        for c in layer_constraints:
+            categories.setdefault(c.category, []).append(c)
+
+        for category, candidates in categories.items():
+            if layer_num in (1, 2):
+                # EXCLUSIVE: first constraint whose required fields are ALL present
+                for c in candidates:
+                    if _fields_present(ctx.genome, c.required_fields):
+                        c.solver(ctx)
+                        break
+                else:
+                    # No specific fields matched — run the default (empty fields list)
+                    defaults = [c for c in candidates if not c.required_fields]
+                    if defaults:
+                        defaults[0].solver(ctx)
+
+            elif layer_num == 3:
+                # ADDITIVE: all matching constraints run
+                for c in candidates:
+                    if _fields_present(ctx.genome, c.required_fields):
+                        c.solver(ctx)
+
+            elif layer_num == 4:
+                # MANDATORY: always runs
+                for c in candidates:
+                    c.solver(ctx)
+
+
+def _fields_present(genome, fields):
+    """Check if all required fields are present and non-None."""
+    return all(
+        f in genome and genome[f] is not None
+        for f in fields
+    )
+```
+
+### Unified Assembly
+
+The 3 current assembly paths (opaque, identity, grid) collapse into ONE:
+
+```python
+def assemble(ctx, source_units, parent_grp):
+    """Clone source XML, apply geometry from ctx.targets. ONE path for all types."""
+    new_parent = deepcopy(parent_grp)
+    _remove_old_units(new_parent, ctx.desc)
+
+    for i in range(ctx.target_count):
+        target = ctx.targets[i]
+        src_idx = ctx.clone_sources[i]
+        new_unit = deepcopy(source_units[src_idx])
+
+        xfrm = _find_xfrm(new_unit, ctx.desc.unit_tag)
+        if xfrm is None:
+            continue
+
+        # Position and size — always applied
+        _set_off(xfrm, target["x"], target["y"])
+        _set_ext(xfrm, target["cx"], target["cy"])
+
+        # Rotation/flip — always applied (no-ops if values are 0/False)
+        _apply_rotation(xfrm, target)
+
+        # Child coordinate space — depends on opaque flag
+        if ctx.is_opaque:
+            # Opaque: leave chOff/chExt untouched (PowerPoint auto-scales)
+            pass
+        else:
+            # Identity: set chOff=off, chExt=ext, rescale children explicitly
+            _set_identity_transform(xfrm, target)
+            if ctx.desc.unit_tag == "grpSp":
+                old_ch = _read_old_child_space(xfrm, ctx.desc.units[src_idx])
+                _rescale_children(new_unit, *old_ch,
+                                  target["x"], target["y"],
+                                  target["cx"], target["cy"])
+
+        built_units.append(new_unit)
+
+    # Append in correct z-order
+    _append_in_z_order(new_parent, built_units, ctx.z_reverse)
+
+    # Update parent bounds
+    _update_parent_bounds(new_parent, ctx)
+
+    return new_parent
+```
+
+The opaque/identity distinction is now a single `if` inside one loop — not separate code paths.
+
+### Post-Assembly Refinement
+
+Shell taper, cap alignment, adj scaling, and future Phase 11 features (connectors, fills, text) become registered post-assembly constraints:
+
+```python
+@constraint(layer=5, category="shell_taper", fields=["cap_transition_ratio"])
+def refine_shell_taper(ctx, new_parent):
+    """Adjust freeform path vertices for funnel shell shapes."""
+    ...
+
+@constraint(layer=5, category="fill_progression", fields=["fill_color_sequence"])
+def refine_fill_progression(ctx, new_parent):
+    """Apply progressive color darkening across stages."""
+    ...
+
+@constraint(layer=5, category="connector_reposition", fields=["connector_endpoints"])
+def refine_connectors(ctx, new_parent):
+    """Reposition connectors to match new stage positions."""
+    ...
+```
+
+Layer 5 runs after XML assembly and operates on the built XML tree, not on geometry.
+
+### Migration Path
+
+The refactor touches `layout_descriptor.py` only. All other files are unchanged.
+
+**Step 1**: Add `GenerationContext`, `Constraint`, `CONSTRAINT_REGISTRY`, `resolve_constraints` as new code. No changes to existing functions yet.
+
+**Step 2**: Implement all constraint solvers by extracting logic from:
+- `_compute_canonical_targets()` → Layers 1-2 solvers
+- `_compute_radial_targets()` → `topology_radial` + `refine_dual_orient`
+- `_compute_grid_geometry()` → `topology_grid`
+- `_compute_governed_cross_sizes()` → `cross_*` solvers
+- `_compute_geometry_unified()` → fallback solvers
+
+**Step 3**: Implement `_flatten_genome()` and new `compute_target_geometry_v2()` that uses `resolve_constraints`.
+
+**Step 4**: Wire `compute_target_geometry()` to call v2 (with v1 as fallback for safety):
+```python
+def compute_target_geometry(desc, target_count):
+    targets_v2 = compute_target_geometry_v2(desc, target_count)
+    if targets_v2 is not None:
+        return targets_v2
+    return _compute_geometry_legacy(desc, target_count)  # old code, renamed
+```
+
+**Step 5**: Unify `generate()` assembly paths into single `assemble()`.
+
+**Step 6**: Validate all 4 templates × 3 stage counts (12 PPTX files). Compare output to current generation. When identical, remove legacy code.
+
+### Constraint Solver Reference (Initial Set)
+
+| Layer | Category | Solver | Fields | Current Code Location |
+|---|---|---|---|---|
+| 1 | placement | `topology_radial` | `outer_radius` | `_compute_radial_targets()` L2232-2350 |
+| 1 | placement | `topology_grid` | `grid_rows`, `grid_cols` | `_compute_grid_geometry()` |
+| 1 | placement | `topology_linear` | *(default)* | `_compute_canonical_targets()` L2025-2032 |
+| 2 | cross_size | `cross_wall_taper` | `funnel_left_wall_angle` | `_compute_governed_cross_sizes()` L2160-2175 |
+| 2 | cross_size | `cross_visual_taper` | `funnel_visual_taper_ratios` | `_compute_governed_cross_sizes()` L2180-2183 |
+| 2 | cross_size | `cross_uniform` | `chevron_overlap` | `_compute_governed_cross_sizes()` L2187-2190 |
+| 2 | cross_size | `cross_ratio` | *(default)* | `_compute_governed_cross_sizes()` L2193-2194 |
+| 2 | progress_size | `progress_ratio` | *(always)* | `_compute_canonical_targets()` L1994-1995 |
+| 2 | spacing | `spacing_proportional` | `spacing_ratios` | `_compute_canonical_targets()` L2013-2017 |
+| 2 | spacing | `spacing_overlap` | *(default)* | `_compute_canonical_targets()` L2019-2023 |
+| 2 | clone_source | `clone_opaque` | `opaque_transforms` | `_compute_canonical_targets()` L2053-2078 |
+| 2 | clone_source | `clone_role` | *(default)* | `generate()` L3165-3178 |
+| 3 | centering | `refine_centering` | `centering_rule` | `_compute_canonical_targets()` L2081-2120 |
+| 3 | symmetry | `refine_symmetry` | `symmetry_vertical` | `_compute_canonical_targets()` L2086-2092 |
+| 3 | rotation | `refine_rotation` | `rotation_rule` | `_compute_radial_targets()` rotation section |
+| 3 | dual_orient | `refine_dual_orient` | `dual_orientation` | `_compute_radial_targets()` orientation section |
+| 3 | z_order | `refine_z_order` | `z_order_rule` | `generate()` L2917-2925 |
+| 4 | envelope | `enforce_envelope` | `envelope` | `_compute_canonical_targets()` L2035-2049 |
+| 5 | shell_taper | `refine_shell_taper` | `cap_transition_ratio` | `_adjust_shell_taper()` |
+| 5 | cap_align | `refine_cap_align` | `cap_transition_ratio` | `_adjust_caps_to_next_stage()` |
+
+### Future Constraint Solvers (Phase 11+)
+
+| Layer | Category | Solver | Fields | Purpose |
+|---|---|---|---|---|
+| 2 | curve_path | `distribute_curve` | `curve_path_lengths` | Stages along curved path |
+| 2 | tree_layout | `distribute_tree` | `tree_stages_per_level` | Stages across hierarchy levels |
+| 3 | aspect_lock | `refine_aspect` | `aspect_ratio_locked` | Preserve stage aspect ratio |
+| 5 | fill | `refine_fill` | `fill_color_sequence` | Progressive color darkening |
+| 5 | text | `refine_text` | `text_size_sequence` | Per-stage font size scaling |
+| 5 | connector | `refine_connector` | `connector_endpoints` | Reposition stage connectors |
+| 5 | shadow | `refine_shadow` | `shadow_progression` | Progressive shadow intensity |
+| 5 | adj_params | `refine_adj` | `adj_parameter_sequence` | Per-stage preset shape params |
+
+### Key Design Decisions
+
+1. **Genome flattening**: All fields in one flat dict. No nested lookups during resolution. Learning can store however it wants; generation reads from flat namespace.
+
+2. **Exclusive vs additive layers**: Layers 1-2 are exclusive (one winner per category) because two topology/sizing strategies can't coexist. Layer 3 is additive because refinements are orthogonal (centering and rotation touch different properties). Layer 4 is mandatory.
+
+3. **Priority within exclusive categories**: When multiple constraints match (shouldn't happen with clean genome, but safety net), higher `priority` value wins. Wall angle taper (priority=2) beats visual taper (priority=1) beats ratio fallback (priority=0).
+
+4. **Layer 5 (post-assembly)**: Separate from geometry layers because it operates on XML, not coordinates. Solvers receive `(ctx, new_parent_xml)` instead of just `(ctx)`.
+
+5. **No type name checks**: Zero references to "funnel", "chevron", "radial" etc. in the constraint solvers. Field presence is the only dispatch mechanism.
+
+6. **Backward compatibility**: During migration, v1 code stays as `_compute_geometry_legacy()` fallback. Only removed after all 12 test files match.
+
+### Success Criteria
+
+- [ ] All 4 existing templates (chevron, hollow_funnel, funnel1, circular) generate identical PPTX at 3/5/7 stages compared to current output
+- [ ] Adding a new template requires ZERO code changes — just upload + learn
+- [ ] All genome fields captured during learning influence generation output
+- [ ] One `resolve_constraints()` call replaces all 4 compute paths + 3 assembly paths
+- [ ] Each constraint solver is independently unit-testable
+
+---
+
+## Phase 13: Companion Family System — Callout & Decorative Architecture
+
+> **Status**: ARCHITECTURE SPEC — Ready for implementation
+> **Goal**: Universal callout/connector/decorator handling at 5M+ template scale
+> **Replaces**: Name-based `semantic_pattern` grouping and axis-specific callout positioning
+
+### Problem Statement
+
+The current companion element system has 3 failure modes:
+
+1. **Intake**: Elements with generic PowerPoint names ("Group 49", "Straight Connector 31") get unique `semantic_pattern` values instead of being grouped as structurally identical families → callout duplication in generation (circular template: 9 callouts instead of 4)
+
+2. **Learning**: Position offsets are computed in axis-specific coordinates (progression-axis ratio + cross-axis gap) → breaks for radial and grid topologies. Alternation detection depends on cross-axis side classification → fails when stage numbering direction doesn't match spatial order (chevron)
+
+3. **Generation**: Clone source selection uses width-ratio matching without alternation awareness → breaks alternating L-R patterns (funnel1). Transform logic hardcodes "linear alternates, radial rotates" → can't handle progressive fan-out, legend-style clustering, or arbitrary designer patterns
+
+### Core Insight: Structure > Names, Data > Assumptions
+
+Every companion element shares one invariant: **spatial relationship to a stage.** The system should:
+1. **Detect** companion families by structural similarity (not names)
+2. **Learn** placement transforms by measuring actual (dx, dy) vectors (not assuming patterns)
+3. **Generate** by applying the inferred transform (not hardcoding per-topology rules)
+
+### Architecture: Two Independent Axes
+
+```
+AXIS 1: What Repeats        → Structural Family Detection
+                               (ElementSignature clustering + count alignment)
+
+AXIS 2: How It's Placed     → Transform Pattern Inference
+                               (measured from source data, overridable by user)
+```
+
+These are independent concerns. You can swap the transform without re-learning the family. You can detect new families without changing generation code.
+
+### Phase 13a: Structural Family Detection
+
+**File**: `repeat_family_detector.py`
+
+**New function**: `detect_companion_families(all_elements, stage_elements, stage_positions, visual_center=None)`
+
+**Algorithm**:
+1. Pool = all top-level elements MINUS identified stage elements
+2. Compute `ElementSignature` for each pooled element
+3. Cluster by signature equality → groups of structurally identical elements
+4. For each cluster, run **Count Alignment Test**:
+
+| Family size | Stage count | Relationship | Treatment |
+|---|---|---|---|
+| == N | N | `1:1` | Per-stage companion family |
+| == 2N | N | `2:1` | Dual companion (two per stage, e.g., icon + label) |
+| == N-1 | N | `partial` | Partial companion (not every stage has one) |
+| == 1 | any | `singleton` | Fixed element (title, background, decoration) |
+| other | N | `no_alignment` | Non-stage group (pass through as-is) |
+
+5. For aligned families, assign each member to nearest stage by spatial proximity
+6. Compute `(dx, dy)` from stage center to member center
+7. Normalize: `dx_ratio = dx / avg_stage_cx`, `dy_ratio = dy / avg_stage_cy`
+
+**Also handles**:
+- **Companion containers**: If a top-level group contains children that all share a signature AND count aligns → unwrap and treat children as a family
+- **Elements inside groups**: Check one level deep for "Group 34"-style containers that wrap callout lines/connectors
+
+**ElementSignature extension** (additive — existing fields unchanged):
+
+```python
+@dataclass
+class ElementSignature:
+    # Existing fields (unchanged)
+    tag: str              # 'sp', 'grpSp', 'cxnSp', 'pic'
+    n_children_grp: int
+    n_children_sp: int
+    n_children_cxn: int
+    n_children_pic: int
+    approx_cx: int        # width // 50000
+    approx_cy: int        # height // 50000
+    prst_geom: str
+
+    # New fields (Phase 13a)
+    has_text: bool = False       # contains txBody with content
+    has_image: bool = False      # contains blipFill
+    child_tag_sequence: tuple = ()  # sorted child tags for deeper structural matching
+```
+
+### Phase 13b: Genome Population
+
+**Additive genome fields** — no existing fields changed or removed.
+
+**New section in `canonical_geometry`**:
+
+```python
+"companion_families": [
+    {
+        "family_id": 0,
+        "signature_hash": "grpSp_3c_50x20",      # compact fingerprint
+        "source_count": 4,                          # members in source template
+        "count_relationship": "1:1",                 # relationship to stage count
+        "transform_pattern": "alternating",          # inferred from data
+        "transform_params": {                        # pattern-specific parameters
+            "first_side_a": true,                    # which side stage 1 starts on
+            "offset_a": {"dx_ratio": 0.858, "dy_ratio": 0.183},
+            "offset_b": {"dx_ratio": -0.821, "dy_ratio": 0.198}
+        },
+        "members": [
+            {
+                "element_id": "uuid-...",
+                "stage_index": 1,
+                "dx": 150000,
+                "dy": -80000,
+                "dx_ratio": 0.858,
+                "dy_ratio": 0.183
+            },
+            ...
+        ]
+    }
+]
+```
+
+**New DB columns on `shape_elements`** (additive, DEFAULT NULL):
+
+```sql
+ALTER TABLE shape_elements ADD COLUMN companion_family_id INTEGER DEFAULT NULL;
+ALTER TABLE shape_elements ADD COLUMN companion_member_idx INTEGER DEFAULT NULL;
+```
+
+**No changes to existing columns**: `element_role`, `is_repeatable`, `semantic_pattern`, `element_category`, `zone_type`, `content_hint` all remain as-is.
+
+### Phase 13c: Transform Pattern Inference & Generation
+
+**Transform patterns** (detected from data, not assumed per topology):
+
+| Pattern | Detection Signal | Generation Behavior |
+|---|---|---|
+| `constant` | All (dx,dy) vectors ~equal (σ < 10% of mean) | Same offset for every target stage |
+| `alternating` | dx signs alternate across stage sequence | Flip offset sign by stage parity |
+| `progressive` | dx or dy changes monotonically with stage index | Interpolate offset as f(i/N) |
+| `rotational` | Offset vectors rotate proportionally to stage angles | Rotate offset vector by angular difference |
+| `mirrored` | Symmetric pairs about visual center axis | Mirror offset about center axis |
+| `clustered` | All members cluster far from stages (> 2× avg stage size away) | Place as a group (legend-style), scale count |
+| `per_instance` | No clear pattern (σ > 50% of mean) | Store each offset individually, interpolate |
+
+**Detection algorithm**:
+
+```python
+def _detect_transform_pattern(members, stage_positions, visual_center=None):
+    """Infer placement pattern from observed (dx, dy) vectors."""
+    dxs = [m['dx'] for m in members]
+    dys = [m['dy'] for m in members]
+
+    # Check alternating: dx signs alternate
+    signs = [1 if dx >= 0 else -1 for dx in dxs]
+    if len(signs) >= 2 and all(signs[i] != signs[i-1] for i in range(1, len(signs))):
+        return "alternating", {compute alternating params}
+
+    # Check constant: low variance
+    if _coefficient_of_variation(dxs) < 0.10 and _coefficient_of_variation(dys) < 0.10:
+        return "constant", {compute constant params}
+
+    # Check progressive: monotonic trend
+    if _is_monotonic(dxs) or _is_monotonic(dys):
+        return "progressive", {compute progressive params}
+
+    # Check rotational: consistent angular offset from stage angles
+    if visual_center and all('angle_deg' in s for s in stage_positions):
+        angular_offsets = [compute angular offset for each member]
+        if _coefficient_of_variation(angular_offsets) < 0.15:
+            return "rotational", {compute rotational params}
+
+    # Check clustered: all members far from all stages
+    avg_stage_dist = mean distance from all members to all stages
+    if min_member_to_stage_dist > 2 * avg_stage_size:
+        return "clustered", {compute cluster params}
+
+    # Default: per_instance
+    return "per_instance", {store all individual offsets}
+```
+
+**Generation function** (new in `template_generator.py`):
+
+```python
+def _generate_companion_families(companion_families, source_stage_positions,
+                                  target_stage_positions, target_count,
+                                  elements_by_id, visual_center=None):
+    """Generate companion elements using family-based transform inference."""
+    output = []
+    for family in companion_families:
+        if family['count_relationship'] not in ('1:1', '2:1', 'partial'):
+            continue
+
+        pattern = family['transform_pattern']
+        params = family['transform_params']
+
+        for target_idx in range(target_count):
+            # Pick source member by proportional index mapping
+            src_member_idx = round(target_idx * (family['source_count'] - 1) / max(1, target_count - 1))
+            member = family['members'][src_member_idx]
+            element = elements_by_id[member['element_id']]
+
+            # Compute target position using inferred transform
+            target_stage = target_stage_positions[target_idx]
+            dx, dy = _apply_transform(pattern, params, member, target_idx, target_count,
+                                       source_stage_positions, target_stage_positions,
+                                       visual_center)
+
+            new_x = round(target_stage['center_x'] + dx - element.width / 2)
+            new_y = round(target_stage['center_y'] + dy - element.height / 2)
+
+            # Clone and position
+            el_xml = etree.fromstring(element.xml_blob)
+            _update_group_position(el_xml, new_x, new_y)
+            _update_shape_name_stage(el_xml, target_idx + 1)
+            output.append(el_xml)
+    return output
+```
+
+### Phase 13d: Radial Shape Fix (Independent)
+
+**File**: `layout_descriptor.py`
+
+**Problem**: `_radial_vertex_remap()` transforms custGeom vertices to new angular positions, changing the freeform shape's bounding box. Non-custGeom children (text boxes, icons, pictures) inside the stage group are NOT repositioned → they stay at original coordinates while the shape moves.
+
+**Fix**: After vertex remap + `_recompute_group_bounds()`, translate non-custGeom children to maintain their position relative to the custGeom shape's center:
+
+```python
+# After _radial_vertex_remap completes and _recompute_group_bounds runs:
+# For each stage group:
+#   1. Find the custGeom shape's OLD center and NEW center
+#   2. For each non-custGeom child (text, icon, pic):
+#      child.x += (new_center_x - old_center_x)
+#      child.y += (new_center_y - old_center_y)
+```
+
+**What this doesn't change**: Vertex remap math, group bounds computation, any other generation code.
+
+### Contradiction Analysis
+
+| Existing Field | New Field | Contradiction? | Resolution |
+|---|---|---|---|
+| `semantic_pattern` | `companion_family_id` | **YES**: pattern groups by name, family groups by structure | Family-based grouping takes priority in generation. `semantic_pattern` kept for UI display. Fallback: if no families detected, use semantic_pattern (backward compat). |
+| `is_repeatable` | `count_relationship` | **PARTIAL**: name-based detection may disagree with structural clustering | Add check: if element is in a `1:1` or `2:1` family, treat as repeatable regardless of `is_repeatable` flag. Never overwrite `is_repeatable`. |
+| `element_role` | Family membership | **PARTIAL**: a `fixed` element by name might be in a companion family | Don't change `element_role`. Generation checks `companion_family_id` first, falls back to `element_role`. |
+| `cross_center_offsets` | Family `dx/dy` offsets | **NONE**: cross_center_offsets stores STAGE offsets (opaque transforms), not companion offsets | Different data for different purposes. Both coexist. |
+| Existing `_learn_callout_patterns()` | `_generate_companion_families()` | **REPLACED in new path**: old function still exists as fallback | Old code untouched. `generate_from_db()` checks if `companion_families` exists in genome → new path. If absent → old path. |
+
+### Downstream Impact
+
+| System | Impact | Action Required |
+|---|---|---|
+| `template_learner.py` | Must call `detect_companion_families()` and store results | Add call after stage learning, before DB save |
+| `template_generator.py` | New generation path alongside existing | Add `_generate_companion_families()`, conditional on genome data |
+| `db_schema_v2.py` | 2 new nullable columns | `ALTER TABLE` migration (backward compatible) |
+| `intake_ui.py` | Can show family grouping in UI | Optional enhancement — works without changes |
+| `auto_annotator.py` | Can use family info for naming | Optional enhancement — works without changes |
+| `repeat_family_detector.py` | New function + signature extension | Additive changes only |
+| `layout_descriptor.py` | Phase 13d radial fix only | Independent of companion system |
+| `radial_engine.py` | No changes | Not affected |
+| Existing learned templates | `companion_families` absent → old path | Zero regression |
+| Re-learned templates | `companion_families` populated → new path | Better callout quality |
+
+### Data Flow
+
+```
+UPLOAD PPTX
+  │
+  ├─→ find_repeating_structure() → stage_elements, stage_positions     [UNCHANGED]
+  │
+  ├─→ detect_companion_families(                                        [NEW - Phase 13a]
+  │       all_elements, stage_elements,
+  │       stage_positions, visual_center)
+  │     │
+  │     ├─→ ElementSignature clustering
+  │     ├─→ Count alignment test
+  │     ├─→ Stage proximity assignment
+  │     ├─→ (dx, dy) computation
+  │     └─→ Transform pattern inference
+  │
+  ├─→ Store in canonical_geometry["companion_families"]                  [NEW - Phase 13b]
+  │    + companion_family_id on shape_elements
+  │
+  └─→ GENERATION
+      │
+      ├─→ companion_families in genome? ──YES──→ _generate_companion_families()  [NEW - Phase 13c]
+      │                                           │
+      │                                           ├─→ For each family:
+      │                                           │     For each target stage:
+      │                                           │       Pick source member (proportional)
+      │                                           │       Apply inferred transform
+      │                                           │       Clone + position XML
+      │                                           │
+      │                                           └─→ Output: positioned XML elements
+      │
+      └─→ companion_families absent? ──YES──→ _reposition_callout_elements()     [EXISTING - fallback]
+```
+
+### Success Criteria (Phase 13 — partially met)
+
+- [x] Circular template: exactly 1 callout group per target stage (not 9 duplicates)
+- [ ] Chevron template: callouts above/below stages (not overlapping on shapes) → **Phase 14a**
+- [ ] Funnel1 template: alternating L-R pattern preserved at any stage count → **Phase 14b**
+- [x] Hollow funnel: no regression (already works — alternating detected correctly)
+- [x] New template with "Group N" named callouts: detected and generated correctly without code changes
+- [x] Radial templates: shapes not distorted after vertex remap (Phase 13d)
+- [x] All 12 PPTX test files generate successfully
+- [x] Backward compatibility: templates learned before Phase 13 still generate correctly via fallback path
+
+---
+
+## Phase 14: Universal Companion Placement — Type-Agnostic Rule Inference
+
+> **Status**: ARCHITECTURE SPEC — Ready for implementation
+> **Goal**: Companion placement that works for ANY infographic topology without type-name checks
+> **Extends**: Phase 13 companion family system (detection correct, placement rules incomplete)
+> **Principle**: All decisions based on geometric properties (axis, offset sign, slide bounds) — NEVER on template type names
+
+### Problem Statement
+
+Phase 13 successfully detects companion families (structural clustering) and assigns members to stages. However, **three placement failures** remain:
+
+| Template | Axis | Problem | Root Cause |
+|---|---|---|---|
+| **Chevron** | horizontal | `per_instance` instead of alternating above/below | Detector only checks dx signs for alternating; for horizontal templates, the meaningful alternation is on dy (cross-axis) |
+| **Funnel1** | vertical | Callouts inside opaque groups, no alternation | Companion system only sees top-level siblings. Opaque cloning preserves internal layout but monotonic clone source selection kills alternation |
+| **Circular** | radial | Callouts placed over title/footer when N changes | `per_instance` offsets are raw coordinates from 4-stage source; can't extrapolate to 5/7 stages. No slide boundary awareness |
+
+**Key insight from brainstorming**: The system learns **positions** but not **placement rules**. `alternating` works (hollow_funnel) because it IS a rule. `per_instance` fails because it's raw data that can't generalize.
+
+### Design Principle: "Pattern Blindness by Axis"
+
+The current alternating detector checks dx signs. This works for vertical templates (left/right alternation = dx alternation) but fails for horizontal templates (above/below alternation = dy alternation).
+
+**Fix**: The detector must know the template's **axis** and check the **cross-axis** for alternating patterns:
+
+| Template Axis | Cross-Axis | Alternation Check |
+|---|---|---|
+| vertical | horizontal (dx) | dx signs alternate ← current behavior, works |
+| horizontal | vertical (dy) | dy signs alternate ← **missing, causes chevron failure** |
+| radial | angular | angular offset alternates between CW/CCW ← use rotational pattern |
+
+This is type-agnostic: it uses the axis (a geometric field already in the genome), not a template type name.
+
+### Phase 14a: Cross-Axis Aware Pattern Detection
+
+**File**: `repeat_family_detector.py` → `_detect_transform_pattern()`
+
+**Change**: Accept `axis` parameter. Check the **cross-axis** for alternating, not always dx.
+
+**Algorithm**:
+
+```python
+def _detect_transform_pattern(members, stage_positions, visual_center=None, axis='vertical'):
+    """Infer placement pattern from observed (dx, dy) vectors.
+
+    Key change: alternating check uses the CROSS-AXIS based on template axis.
+    - vertical template → cross-axis is x → check dx signs
+    - horizontal template → cross-axis is y → check dy signs
+    - radial template → check angular offsets
+    """
+    sorted_members = sorted(members, key=lambda m: m.stage_index)
+
+    # Determine which axis is the cross-axis
+    if axis == 'horizontal':
+        cross_vals = [m.dy for m in sorted_members]
+        cross_ratios = [m.dy_ratio for m in sorted_members]
+        prog_vals = [m.dx for m in sorted_members]
+    else:  # vertical or default
+        cross_vals = [m.dx for m in sorted_members]
+        cross_ratios = [m.dx_ratio for m in sorted_members]
+        prog_vals = [m.dy for m in sorted_members]
+
+    # Check ALTERNATING on cross-axis
+    if len(cross_vals) >= 3:
+        signs = [0 if abs(v) < 1000 else (1 if v > 0 else -1) for v in cross_vals]
+        non_zero = [s for s in signs if s != 0]
+        if len(non_zero) >= 3 and all(non_zero[i] != non_zero[i+1]
+                                       for i in range(len(non_zero) - 1)):
+            # Split into side_a (first non-zero sign) and side_b
+            first_positive = non_zero[0] > 0
+            side_a = [m for m in sorted_members
+                      if _cross_val(m, axis) > 0 == first_positive and abs(_cross_val(m, axis)) >= 1000]
+            side_b = [m for m in sorted_members
+                      if _cross_val(m, axis) > 0 != first_positive and abs(_cross_val(m, axis)) >= 1000]
+            offset_a = _avg_offsets(side_a)
+            offset_b = _avg_offsets(side_b)
+            return "alternating", {
+                "first_side_a": True,
+                "offset_a": offset_a,
+                "offset_b": offset_b,
+                "alternation_axis": "cross",  # NEW: documents which axis alternates
+            }
+
+    # ... rest of pattern checks unchanged
+```
+
+**Also needs**: Pass `axis` from `detect_companion_families()` which needs to receive it from `_detect_and_store_companion_families()` in `template_learner.py` where `desc.axis` is available.
+
+**Impact on chevron**: dy values `[-1.086, -1.086, -1.086, -1.086, +1.067, +1.067, +1.067, +1.067]` sorted by stage index become `[-1.086, +1.067, -1.086, +1.067, -1.086, +1.067, -1.086, +1.067]` → alternating signs detected → `alternating` pattern with above/below offsets.
+
+### Phase 14b: Opaque Internal Companion Detection
+
+**Files**: `template_learner.py`, `layout_descriptor.py`
+
+**Problem**: Funnel1's callouts are children of the stage groups. The companion family system only processes top-level siblings, so these callouts are invisible. When opaque cloning happens, the monotonic clone source selection ([0,0,1,2,3] for 5 stages) prevents alternation.
+
+**Approach**: Detect internal companion sub-groups during learning, store their cross-stage pattern, and apply it as a post-processing step after opaque assembly.
+
+#### Learning (template_learner.py)
+
+**New function**: `_detect_opaque_internal_companions(stage_groups, desc)`
+
+**Algorithm**:
+1. For each stage group, enumerate direct child sub-groups
+2. Compare child structures across stages using ElementSignature
+3. A child is an "internal companion" if:
+   - A structurally similar child appears in ALL (or nearly all) stages
+   - Its position within the stage group varies across stages (not the main structural core)
+4. For identified internal companions:
+   - Compute their position as ratio within the parent group's `chExt` coordinate space
+   - Detect cross-stage placement pattern (alternating, constant, etc.)
+   - Store as `opaque_internal_companions` in canonical_geometry
+
+```python
+"opaque_internal_companions": [
+    {
+        "family_id": 0,
+        "child_index_in_stage": 1,          # 2nd child of each stage group
+        "signature_hash": "grpSp_3c_130x106",
+        "placement_pattern": "alternating",
+        "placement_params": {
+            "alternation_axis": "cross",     # x for vertical, y for horizontal
+            "offset_a_x_ratio": 0.85,        # position within chExt when on side A
+            "offset_b_x_ratio": -0.15,       # position within chExt when on side B
+            "y_ratio": 0.60,                 # y position (constant across stages)
+        },
+        "source_positions": [               # raw data for fallback
+            {"stage_index": 1, "x_ratio": 0.85, "y_ratio": 0.60},
+            {"stage_index": 2, "x_ratio": -0.15, "y_ratio": 0.55},
+            {"stage_index": 3, "x_ratio": 0.85, "y_ratio": 0.62},
+            {"stage_index": 4, "x_ratio": -0.15, "y_ratio": 0.58},
+        ]
+    }
+]
+```
+
+#### Generation (layout_descriptor.py → opaque assembly path)
+
+**Post-processing step** after opaque unit cloning (line ~4058 in `generate()`):
+
+```python
+# After opaque assembly, reposition internal companions
+if desc.canonical_geometry.get('opaque_internal_companions'):
+    for target_idx, built_unit in enumerate(built_units):
+        for comp in desc.canonical_geometry['opaque_internal_companions']:
+            _reposition_internal_companion(
+                built_unit, comp, target_idx,
+                target_count=len(targets))
+```
+
+**`_reposition_internal_companion`**: Finds the companion child by signature matching, computes the correct position for this target_idx based on the placement pattern, and updates the child's `off` within the parent's `chExt` coordinate space.
+
+**Coordinate system note**: Opaque groups use `chOff/chExt` for their internal coordinate space. Internal companions must be positioned in this space, NOT in slide coordinates. The function reads `chOff.x, chOff.y, chExt.cx, chExt.cy` from the parent group's `grpSpPr/xfrm` and computes child position as:
+```
+child.x = chOff.x + x_ratio * chExt.cx
+child.y = chOff.y + y_ratio * chExt.cy
+```
+
+### Phase 14c: per_instance → Rule Inference
+
+**File**: `repeat_family_detector.py` → `_detect_transform_pattern()`
+
+**Problem**: When the alternating check fails (because it's checking the wrong axis, or because values have noise), the cascade falls through to `per_instance`. This is a "bucket of last resort" that can't generalize.
+
+**Fix**: Before returning `per_instance`, attempt higher-level rule inference:
+
+```python
+    # Before per_instance fallback, try cross-axis sign grouping
+    # (catches cases where alternation has noise or gaps)
+    cross_vals = [_cross_val(m, axis) for m in sorted_members]
+    positive = [m for m in sorted_members if _cross_val(m, axis) > 0]
+    negative = [m for m in sorted_members if _cross_val(m, axis) < 0]
+
+    if positive and negative and abs(len(positive) - len(negative)) <= 1:
+        # Near-equal split by cross-axis sign → likely alternating with noise
+        # Check if stage indices separate cleanly
+        pos_stages = set(m.stage_index for m in positive)
+        neg_stages = set(m.stage_index for m in negative)
+        if not pos_stages & neg_stages:  # no stage appears in both groups
+            offset_a = _avg_offsets(positive)
+            offset_b = _avg_offsets(negative)
+            # Determine parity: are positive stages odd or even?
+            pos_parities = [s % 2 for s in pos_stages]
+            first_side_a = (pos_parities[0] == 1) if pos_parities else True
+            return "alternating", {
+                "first_side_a": first_side_a,
+                "offset_a": offset_a,
+                "offset_b": offset_b,
+                "alternation_axis": "cross",
+                "detection_method": "sign_grouping",  # audit trail
+            }
+
+    # For radial templates: check if offsets point outward from center
+    if visual_center:
+        vc_x = visual_center.get('x', 0)
+        vc_y = visual_center.get('y', 0)
+        outward_count = 0
+        for m in sorted_members:
+            si = m.stage_index - 1
+            if si < len(stage_positions):
+                sp = stage_positions[si]
+                stage_to_center_x = sp.get('center_x', 0) - vc_x
+                stage_to_center_y = sp.get('center_y', 0) - vc_y
+                # Does the offset vector roughly align with stage-to-center?
+                dot = m.dx * stage_to_center_x + m.dy * stage_to_center_y
+                if dot > 0:
+                    outward_count += 1
+        if outward_count >= len(sorted_members) * 0.8:
+            avg_radial_ratio = sum(
+                math.hypot(m.dx_ratio, m.dy_ratio) for m in sorted_members
+            ) / len(sorted_members)
+            return "radial_outward", {
+                "radial_distance_ratio": avg_radial_ratio,
+                "detection_method": "dot_product",
+            }
+
+    # True per_instance: store individual offsets for interpolation
+    return "per_instance", {
+        "offsets": [{"stage_index": m.stage_index,
+                     "dx_ratio": m.dx_ratio,
+                     "dy_ratio": m.dy_ratio} for m in sorted_members]
+    }
+```
+
+**New pattern: `radial_outward`**: Offset vector points away from visual center. Generation computes the outward direction for each target stage's angle and places the companion at `radial_distance_ratio` times the average stage size.
+
+**Generation for `radial_outward`** (in `template_generator.py`):
+
+```python
+elif pattern == 'radial_outward':
+    # Compute outward direction from center for this target stage
+    vc_x = visual_center.get('x', 0)
+    vc_y = visual_center.get('y', 0)
+    dir_x = target_stage['center_x'] - vc_x
+    dir_y = target_stage['center_y'] - vc_y
+    dist = math.hypot(dir_x, dir_y) or 1
+    unit_x = dir_x / dist
+    unit_y = dir_y / dist
+    radial_r = params.get('radial_distance_ratio', 1.0)
+    dx = unit_x * radial_r * avg_tgt_cx
+    dy = unit_y * radial_r * avg_tgt_cy
+```
+
+**Improved per_instance generation**: When `per_instance` with stored offsets, use **proportional index mapping** to interpolate:
+
+```python
+elif pattern == 'per_instance':
+    offsets = params.get('offsets', [])
+    if offsets:
+        # Map target_idx to source offset by proportional position
+        t = target_idx / max(1, target_count - 1)
+        src_t = t * (len(offsets) - 1)
+        lo = int(src_t)
+        hi = min(lo + 1, len(offsets) - 1)
+        frac = src_t - lo
+        dx = ((1 - frac) * offsets[lo]['dx_ratio'] + frac * offsets[hi]['dx_ratio']) * avg_tgt_cx
+        dy = ((1 - frac) * offsets[lo]['dy_ratio'] + frac * offsets[hi]['dy_ratio']) * avg_tgt_cy
+    else:
+        dx = dx_ratio * avg_tgt_cx
+        dy = dy_ratio * avg_tgt_cy
+```
+
+### Phase 14d: Slide Boundary Awareness
+
+**File**: `template_generator.py` → `_generate_companion_families()`
+
+**Problem**: Circular callouts placed over title text and footer when stage count changes.
+
+**Fix**: After computing companion position, check against protected regions and shift if needed.
+
+```python
+# Protected regions (EMU coordinates on 12192000 x 6858000 slide)
+TITLE_REGION_BOTTOM = 1200000   # ~1.3 inches from top
+FOOTER_REGION_TOP = 6200000     # ~0.7 inches from bottom
+LEFT_MARGIN = 300000            # ~0.33 inches
+RIGHT_MARGIN = 11892000         # slide width - 0.33 inches
+
+def _clamp_to_safe_region(x, y, width, height):
+    """Shift companion position to avoid title/footer overlap."""
+    # Don't let top edge go above title region
+    if y < TITLE_REGION_BOTTOM:
+        y = TITLE_REGION_BOTTOM
+    # Don't let bottom edge go below footer region
+    if y + height > FOOTER_REGION_TOP:
+        y = FOOTER_REGION_TOP - height
+    # Keep within horizontal margins
+    if x < LEFT_MARGIN:
+        x = LEFT_MARGIN
+    if x + width > RIGHT_MARGIN:
+        x = RIGHT_MARGIN - width
+    return x, y
+```
+
+**Smart region detection** (preferred over hardcoded values): During learning, identify title/footer elements by their `element_role` or `content_role` → compute their bounding boxes → store as `protected_regions` in the genome. Generation reads these regions instead of using hardcoded margins.
+
+```python
+"protected_regions": [
+    {"role": "title", "y_max": 1100000},      # bottom edge of title
+    {"role": "subtitle", "y_max": 1200000},    # bottom edge of subtitle
+    {"role": "footer", "y_min": 6400000},      # top edge of footer
+]
+```
+
+### Genome Additions (Category 94 extensions)
+
+| Field | Type | Class | Description | Storage | Phase |
+|---|---|---|---|---|---|
+| `cf_alternation_axis` | str | A | Which axis alternates: "cross" (dx for vertical, dy for horizontal) | companion_families[].transform_params | 14a |
+| `cf_detection_method` | str | A | How pattern was detected: "sign_alternation", "sign_grouping", "dot_product" | companion_families[].transform_params | 14c |
+| `opaque_internal_companions` | List[Dict] | A | Internal companion sub-groups within opaque stage groups | canonical_geometry | 14b |
+| `oic_child_index` | int | A | Index of companion child within stage group | opaque_internal_companions[] | 14b |
+| `oic_signature_hash` | str | A | Structural fingerprint of internal companion | opaque_internal_companions[] | 14b |
+| `oic_placement_pattern` | str | A | Pattern: alternating, constant, progressive | opaque_internal_companions[] | 14b |
+| `oic_placement_params` | Dict | A | Pattern-specific offsets in chExt coordinate space | opaque_internal_companions[] | 14b |
+| `oic_source_positions` | List[Dict] | A | Raw per-stage positions as ratios for fallback | opaque_internal_companions[] | 14b |
+| `tp_radial_outward_distance` | float | A | Radial-outward pattern: distance ratio from center to companion | companion_families[].transform_params | 14c |
+| `protected_regions` | List[Dict] | A | Title/footer/margin bounding boxes to avoid | canonical_geometry | 14d |
+
+### Contradiction Analysis
+
+| Existing Field | New Field | Contradiction? | Resolution |
+|---|---|---|---|
+| `cf_transform_pattern` values | new "radial_outward" pattern | **NO**: additive — new pattern type, generation handles via elif | Add `radial_outward` handler in `_generate_companion_families` |
+| `_detect_transform_pattern` API | new `axis` parameter | **PARTIAL**: callers must pass axis | Default axis='vertical' preserves backward compat. Update callers. |
+| `opaque_transforms` | `opaque_internal_companions` | **NONE**: opaque_transforms stores stage-level ext:chExt ratios, internal_companions stores child placement patterns | Different data for different purposes. Both coexist. |
+| Monotonic clone source in `_clone_opaque` | Internal companion repositioning | **NONE**: monotonic selection preserved for taper. Post-processing fixes callout position independently | Clone selection stays unchanged. Only child positions adjusted. |
+| Slide boundary clamp (existing line ~758-760) | `protected_regions` | **EXTENDS**: existing clamp uses slide edges (0, 12192000, 6858000). New clamp uses tighter content-aware regions | Replace hard clamp with protected_region check. Fall back to edge clamp if no regions defined. |
+
+### Downstream Impact
+
+| System | Impact | Action Required |
+|---|---|---|
+| `repeat_family_detector.py` | Add `axis` param to `_detect_transform_pattern`, cross-axis alternating check, `radial_outward` pattern, improved per_instance | Core changes — Phase 14a + 14c |
+| `template_learner.py` | Pass `desc.axis` through to companion detection, add `_detect_opaque_internal_companions` | Phase 14a + 14b |
+| `template_generator.py` | Add `radial_outward` handler, improve per_instance interpolation, protected region clamping | Phase 14c + 14d |
+| `layout_descriptor.py` | Post-process opaque units for internal companion repositioning | Phase 14b |
+| `generate_genome_excel.py` | Add new genome fields (10 fields) | After implementation |
+| `db_schema_v2.py` | No schema changes — all new data stored in canonical_geometry JSON | None |
+| Existing learned templates | No regression — axis defaults to 'vertical', detection cascade unchanged for existing patterns | None |
+
+### Implementation Order
+
+```
+Phase 14a (Cross-axis detection)     → Fixes chevron immediately
+    │                                   Requires: pass axis through call chain
+    │                                   Risk: LOW (additive check, default preserves behavior)
+    │
+Phase 14c (per_instance → rules)     → Fixes circular radial-outward
+    │                                   Requires: 14a for cross-axis awareness
+    │                                   Risk: LOW (new elif branches, fallback unchanged)
+    │
+Phase 14d (Slide boundary awareness) → Prevents title/footer overlap
+    │                                   Requires: 14c for better circular placement
+    │                                   Risk: LOW (post-position clamp, no structural changes)
+    │
+Phase 14b (Opaque internal companions) → Fixes funnel1
+                                        Requires: independent of 14a/c/d
+                                        Risk: MEDIUM (touches opaque assembly path)
+```
+
+**Recommended**: Implement 14a first (biggest impact, lowest risk), then 14c+14d together, then 14b last.
+
+### Success Criteria
+
+- [ ] Chevron: callouts alternate above/below stages at any N (3, 5, 7, 10)
+- [ ] Funnel1: callouts alternate left/right at any N (3, 5, 7)
+- [ ] Circular: callouts positioned near their stages, not over title/footer
+- [ ] Hollow funnel: no regression (still alternating correctly)
+- [ ] Unknown template with horizontal axis + above/below callouts: auto-detected as alternating
+- [ ] Unknown template with radial layout + outward callouts: auto-detected as radial_outward
+- [ ] All generated PPTX files pass visual inspection in PowerPoint
+- [ ] No type-name checks (`if funnel`, `if chevron`, etc.) in any new code

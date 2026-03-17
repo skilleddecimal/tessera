@@ -14,6 +14,7 @@ Usage:
 
 import argparse
 import json
+import math
 import re
 import sys
 from copy import deepcopy
@@ -36,13 +37,16 @@ from layout_descriptor import (
 # Callout / Connector Repositioning
 # =============================================================================
 
-def _get_stage_slide_positions(new_parent, desc):
+def _get_stage_slide_positions(new_parent, desc, targets=None):
     """Extract slide-space positions for each stage from the generated parent group.
 
     Reads the parent group transform and each stage sub-group's transform,
     converting from group-child-space to slide-space.
 
-    Returns list of dicts: [{"y", "cy", "center_x", "left_x", "right_x"}, ...]
+    If targets is provided (from constraint engine), angle_deg is carried through
+    for radial topology callout positioning.
+
+    Returns list of dicts: [{"x", "y", "cx", "cy", "center_x", "center_y", ...}, ...]
     """
     p_xfrm = new_parent.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
     if p_xfrm is None:
@@ -68,7 +72,7 @@ def _get_stage_slide_positions(new_parent, desc):
     results = []
     stage_groups = new_parent.findall('{%s}grpSp' % NS['p'])
 
-    for sg in stage_groups:
+    for i, sg in enumerate(stage_groups):
         xfrm = sg.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
         if xfrm is None:
             continue
@@ -84,7 +88,7 @@ def _get_stage_slide_positions(new_parent, desc):
         slide_cx = gcx * psx
         slide_cy = gcy * psy
 
-        results.append({
+        stage_info = {
             'x': slide_x,
             'y': slide_y,
             'cx': slide_cx,
@@ -95,7 +99,13 @@ def _get_stage_slide_positions(new_parent, desc):
             'right_x': slide_x + slide_cx,
             'top_y': slide_y,
             'bottom_y': slide_y + slide_cy,
-        })
+        }
+
+        # Carry through angle_deg from constraint engine targets for radial
+        if targets and i < len(targets) and 'angle_deg' in targets[i]:
+            stage_info['angle_deg'] = targets[i]['angle_deg']
+
+        results.append(stage_info)
 
     return results
 
@@ -196,39 +206,76 @@ def _axis_keys(axis):
 
 
 def _spatial_stage_index(elem_x, elem_y, elem_w, elem_h,
-                         stage_positions, axis="vertical"):
-    """Assign element to nearest stage by spatial proximity (progression-axis distance).
+                         stage_positions, axis="vertical",
+                         visual_center=None):
+    """Assign element to nearest stage by spatial proximity.
+
+    For linear (vertical/horizontal): uses progression-axis distance.
+    For radial: uses angular distance from visual center.
+    For grid: uses Euclidean distance.
 
     Returns 1-based stage index, or None if no stages available.
     """
     if not stage_positions:
         return None
 
-    _, _, _, _, p_center, _ = _axis_keys(axis)
-    elem_pos = {'x': elem_x, 'y': elem_y, 'cx': elem_w, 'cy': elem_h,
-                'center_x': elem_x + elem_w / 2, 'center_y': elem_y + elem_h / 2}
-    distances = [abs(elem_pos[p_center] - s[p_center]) for s in stage_positions]
+    elem_cx = elem_x + elem_w / 2
+    elem_cy = elem_y + elem_h / 2
+
+    if axis == "radial" and visual_center:
+        # Angular distance from visual center
+        vc_x = visual_center.get("x", 0)
+        vc_y = visual_center.get("y", 0)
+        elem_angle = math.degrees(math.atan2(elem_cy - vc_y, elem_cx - vc_x))
+        distances = []
+        for s in stage_positions:
+            if 'angle_deg' in s:
+                # Use stored angle directly
+                s_angle = s['angle_deg']
+            else:
+                s_angle = math.degrees(math.atan2(
+                    s['center_y'] - vc_y, s['center_x'] - vc_x))
+            # Circular distance
+            d = abs(elem_angle - s_angle)
+            if d > 180:
+                d = 360 - d
+            distances.append(d)
+    elif axis == "grid":
+        # Euclidean distance for grid
+        distances = [math.hypot(elem_cx - s['center_x'], elem_cy - s['center_y'])
+                     for s in stage_positions]
+    else:
+        # Linear: progression-axis distance
+        _, _, _, _, p_center, _ = _axis_keys(axis)
+        elem_pos = {'center_x': elem_cx, 'center_y': elem_cy}
+        distances = [abs(elem_pos[p_center] - s[p_center]) for s in stage_positions]
 
     return distances.index(min(distances)) + 1  # 1-based
 
 
-def _learn_callout_patterns(elements, source_stage_positions, axis="vertical"):
+def _learn_callout_patterns(elements, source_stage_positions, axis="vertical",
+                            visual_center=None):
     """Learn callout/connector positioning patterns from source elements.
 
-    Uses parametric axis abstraction:
-    - p_ratio: (element_p - stage_p) / stage_p_size (position along primary axis)
-    - c_gap: distance from stage edge on cross axis (positive = outside)
-    - side: 'A' or 'B' (right/above vs left/below, alternating)
+    Unified strategy for ALL topologies:
+    - Computes (dx, dy) from each callout's center to its nearest stage's center
+    - Normalizes offsets relative to stage size for scale-invariant positioning
+    - Detects placement pattern: alternating sides, same side, or fanning
+    - Stores per-stage assignments and XML templates for each pattern
 
-    Returns dict keyed by semantic_pattern with learned ratios.
+    Works for linear (horizontal/vertical), radial, and grid topologies.
+
+    Returns dict keyed by semantic_pattern with learned placement data.
     """
     if not source_stage_positions:
         return {}
 
-    p_pos, p_size, c_pos, c_size, p_center, c_center = _axis_keys(axis)
+    # Compute average stage size for normalization
+    avg_stage_cx = sum(s['cx'] for s in source_stage_positions) / len(source_stage_positions)
+    avg_stage_cy = sum(s['cy'] for s in source_stage_positions) / len(source_stage_positions)
 
-    patterns = {}
-    center_ref = source_stage_positions[0][c_center]
+    # Collect per-callout data grouped by semantic pattern
+    pattern_data = {}
 
     for elem in elements:
         # Role-based filter: only process companions
@@ -246,7 +293,7 @@ def _learn_callout_patterns(elements, source_stage_positions, axis="vertical"):
         # Spatial assignment: find nearest stage
         stage_idx = _spatial_stage_index(
             elem.x, elem.y, elem.width, elem.height,
-            source_stage_positions, axis)
+            source_stage_positions, axis, visual_center=visual_center)
         if stage_idx is None:
             stage_idx = _extract_stage_index(elem.semantic_name)
         if stage_idx is None or stage_idx < 1:
@@ -256,95 +303,106 @@ def _learn_callout_patterns(elements, source_stage_positions, axis="vertical"):
 
         stage = source_stage_positions[stage_idx - 1]
 
-        # Parametric axis: compute position ratio and cross-axis gap
-        elem_dict = {'x': elem.x, 'y': elem.y, 'cx': elem.width, 'cy': elem.height,
-                     'center_x': elem.x + elem.width / 2,
-                     'center_y': elem.y + elem.height / 2}
+        # Core: compute (dx, dy) from stage center to callout center
+        elem_cx = elem.x + elem.width / 2
+        elem_cy = elem.y + elem.height / 2
+        dx = elem_cx - stage['center_x']
+        dy = elem_cy - stage['center_y']
 
-        elem_c_center = elem_dict[c_center]
-        is_side_a = (elem_c_center > center_ref) if axis == "vertical" else (elem_c_center < center_ref)
-
-        stage_p = stage[p_pos]
-        stage_ps = stage[p_size]
-        pos_ratio = (elem_dict[p_pos] - stage_p) / stage_ps if stage_ps > 0 else 0
-
-        # Cross-axis gap from stage edge
-        stage_c = stage[c_pos]
-        stage_cs = stage[c_size]
-        if is_side_a:
-            # Side A: right of stage (vertical) or above stage (horizontal)
-            if axis == "vertical":
-                gap = elem.x - (stage_c + stage_cs)  # gap from right edge
-            else:
-                gap = stage_c - (elem.y + elem.height)  # gap above top edge
-        else:
-            if axis == "vertical":
-                gap = stage_c - (elem.x + elem.width)  # gap from left edge
-            else:
-                gap = elem.y - (stage_c + stage_cs)  # gap below bottom edge
+        # Normalize offsets relative to stage size
+        dx_ratio = dx / avg_stage_cx if avg_stage_cx > 0 else 0
+        dy_ratio = dy / avg_stage_cy if avg_stage_cy > 0 else 0
 
         # Group by semantic pattern
         pattern = elem.semantic_pattern or elem.semantic_name
         clean_pattern = re.sub(r'^(?:Stage|Event|Step|Phase|Item)\s+\{N\}\s+', '', pattern)
-        if clean_pattern in patterns and abs(elem.width - patterns[clean_pattern]['width']) > elem.width * 0.3:
+        if (clean_pattern in pattern_data and
+                abs(elem.width - pattern_data[clean_pattern]['width']) > elem.width * 0.3):
             clean_pattern = f"{clean_pattern}_alt"
 
-        if clean_pattern not in patterns:
-            patterns[clean_pattern] = {
-                'pos_ratios': [],
-                'gaps_a': [],
-                'gaps_b': [],
+        if clean_pattern not in pattern_data:
+            pattern_data[clean_pattern] = {
+                'placements': [],  # list of {stage_idx, dx, dy, dx_ratio, dy_ratio, elem}
                 'width': elem.width,
                 'height': elem.height,
-                'samples_a': [],
-                'samples_b': [],
             }
 
-        p = patterns[clean_pattern]
-        p['pos_ratios'].append(pos_ratio)
-        if is_side_a:
-            p['gaps_a'].append(gap)
-            p['samples_a'].append(elem)
-        else:
-            p['gaps_b'].append(gap)
-            p['samples_b'].append(elem)
+        pattern_data[clean_pattern]['placements'].append({
+            'stage_idx': stage_idx,
+            'dx': dx,
+            'dy': dy,
+            'dx_ratio': dx_ratio,
+            'dy_ratio': dy_ratio,
+            'elem': elem,
+        })
 
-    # Average the learned ratios and normalize gaps to stage-relative ratios
-    # (Phase 7: companion normalization — ratios instead of absolute offsets)
+    # Analyze each pattern: detect placement strategy and build templates
     result = {}
-    for pat, data in patterns.items():
-        avg_pos_ratio = sum(data['pos_ratios']) / len(data['pos_ratios'])
-        avg_gap_a = (sum(data['gaps_a']) / len(data['gaps_a'])
-                     if data['gaps_a'] else 0)
-        avg_gap_b = (sum(data['gaps_b']) / len(data['gaps_b'])
-                     if data['gaps_b'] else 0)
+    for pat, data in pattern_data.items():
+        placements = data['placements']
+        if not placements:
+            continue
 
-        # Compute average stage cross-size for normalization
-        avg_stage_cs = sum(s[c_size] for s in source_stage_positions) / len(source_stage_positions)
-        avg_stage_ps = sum(s[p_size] for s in source_stage_positions) / len(source_stage_positions)
+        # Sort placements by stage index
+        placements.sort(key=lambda p: p['stage_idx'])
 
-        # Normalize: gap_ratio = gap / stage_cross_size
-        gap_ratio_a = avg_gap_a / avg_stage_cs if avg_stage_cs > 0 else 0
-        gap_ratio_b = avg_gap_b / avg_stage_cs if avg_stage_cs > 0 else 0
+        # Detect placement pattern by analyzing dx sign sequence
+        # (positive = right/below of stage center, negative = left/above)
+        dx_signs = [1 if p['dx'] >= 0 else -1 for p in placements]
 
-        # Normalize companion size relative to stage size
-        width_ratio = data['width'] / avg_stage_cs if avg_stage_cs > 0 else 1.0
-        height_ratio = data['height'] / avg_stage_ps if avg_stage_ps > 0 else 1.0
+        if len(set(dx_signs)) == 1:
+            placement_rule = "same_side"  # all on same side
+        elif len(placements) >= 2:
+            # Check if alternating
+            is_alternating = all(
+                dx_signs[i] != dx_signs[i - 1]
+                for i in range(1, len(dx_signs)))
+            placement_rule = "alternating" if is_alternating else "per_stage"
+        else:
+            placement_rule = "same_side"
+
+        # Average (dx_ratio, dy_ratio) — represents the "canonical" offset
+        avg_dx_ratio = sum(p['dx_ratio'] for p in placements) / len(placements)
+        avg_dy_ratio = sum(p['dy_ratio'] for p in placements) / len(placements)
+
+        # For alternating patterns, compute separate A/B averages
+        side_a = [p for p in placements if p['dx'] >= 0]
+        side_b = [p for p in placements if p['dx'] < 0]
+
+        avg_dx_ratio_a = (sum(p['dx_ratio'] for p in side_a) / len(side_a)) if side_a else avg_dx_ratio
+        avg_dy_ratio_a = (sum(p['dy_ratio'] for p in side_a) / len(side_a)) if side_a else avg_dy_ratio
+        avg_dx_ratio_b = (sum(p['dx_ratio'] for p in side_b) / len(side_b)) if side_b else -avg_dx_ratio
+        avg_dy_ratio_b = (sum(p['dy_ratio'] for p in side_b) / len(side_b)) if side_b else -avg_dy_ratio
+
+        # Normalize companion size relative to average stage size
+        width_ratio = data['width'] / avg_stage_cx if avg_stage_cx > 0 else 1.0
+        height_ratio = data['height'] / avg_stage_cy if avg_stage_cy > 0 else 1.0
+
+        # Pick representative XML templates from each side
+        template_a = side_a[0]['elem'] if side_a else (side_b[0]['elem'] if side_b else None)
+        template_b = side_b[0]['elem'] if side_b else (side_a[0]['elem'] if side_a else None)
 
         result[pat] = {
-            'pos_ratio': avg_pos_ratio,
-            # Phase 7: normalized ratios (used by default)
-            'gap_ratio_a': gap_ratio_a,
-            'gap_ratio_b': gap_ratio_b,
+            'placement_rule': placement_rule,
+            # Side A offsets (right/below of stage center)
+            'dx_ratio_a': avg_dx_ratio_a,
+            'dy_ratio_a': avg_dy_ratio_a,
+            # Side B offsets (left/above of stage center)
+            'dx_ratio_b': avg_dx_ratio_b,
+            'dy_ratio_b': avg_dy_ratio_b,
+            # Averaged offsets (for same_side or fallback)
+            'dx_ratio': avg_dx_ratio,
+            'dy_ratio': avg_dy_ratio,
+            # Size ratios
             'width_ratio': width_ratio,
             'height_ratio': height_ratio,
-            # Raw values preserved for reference
-            'gap_a': avg_gap_a,
-            'gap_b': avg_gap_b,
             'width': data['width'],
             'height': data['height'],
-            'template_a': data['samples_a'][0] if data['samples_a'] else None,
-            'template_b': data['samples_b'][0] if data['samples_b'] else None,
+            # XML templates
+            'template_a': template_a,
+            'template_b': template_b,
+            # First stage's side for alternating pattern (which side does stage 1 go on?)
+            'first_side_a': dx_signs[0] >= 0 if dx_signs else True,
         }
 
     return result
@@ -352,28 +410,52 @@ def _learn_callout_patterns(elements, source_stage_positions, axis="vertical"):
 
 def _reposition_callout_elements(elements, source_stage_positions,
                                   target_stage_positions, target_count,
-                                  axis="vertical", verbose=False):
+                                  axis="vertical", verbose=False,
+                                  visual_center=None):
     """Generate repositioned callout/connector elements for scaled variants.
 
-    Uses parametric axis: alternates side A/B (right/left for vertical,
-    above/below for horizontal). Odd stages = side A, even = side B.
+    Unified topology-aware callout positioning:
+    - Linear (V/H): translate (dx, dy) scaled by size ratio to target stage center
+    - Radial: rotate the (dx, dy) offset vector by angular difference between
+      source and target stage, maintaining the same radial relationship
+    - Grid: translate to target cell position with same offset
 
     Returns list of XML elements to add to the slide.
     """
-    patterns = _learn_callout_patterns(elements, source_stage_positions, axis)
+    patterns = _learn_callout_patterns(
+        elements, source_stage_positions, axis, visual_center=visual_center)
 
     if not patterns:
         return []
 
-    p_pos, p_size, c_pos, c_size, _, _ = _axis_keys(axis)
-
     if verbose:
         print(f"\n  Callout patterns learned ({len(patterns)}):")
         for pat, data in patterns.items():
-            print(f"    {pat}: p_ratio={data['pos_ratio']:.3f}, "
-                  f"gap_A={data['gap_a']:+,.0f}, "
-                  f"gap_B={data['gap_b']:+,.0f}, "
+            print(f"    {pat}: rule={data['placement_rule']}, "
+                  f"dx_ratio_A={data['dx_ratio_a']:+.3f}, dy_ratio_A={data['dy_ratio_a']:+.3f}, "
+                  f"dx_ratio_B={data['dx_ratio_b']:+.3f}, dy_ratio_B={data['dy_ratio_b']:+.3f}, "
                   f"size={data['width']:,}x{data['height']:,}")
+
+    # Compute scale factors: average target stage size / average source stage size
+    avg_src_cx = sum(s['cx'] for s in source_stage_positions) / len(source_stage_positions)
+    avg_src_cy = sum(s['cy'] for s in source_stage_positions) / len(source_stage_positions)
+    avg_tgt_cx = sum(s['cx'] for s in target_stage_positions) / len(target_stage_positions)
+    avg_tgt_cy = sum(s['cy'] for s in target_stage_positions) / len(target_stage_positions)
+
+    scale_x = avg_tgt_cx / avg_src_cx if avg_src_cx > 0 else 1.0
+    scale_y = avg_tgt_cy / avg_src_cy if avg_src_cy > 0 else 1.0
+
+    # For radial: compute source stage angles (from source positions)
+    source_angles = []
+    if axis == "radial" and visual_center:
+        vc_x = visual_center.get("x", 0)
+        vc_y = visual_center.get("y", 0)
+        for s in source_stage_positions:
+            if 'angle_deg' in s:
+                source_angles.append(s['angle_deg'])
+            else:
+                source_angles.append(math.degrees(math.atan2(
+                    s['center_y'] - vc_y, s['center_x'] - vc_x)))
 
     output_elements = []
 
@@ -381,42 +463,71 @@ def _reposition_callout_elements(elements, source_stage_positions,
         if stage_idx > len(target_stage_positions):
             break
 
-        stage = target_stage_positions[stage_idx - 1]
-        is_side_a = (stage_idx % 2 == 1)
+        target_stage = target_stage_positions[stage_idx - 1]
 
         for pat, data in patterns.items():
+            # Determine which side this stage gets (for alternating patterns)
+            rule = data['placement_rule']
+            if rule == "alternating":
+                # Preserve original pattern: stage 1 gets the same side as source stage 1
+                is_side_a = ((stage_idx % 2 == 1) == data['first_side_a'])
+            elif rule == "same_side":
+                is_side_a = True  # always use side A offsets
+            else:
+                # per_stage: use side A for odd, B for even
+                is_side_a = (stage_idx % 2 == 1)
+
+            # Pick template element
             template_elem = data['template_a'] if is_side_a else data['template_b']
             if template_elem is None:
                 template_elem = data['template_b'] if is_side_a else data['template_a']
             if template_elem is None:
                 continue
 
-            # Primary axis: position from ratio
-            new_p = round(stage[p_pos] + data['pos_ratio'] * stage[p_size])
+            # Get the offset ratios for this side
+            dx_ratio = data['dx_ratio_a'] if is_side_a else data['dx_ratio_b']
+            dy_ratio = data['dy_ratio_a'] if is_side_a else data['dy_ratio_b']
 
-            # Cross axis: use normalized gap ratios (Phase 7)
-            # Gap scales proportionally with target stage cross-size
-            stage_c = stage[c_pos]
-            stage_cs = stage[c_size]
-            gap_a = round(data['gap_ratio_a'] * stage_cs)
-            gap_b = round(data['gap_ratio_b'] * stage_cs)
+            # Compute absolute offset scaled to target stage size
+            dx = dx_ratio * avg_tgt_cx
+            dy = dy_ratio * avg_tgt_cy
 
-            if is_side_a:
-                if axis == "vertical":
-                    new_c = round(stage_c + stage_cs + gap_a)  # right of stage
-                else:
-                    new_c = round(stage_c - gap_a - data['height'])  # above stage
+            if axis == "radial" and visual_center and source_angles:
+                # Radial transform: rotate the (dx, dy) vector by the angular
+                # difference between source and target stage positions.
+                # This preserves the callout's radial relationship to its stage.
+
+                # Find which source stage this callout pattern was learned from
+                # (use stage_idx mapped to source, clamped)
+                src_idx = min(stage_idx, len(source_angles)) - 1
+                src_angle = math.radians(source_angles[src_idx])
+
+                tgt_angle_deg = target_stage.get('angle_deg')
+                if tgt_angle_deg is None:
+                    tgt_angle_deg = math.degrees(math.atan2(
+                        target_stage['center_y'] - vc_y,
+                        target_stage['center_x'] - vc_x))
+                tgt_angle = math.radians(tgt_angle_deg)
+
+                # Angular difference
+                d_angle = tgt_angle - src_angle
+
+                # Rotate the offset vector
+                cos_da = math.cos(d_angle)
+                sin_da = math.sin(d_angle)
+                rotated_dx = dx * cos_da - dy * sin_da
+                rotated_dy = dx * sin_da + dy * cos_da
+
+                new_x = round(target_stage['center_x'] + rotated_dx - data['width'] / 2)
+                new_y = round(target_stage['center_y'] + rotated_dy - data['height'] / 2)
             else:
-                if axis == "vertical":
-                    new_c = round(stage_c - gap_b - data['width'])  # left of stage
-                else:
-                    new_c = round(stage_c + stage_cs + gap_b)  # below stage
+                # Linear / grid: translate offset to target stage center
+                new_x = round(target_stage['center_x'] + dx - data['width'] / 2)
+                new_y = round(target_stage['center_y'] + dy - data['height'] / 2)
 
-            # Map back to x, y
-            if axis == "vertical":
-                new_x, new_y = new_c, new_p
-            else:
-                new_x, new_y = new_p, new_c
+            # Clamp to slide bounds (12192000 x 6858000 EMU)
+            new_x = max(0, min(new_x, 12192000 - data['width']))
+            new_y = max(0, min(new_y, 6858000 - data['height']))
 
             try:
                 el_xml = etree.fromstring(template_elem.xml_blob)
@@ -509,6 +620,281 @@ def _update_shape_name_stage(el, stage_idx):
             )
             nv.set('name', new_name)
             return
+
+
+def _clamp_to_safe_region(x, y, width, height, protected_regions=None):
+    """Phase 14d: Shift companion position to avoid protected regions
+    and slide boundaries.
+
+    Type-agnostic: reads protected_regions from genome (title/footer/
+    infographic bounding boxes detected during learning). Pushes companions
+    out of overlapping regions along the shortest escape direction.
+    """
+    SLIDE_W = 12192000
+    SLIDE_H = 6858000
+
+    if protected_regions:
+        for region in protected_regions:
+            ry_min = region.get('y_min', 0)
+            ry_max = region.get('y_max', 0)
+            rx_min = region.get('x_min', 0)
+            rx_max = region.get('x_max', 0)
+
+            # Check overlap with this region
+            if y < ry_max and y + height > ry_min:
+                if x < rx_max and x + width > rx_min:
+                    # Compute escape distances in all 4 directions
+                    push_right = rx_max - x
+                    push_left = (x + width) - rx_min
+                    push_down = ry_max - y
+                    push_up = (y + height) - ry_min
+
+                    # Pick shortest escape direction
+                    min_push = min(push_right, push_left, push_down, push_up)
+                    if min_push == push_right:
+                        x = rx_max
+                    elif min_push == push_left:
+                        x = rx_min - width
+                    elif min_push == push_down:
+                        y = ry_max
+                    else:
+                        y = ry_min - height
+
+    # Final slide bounds clamp — never place outside the slide
+    x = max(0, min(x, SLIDE_W - width))
+    y = max(0, min(y, SLIDE_H - height))
+    return x, y
+
+
+def _generate_companion_families(companion_families, source_stage_positions,
+                                  target_stage_positions, target_count,
+                                  elements, visual_center=None,
+                                  protected_regions=None, verbose=False):
+    """Generate companion elements using structural family detection + transform inference.
+
+    Phase 13c: Replaces semantic_pattern-based grouping with structural families.
+    For each companion family, generates one instance per target stage using the
+    inferred transform pattern (constant, alternating, progressive, rotational, etc.).
+
+    Args:
+        companion_families: List of family dicts from canonical_geometry["companion_families"]
+        source_stage_positions: Source stage positions with center_x/center_y
+        target_stage_positions: Target stage positions
+        target_count: Number of target stages
+        elements: All DB ShapeElement objects (for looking up xml_blob by element_id)
+        visual_center: Optional {x, y} for radial transforms
+        verbose: Print debug info
+
+    Returns: List of XML elements to add to the slide.
+    """
+    # Build element lookup by ID
+    elem_by_id = {e.id: e for e in elements}
+
+    # Compute scale factors
+    avg_src_cx = sum(s['cx'] for s in source_stage_positions) / len(source_stage_positions)
+    avg_src_cy = sum(s['cy'] for s in source_stage_positions) / len(source_stage_positions)
+    avg_tgt_cx = sum(s['cx'] for s in target_stage_positions) / len(target_stage_positions)
+    avg_tgt_cy = sum(s['cy'] for s in target_stage_positions) / len(target_stage_positions)
+
+    output_elements = []
+
+    for family in companion_families:
+        rel = family.get('count_relationship', '')
+        if rel not in ('1:1', '2:1', 'partial'):
+            continue
+
+        members = family.get('members', [])
+        if not members:
+            continue
+
+        pattern = family.get('transform_pattern', 'per_instance')
+        params = family.get('transform_params', {})
+        source_count = family.get('source_count', len(members))
+
+        if verbose:
+            print(f"\n  Companion family {family['family_id']}: "
+                  f"{source_count} members, rel={rel}, pattern={pattern}")
+
+        for target_idx in range(target_count):
+            if target_idx >= len(target_stage_positions):
+                break
+
+            target_stage = target_stage_positions[target_idx]
+
+            # Pick source member by proportional index mapping
+            if source_count <= 1:
+                src_member_idx = 0
+            else:
+                src_member_idx = round(target_idx * (source_count - 1) / max(1, target_count - 1))
+            src_member_idx = min(src_member_idx, len(members) - 1)
+            member = members[src_member_idx]
+
+            # Look up the element
+            elem = elem_by_id.get(member.get('element_id'))
+            if elem is None:
+                continue
+
+            # Compute offset based on transform pattern
+            dx_ratio = member.get('dx_ratio', 0)
+            dy_ratio = member.get('dy_ratio', 0)
+
+            if pattern == 'alternating':
+                # Use side A/B based on stage parity
+                first_side_a = params.get('first_side_a', True)
+                is_side_a = ((target_idx % 2 == 0) == first_side_a)
+                if is_side_a:
+                    offset = params.get('offset_a', {'dx_ratio': dx_ratio, 'dy_ratio': dy_ratio})
+                else:
+                    offset = params.get('offset_b', {'dx_ratio': -dx_ratio, 'dy_ratio': dy_ratio})
+                dx = offset.get('dx_ratio', dx_ratio) * avg_tgt_cx
+                dy = offset.get('dy_ratio', dy_ratio) * avg_tgt_cy
+
+            elif pattern == 'constant':
+                const_dx = params.get('dx_ratio', dx_ratio)
+                const_dy = params.get('dy_ratio', dy_ratio)
+                dx = const_dx * avg_tgt_cx
+                dy = const_dy * avg_tgt_cy
+
+            elif pattern == 'slide_anchored':
+                # Companions at fixed slide positions, assigned to nearest stage.
+                # Each target stage picks the closest UNUSED source position.
+                # When target_count > source_count, positions are reused via
+                # angular/spatial interpolation between existing positions.
+                positions = params.get('positions', [])
+                if positions:
+                    tgt_cx = target_stage['center_x']
+                    tgt_cy = target_stage['center_y']
+
+                    if target_count <= len(positions):
+                        # Fewer or equal targets: greedy nearest assignment
+                        # Use a simple nearest-position approach
+                        best_pos = min(positions, key=lambda p:
+                            math.hypot(p['abs_x'] - tgt_cx, p['abs_y'] - tgt_cy))
+                    else:
+                        # More targets than source positions: interpolate
+                        # between source positions in stage order.
+                        # Map target_idx proportionally into source position list.
+                        t = target_idx / max(1, target_count - 1)
+                        src_t = t * (len(positions) - 1)
+                        lo = int(src_t)
+                        hi = min(lo + 1, len(positions) - 1)
+                        frac = src_t - lo
+                        best_pos = {
+                            'abs_x': positions[lo]['abs_x'] * (1 - frac) + positions[hi]['abs_x'] * frac,
+                            'abs_y': positions[lo]['abs_y'] * (1 - frac) + positions[hi]['abs_y'] * frac,
+                        }
+
+                    # Use absolute position directly (not stage-relative)
+                    new_x = round(best_pos['abs_x'] - elem.width / 2)
+                    new_y = round(best_pos['abs_y'] - elem.height / 2)
+                    new_x, new_y = _clamp_to_safe_region(
+                        new_x, new_y, elem.width, elem.height, protected_regions)
+                    # Skip the normal offset computation below
+                    try:
+                        el_xml = etree.fromstring(elem.xml_blob)
+                        _update_group_position(el_xml, new_x, new_y)
+                        _update_shape_name_stage(el_xml, target_idx + 1)
+                        output_elements.append(el_xml)
+                        if verbose:
+                            print(f"    Stage {target_idx + 1}: ({new_x:,}, {new_y:,})")
+                    except Exception as e:
+                        if verbose:
+                            print(f"    Stage {target_idx + 1}: ERROR {e}")
+                    continue  # skip the normal position computation
+
+            elif pattern == 'progressive':
+                # Interpolate between start and end offsets
+                t = target_idx / max(1, target_count - 1)
+                start_dx = params.get('start_dx_ratio', dx_ratio)
+                end_dx = params.get('end_dx_ratio', dx_ratio)
+                start_dy = params.get('start_dy_ratio', dy_ratio)
+                end_dy = params.get('end_dy_ratio', dy_ratio)
+                dx = (start_dx + t * (end_dx - start_dx)) * avg_tgt_cx
+                dy = (start_dy + t * (end_dy - start_dy)) * avg_tgt_cy
+
+            elif pattern == 'rotational' and visual_center:
+                # Rotate offset vector by angular difference
+                vc_x = visual_center.get('x', 0)
+                vc_y = visual_center.get('y', 0)
+
+                # Source angle from member's stage
+                src_stage_idx = member.get('stage_index', 1) - 1
+                if src_stage_idx < len(source_stage_positions):
+                    src_stage = source_stage_positions[src_stage_idx]
+                    src_angle = src_stage.get('angle_deg')
+                    if src_angle is None:
+                        src_angle = math.degrees(math.atan2(
+                            src_stage['center_y'] - vc_y, src_stage['center_x'] - vc_x))
+                else:
+                    src_angle = 0
+
+                tgt_angle = target_stage.get('angle_deg')
+                if tgt_angle is None:
+                    tgt_angle = math.degrees(math.atan2(
+                        target_stage['center_y'] - vc_y, target_stage['center_x'] - vc_x))
+
+                d_angle = math.radians(tgt_angle - src_angle)
+                raw_dx = dx_ratio * avg_tgt_cx
+                raw_dy = dy_ratio * avg_tgt_cy
+                dx = raw_dx * math.cos(d_angle) - raw_dy * math.sin(d_angle)
+                dy = raw_dx * math.sin(d_angle) + raw_dy * math.cos(d_angle)
+
+            elif pattern == 'radial_outward' and visual_center:
+                # Place companion along outward vector from center through stage
+                vc_x = visual_center.get('x', 0)
+                vc_y = visual_center.get('y', 0)
+                dir_x = target_stage['center_x'] - vc_x
+                dir_y = target_stage['center_y'] - vc_y
+                dist = math.hypot(dir_x, dir_y) or 1
+                unit_x = dir_x / dist
+                unit_y = dir_y / dist
+                radial_r = params.get('radial_distance_ratio', 1.0)
+                dx = unit_x * radial_r * avg_tgt_cx
+                dy = unit_y * radial_r * avg_tgt_cy
+
+            elif pattern == 'per_instance':
+                # Interpolate between stored offsets for new stage counts
+                offsets = params.get('offsets', [])
+                if offsets and len(offsets) >= 2:
+                    t = target_idx / max(1, target_count - 1)
+                    src_t = t * (len(offsets) - 1)
+                    lo = int(src_t)
+                    hi = min(lo + 1, len(offsets) - 1)
+                    frac = src_t - lo
+                    dx = ((1 - frac) * offsets[lo]['dx_ratio']
+                          + frac * offsets[hi]['dx_ratio']) * avg_tgt_cx
+                    dy = ((1 - frac) * offsets[lo]['dy_ratio']
+                          + frac * offsets[hi]['dy_ratio']) * avg_tgt_cy
+                else:
+                    dx = dx_ratio * avg_tgt_cx
+                    dy = dy_ratio * avg_tgt_cy
+
+            else:
+                # mirrored / clustered / unknown fallback
+                dx = dx_ratio * avg_tgt_cx
+                dy = dy_ratio * avg_tgt_cy
+
+            new_x = round(target_stage['center_x'] + dx - elem.width / 2)
+            new_y = round(target_stage['center_y'] + dy - elem.height / 2)
+
+            # Clamp to safe region (avoids title/footer overlap)
+            new_x, new_y = _clamp_to_safe_region(
+                new_x, new_y, elem.width, elem.height, protected_regions
+            )
+
+            try:
+                el_xml = etree.fromstring(elem.xml_blob)
+                _update_group_position(el_xml, new_x, new_y)
+                _update_shape_name_stage(el_xml, target_idx + 1)
+                output_elements.append(el_xml)
+
+                if verbose:
+                    print(f"    Stage {target_idx + 1}: ({new_x:,}, {new_y:,})")
+            except Exception as e:
+                if verbose:
+                    print(f"    Stage {target_idx + 1}: ERROR {e}")
+
+    return output_elements
 
 
 def _mirror_group_horizontal(el, slide_center_x):
@@ -642,8 +1028,10 @@ def generate_from_db(template_name: str, target_stages: int,
                 after_parent.append(elem)
 
     # Compute source stage positions for spatial assignment in pruning
+    # Include constraint engine targets for radial angle awareness
+    _src_targets = compute_target_geometry(desc, template.stage_count)
     source_stage_positions = _get_stage_slide_positions(
-        etree.fromstring(template.parent_group_xml), desc)
+        etree.fromstring(template.parent_group_xml), desc, targets=_src_targets)
 
     # 1. Add pre-parent elements (Subtitle, Title, Group 34, etc.)
     for elem in before_parent:
@@ -677,14 +1065,34 @@ def generate_from_db(template_name: str, target_stages: int,
                 print(f"  Warning: Could not add {elem.semantic_name}: {e}")
     else:
         # For scaled output: reposition per-stage callout elements
+        # Extract visual_center and companion_families from genome
+        cg = desc.canonical_geometry or {}
+        visual_center = cg.get("visual_center")
+        companion_families = cg.get("companion_families", [])
+        protected_regions = cg.get("protected_regions", [])
+
+        # Compute constraint engine targets to get angle_deg for radial stages
+        source_targets = compute_target_geometry(desc, template.stage_count)
+        target_targets = compute_target_geometry(desc, target_stages)
+
         source_stage_positions = _get_stage_slide_positions(
-            etree.fromstring(template.parent_group_xml), desc)
-        target_stage_positions = _get_stage_slide_positions(new_parent, desc)
+            etree.fromstring(template.parent_group_xml), desc, targets=source_targets)
+        target_stage_positions = _get_stage_slide_positions(
+            new_parent, desc, targets=target_targets)
 
         if source_stage_positions and target_stage_positions:
-            callout_elements = _reposition_callout_elements(
-                elements, source_stage_positions, target_stage_positions,
-                target_stages, axis=desc.axis, verbose=verbose)
+            if companion_families:
+                # Phase 13c: Family-based generation (structural clustering + transform inference)
+                callout_elements = _generate_companion_families(
+                    companion_families, source_stage_positions, target_stage_positions,
+                    target_stages, elements, visual_center=visual_center,
+                    protected_regions=protected_regions, verbose=verbose)
+            else:
+                # Fallback: legacy semantic_pattern-based generation
+                callout_elements = _reposition_callout_elements(
+                    elements, source_stage_positions, target_stage_positions,
+                    target_stages, axis=desc.axis, verbose=verbose,
+                    visual_center=visual_center)
             for el_xml in callout_elements:
                 sp_tree.append(el_xml)
             if verbose and callout_elements:

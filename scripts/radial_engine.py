@@ -398,6 +398,174 @@ def _assign_sectors_by_color(shapes: List[RadialShape],
 
 
 # ---------------------------------------------------------------------------
+# Curve densification — convert Bezier/arc to polylines for polar transform
+# ---------------------------------------------------------------------------
+
+def _cubic_bezier_points(p0, p1, p2, p3, n=16):
+    """Evaluate cubic Bezier at n+1 evenly spaced t values."""
+    pts = []
+    for i in range(n + 1):
+        t = i / n
+        mt = 1.0 - t
+        mt2 = mt * mt
+        mt3 = mt2 * mt
+        t2 = t * t
+        t3 = t2 * t
+        x = round(mt3 * p0[0] + 3 * mt2 * t * p1[0] + 3 * mt * t2 * p2[0] + t3 * p3[0])
+        y = round(mt3 * p0[1] + 3 * mt2 * t * p1[1] + 3 * mt * t2 * p2[1] + t3 * p3[1])
+        pts.append((x, y))
+    return pts
+
+
+def _quad_bezier_points(p0, p1, p2, n=16):
+    """Evaluate quadratic Bezier at n+1 evenly spaced t values."""
+    pts = []
+    for i in range(n + 1):
+        t = i / n
+        mt = 1.0 - t
+        x = round(mt * mt * p0[0] + 2 * mt * t * p1[0] + t * t * p2[0])
+        y = round(mt * mt * p0[1] + 2 * mt * t * p1[1] + t * t * p2[1])
+        pts.append((x, y))
+    return pts
+
+
+def _arc_to_points(curr_x, curr_y, wR, hR, stAng_60k, swAng_60k, n=16):
+    """Convert OOXML arcTo to polyline points.
+
+    OOXML arcTo angles are in 60000ths of a degree.
+    The current point sits at stAng on the ellipse.
+    """
+    stAng_rad = stAng_60k * math.pi / (180.0 * 60000.0)
+    swAng_rad = swAng_60k * math.pi / (180.0 * 60000.0)
+
+    # Ellipse center derived from current point at stAng
+    cx = curr_x - wR * math.cos(stAng_rad)
+    cy = curr_y - hR * math.sin(stAng_rad)
+
+    pts = []
+    for i in range(n + 1):
+        t = i / n
+        angle = stAng_rad + t * swAng_rad
+        x = round(cx + wR * math.cos(angle))
+        y = round(cy + hR * math.sin(angle))
+        pts.append((x, y))
+    return pts
+
+
+def _densify_curves(path_el, segments=16):
+    """Replace all Bezier and arc commands in a path with lnTo sequences.
+
+    This is a pre-processing step for the polar vertex transform.  Polar
+    remapping moves individual points through (r, theta) space — this is
+    correct for line endpoints but distorts Bezier/arc control points because
+    the curve shape depends on the *relationship* between points, not just
+    their positions.  Densifying to polylines eliminates curve distortion
+    entirely and works for ALL custGeom shapes (arrows, petals, donuts, rings,
+    wedges) without any shape-specific logic.
+    """
+    A = NS['a']
+
+    # Quick check — skip if no curves present
+    has_curves = False
+    for child in path_el:
+        tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+        if tag in ('cubicBezTo', 'quadBezTo', 'arcTo'):
+            has_curves = True
+            break
+    if not has_curves:
+        return
+
+    # ── Pass 1: read all commands, densifying curves ──
+    new_commands = []  # list of (tag_name, [(x,y), ...])
+    last_x, last_y = 0, 0
+
+    for child in path_el:
+        tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+
+        if tag == 'moveTo':
+            pt = child.find('{%s}pt' % A)
+            x, y = int(pt.get('x', '0')), int(pt.get('y', '0'))
+            new_commands.append(('moveTo', [(x, y)]))
+            last_x, last_y = x, y
+
+        elif tag == 'lnTo':
+            pt = child.find('{%s}pt' % A)
+            x, y = int(pt.get('x', '0')), int(pt.get('y', '0'))
+            new_commands.append(('lnTo', [(x, y)]))
+            last_x, last_y = x, y
+
+        elif tag == 'cubicBezTo':
+            pts = [(int(p.get('x', '0')), int(p.get('y', '0')))
+                   for p in child.findall('{%s}pt' % A)]
+            if len(pts) == 3:
+                line_pts = _cubic_bezier_points(
+                    (last_x, last_y), pts[0], pts[1], pts[2], segments)
+                for lp in line_pts[1:]:  # skip p0 (= current point)
+                    new_commands.append(('lnTo', [lp]))
+                last_x, last_y = pts[2]
+            else:
+                # Malformed — keep as-is (fallback)
+                new_commands.append(('cubicBezTo', pts))
+                if pts:
+                    last_x, last_y = pts[-1]
+
+        elif tag == 'quadBezTo':
+            pts = [(int(p.get('x', '0')), int(p.get('y', '0')))
+                   for p in child.findall('{%s}pt' % A)]
+            if len(pts) == 2:
+                line_pts = _quad_bezier_points(
+                    (last_x, last_y), pts[0], pts[1], segments)
+                for lp in line_pts[1:]:
+                    new_commands.append(('lnTo', [lp]))
+                last_x, last_y = pts[1]
+            else:
+                new_commands.append(('quadBezTo', pts))
+                if pts:
+                    last_x, last_y = pts[-1]
+
+        elif tag == 'arcTo':
+            wR = int(child.get('wR', '0'))
+            hR = int(child.get('hR', '0'))
+            stAng = int(child.get('stAng', '0'))
+            swAng = int(child.get('swAng', '0'))
+            line_pts = _arc_to_points(
+                last_x, last_y, wR, hR, stAng, swAng, segments)
+            for lp in line_pts[1:]:
+                new_commands.append(('lnTo', [lp]))
+            if line_pts:
+                last_x, last_y = line_pts[-1]
+
+        elif tag == 'close':
+            new_commands.append(('close', []))
+        # else: ignore non-path children (e.g. avLst)
+
+    # ── Pass 2: rebuild XML children ──
+    # Remove existing path drawing commands
+    to_remove = []
+    for child in path_el:
+        tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+        if tag in ('moveTo', 'lnTo', 'cubicBezTo', 'quadBezTo', 'arcTo', 'close'):
+            to_remove.append(child)
+    for child in to_remove:
+        path_el.remove(child)
+
+    # Write densified commands
+    for cmd, pts in new_commands:
+        if cmd == 'moveTo':
+            el = etree.SubElement(path_el, '{%s}moveTo' % A)
+            pt_el = etree.SubElement(el, '{%s}pt' % A)
+            pt_el.set('x', str(pts[0][0]))
+            pt_el.set('y', str(pts[0][1]))
+        elif cmd == 'lnTo':
+            el = etree.SubElement(path_el, '{%s}lnTo' % A)
+            pt_el = etree.SubElement(el, '{%s}pt' % A)
+            pt_el.set('x', str(pts[0][0]))
+            pt_el.set('y', str(pts[0][1]))
+        elif cmd == 'close':
+            etree.SubElement(path_el, '{%s}close' % A)
+
+
+# ---------------------------------------------------------------------------
 # Scaling: generate N sectors from source layout
 # ---------------------------------------------------------------------------
 
@@ -497,6 +665,12 @@ def _transform_path_radial(
     per_path = []
 
     for path_el in paths:
+        # Densify curves BEFORE extracting points.  This converts Bezier
+        # and arc commands to polylines so the polar transform operates on
+        # individual line segments — eliminating curve distortion for ALL
+        # radial shapes (arrows, petals, donuts, rings, wedges).
+        _densify_curves(path_el)
+
         path_w = int(path_el.get('w', str(xfrm_cx))) or xfrm_cx
         path_h = int(path_el.get('h', str(xfrm_cy))) or xfrm_cy
 
@@ -556,19 +730,27 @@ def _transform_path_radial(
 
     # --- Convert slide points back to local path coords and write back -------
     for path_el, slide_commands, _old_pw, _old_ph in per_path:
+        # Preserve the original ratio between path dimensions and shape extent.
+        # OOXML maps path coords (w/h space) → display (cx/cy space).  If the
+        # original path used w=92% of cx, the new path must keep that ratio.
+        ratio_w = _old_pw / xfrm_cx if xfrm_cx else 1.0
+        ratio_h = _old_ph / xfrm_cy if xfrm_cy else 1.0
+        new_path_w = max(1, round(new_cx * ratio_w))
+        new_path_h = max(1, round(new_cy * ratio_h))
+
         local_commands = []
         for cmd, slide_pts in slide_commands:
             local_pts = []
             for sx_new, sy_new in slide_pts:
-                # Slide coords -> new local path coords
-                lx = round(((sx_new - bbox_x) / new_cx) * new_cx) if new_cx else 0
-                ly = round(((sy_new - bbox_y) / new_cy) * new_cy) if new_cy else 0
+                # Slide coords -> new local path coords (in path w/h space)
+                lx = round(((sx_new - bbox_x) / new_cx) * new_path_w) if new_cx else 0
+                ly = round(((sy_new - bbox_y) / new_cy) * new_path_h) if new_cy else 0
                 local_pts.append((lx, ly))
             local_commands.append((cmd, local_pts))
 
-        # Update path w/h attributes
-        path_el.set('w', str(new_cx))
-        path_el.set('h', str(new_cy))
+        # Update path w/h attributes (preserving original ratio)
+        path_el.set('w', str(new_path_w))
+        path_el.set('h', str(new_path_h))
 
         # Write new coordinates
         _write_path_points(path_el, local_commands)

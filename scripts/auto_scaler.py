@@ -35,7 +35,8 @@ from repeat_family_detector import (
     detect_families, compute_family_target_count, scale_companion_family,
     extract_stage_positions
 )
-from radial_engine import find_radial_infographic, generate_radial
+# radial_engine is retained for detection/analysis but no longer used in generation.
+# Generation is fully handled by the governance-tactical path in layout_descriptor.
 
 # OOXML namespaces
 NS = {
@@ -608,35 +609,6 @@ class AutoScaler:
             print(f"\n  Stage positions: {len(source_stage_pos)} source -> "
                   f"{len(target_stage_pos)} target")
 
-        # --- Radial infographic detection and generation ---
-        # Circular infographics use custom Bezier freeform geometry arranged
-        # in a ring. Detect BEFORE companion families so radial elements can
-        # be excluded from companion processing.
-        radial_result = None
-        if desc.axis not in ('vertical', 'horizontal'):
-            radial_result = find_radial_infographic(sp_tree, verbose=self.verbose)
-        elif self.verbose:
-            print(f"\n  Skipping radial detection: descriptor axis={desc.axis}")
-        radial_container = None
-        radial_source_els = []
-        radial_generated_els = []
-
-        if radial_result is not None:
-            radial_layout, radial_container = radial_result
-            pattern_label = getattr(radial_layout, 'pattern', 'B')
-            if self.verbose:
-                print(f"\n  Radial infographic detected: {radial_layout.n_sectors} sectors, "
-                      f"pattern {pattern_label}, "
-                      f"{'in group' if radial_layout.is_group else 'top-level'}")
-            radial_source_els = [s.element for s in radial_layout.shapes]
-            # For Pattern A, also include step groups as source elements
-            if pattern_label == 'A':
-                radial_source_els.extend(radial_layout.step_groups)
-            # Generate transformed radial shapes for target count
-            radial_generated_els = generate_radial(
-                radial_layout, target_count, verbose=self.verbose
-            )
-
         # --- Multi-family detection and scaling ---
         # Detect all repeat families (companions to the primary family).
         # Pass the layout descriptor's unit count as override_n so the
@@ -675,24 +647,6 @@ class AutoScaler:
                               f"overlaps primary structure")
                     continue
 
-                # Skip families whose elements are part of the radial infographic
-                # (these are handled by the radial engine, not companion scaling).
-                # Check both the individual freeform shapes AND the container group.
-                overlaps_radial = False
-                if radial_source_els or radial_container is not None:
-                    for el in fam.elements:
-                        if any(el is rad for rad in radial_source_els):
-                            overlaps_radial = True
-                            break
-                        if radial_container is not None and el is radial_container:
-                            overlaps_radial = True
-                            break
-                if overlaps_radial:
-                    if self.verbose:
-                        print(f"  Skipping family {fam.family_id} "
-                              f"({fam.signature.tag} x{fam.count}): "
-                              f"part of radial infographic")
-                    continue
 
                 fam_target = compute_family_target_count(fam, target_count)
                 if self.verbose:
@@ -814,56 +768,6 @@ class AutoScaler:
                 ext_el.set('cx', str(new_ext_cx))
                 ext_el.set('cy', str(new_ext_cy))
 
-        # Helper: check if element is part of the radial infographic
-        radial_inserted = False
-
-        def _check_radial(el):
-            """If el is a radial element, insert generated radial shapes. Returns True if handled."""
-            nonlocal radial_inserted
-            if radial_container is None:
-                return False
-
-            if radial_layout.is_group and el is radial_container:
-                if not radial_inserted:
-                    radial_inserted = True
-                    if radial_generated_els:
-                        # Pattern A: generated elements are step grpSp — wrap in container
-                        # Pattern B: generated elements are sp — wrap in container
-                        is_pattern_a = getattr(radial_layout, 'pattern', 'B') == 'A'
-
-                        # Build a new group with the same wrapper as the original
-                        new_grp = deepcopy(radial_container)
-                        # Remove content children (sp AND grpSp) but keep nvGrpSpPr/grpSpPr
-                        to_remove = [c for c in new_grp
-                                     if (c.tag.split('}')[-1] if '}' in c.tag else c.tag)
-                                     in ('sp', 'grpSp', 'pic', 'cxnSp')]
-                        for c in to_remove:
-                            new_grp.remove(c)
-                        # Add the generated shapes/groups
-                        for gen_el in radial_generated_els:
-                            new_grp.append(gen_el)
-                        # Recompute group bounds to encompass all children
-                        _recompute_group_bounds(new_grp)
-                        out_sp_tree.append(new_grp)
-                    else:
-                        out_sp_tree.append(deepcopy(radial_container))
-                return True
-
-            if not radial_layout.is_group:
-                # Top-level radial shapes
-                if any(el is src for src in radial_source_els):
-                    if not radial_inserted:
-                        radial_inserted = True
-                        if radial_generated_els:
-                            for gen_el in radial_generated_els:
-                                out_sp_tree.append(gen_el)
-                        else:
-                            for src in radial_source_els:
-                                out_sp_tree.append(deepcopy(src))
-                    return True
-
-            return False
-
         if is_virtual:
             # Virtual wrapper: extract generated units and insert them
             # directly into sp_tree, replacing the original stage groups.
@@ -877,10 +781,6 @@ class AutoScaler:
             for top_el in sp_tree:
                 tag = top_el.tag.split('}')[-1] if '}' in top_el.tag else top_el.tag
                 if tag in ('nvGrpSpPr', 'grpSpPr'):
-                    continue
-
-                # Check if this is a radial infographic element
-                if _check_radial(top_el):
                     continue
 
                 # Check if this is a companion family element
@@ -911,10 +811,6 @@ class AutoScaler:
             for top_el in sp_tree:
                 tag = top_el.tag.split('}')[-1] if '}' in top_el.tag else top_el.tag
                 if tag in ('nvGrpSpPr', 'grpSpPr'):
-                    continue
-
-                # Check if this is a radial infographic element
-                if _check_radial(top_el):
                     continue
 
                 # Check if this is a companion family element

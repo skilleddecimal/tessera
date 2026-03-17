@@ -887,6 +887,1011 @@ GENOME = [
         ("unknown_namespace_fragments", "List[Dict]", "R", "XML fragments from unrecognized namespaces: [{ns, parent_xpath, xml}]", "Not in DB", "Phase 8"),
         ("unsupported_element_blobs", "List[Dict]", "R", "Unsupported element XML keyed by parent: [{parent_id, element_tag, xml}]", "Not in DB", "Phase 8"),
     ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 37. INFOGRAPHIC TYPE-SPECIFIC GEOMETRY — BASELINE (ALL TYPES)
+    # ══════════════════════════════════════════════════════════════════════════
+    ("37. TYPE-SPECIFIC: BASELINE (ALL TYPES)", [
+        # ── Global frame ──
+        ("infographic_type", "str", "A/U", "Detected or user-specified infographic type (funnel, chevron, pyramid, radial, etc.)", "slide_analyzer", "Phase 10"),
+        ("infographic_subtype", "str", "A/U", "More specific variant (classic_funnel, inverted_funnel, 3d_funnel, etc.)", "Not in DB", "Phase 10"),
+        ("slide_coordinate_system", "str", "A", "Coordinate system: EMU origin top-left, Y-down, X-right", "Implicit", "Phase 10"),
+        ("z_order_sequence", "List[int]", "A", "XML append order of all shapes (determines rendering layer)", "Not in DB", "Phase 10"),
+        # ── Object frame (per shape) ──
+        ("object_bbox", "Dict", "A", "Bounding box: {x, y, cx, cy} in EMU — position and size of every object", "shape_elements", "Phase 5"),
+        ("object_center", "Dict", "A", "Center point: {x, y} computed from bbox — used for alignment and symmetry checks", "Not in DB", "Phase 10"),
+        ("object_rotation", "float", "A", "Rotation in degrees from xfrm rot attribute (60000ths of a degree in OOXML)", "UnitInfo.rot + raw_positions", "Done"),
+        ("object_flip_h", "bool", "A", "Horizontal flip flag from xfrm", "UnitInfo.flipH + raw_positions", "Done"),
+        ("object_flip_v", "bool", "A", "Vertical flip flag from xfrm", "UnitInfo.flipV + raw_positions", "Done"),
+        ("local_coordinate_system", "Dict", "R", "Group-local transform: {chOff_x, chOff_y, chExt_cx, chExt_cy} — child space mapping", "shape_elements", "Phase 5"),
+        ("group_parent_id", "str", "A", "ID of containing group shape (or None for top-level shapes)", "shape_elements", "Phase 2"),
+        ("group_local_transform", "Dict", "R", "Transform relative to parent group: off/ext within parent's child space", "shape_elements", "Phase 5"),
+        ("clipping_mask_bbox", "Dict", "R", "Clipping rectangle if shape is clipped by parent group or mask", "Not in DB", "Phase 10"),
+        # ── Geometry source ──
+        ("geometry_source", "str", "A", "preset (prstGeom) or custom (custGeom) — determines how shape outline is defined", "Not in DB", "Phase 10"),
+        ("preset_shape_type", "str", "A", "prstGeom preset name: rect, roundRect, ellipse, chevron, funnel, etc.", "shape_elements", "Phase 5"),
+        ("custom_path_data", "str", "R", "Full custGeom path commands as serialized string — the actual shape outline", "Not in DB", "Phase 10"),
+        # ── Path model ──
+        ("path_commands", "List[Dict]", "R", "Ordered path segments: [{type: moveTo/lineTo/arcTo/cubicBezTo, coords: [...]}]", "Not in DB", "Phase 10"),
+        ("path_close_state", "bool", "A", "Whether path is closed (filled shape) or open (line/connector)", "Not in DB", "Phase 10"),
+        ("path_fill_rule", "str", "A", "Fill rule: norm (non-zero winding) or none", "Not in DB", "Phase 10"),
+        ("path_segment_count", "int", "A", "Number of discrete path segments — complexity indicator", "Not in DB", "Phase 10"),
+        # ── Adjustment model ──
+        ("adjust_handles", "List[Dict]", "A", "All adjustment handle values: [{name: adj1, value: 50000, ...}] — parametric shape control", "Not in DB", "Phase 10"),
+        ("adjust_guide_formulas", "List[str]", "R", "Guide formulas from custGeom avLst/gdLst — mathematical relationships between handles", "Not in DB", "Phase 10"),
+        ("inscribed_text_rect", "Dict", "A", "Text-safe rectangle inside shape: {l, t, r, b} in shape-local coordinates", "Not in DB", "Phase 10"),
+        ("connection_sites", "List[Dict]", "A", "Connector attachment points: [{x, y, angle}] on shape perimeter", "Not in DB", "Phase 10"),
+        # ── Topology ──
+        ("child_ordering", "List[int]", "A", "Order of children within group (affects rendering and z-layer)", "shape_elements", "Phase 5"),
+        ("overlap_order", "List[int]", "A", "Visual overlap precedence: which shapes render in front of which", "Not in DB", "Phase 10"),
+        ("containment_parent", "str", "A", "Logical containment: which shape visually contains this one (may differ from XML parent)", "Not in DB", "Phase 10"),
+        ("anchor_points", "List[Dict]", "A", "Named anchor positions on shape for attaching other elements: [{name, x, y}]", "Not in DB", "Phase 10"),
+        ("attachment_points", "List[Dict]", "A", "Points where this shape attaches to other shapes: [{target_id, local_x, local_y}]", "Not in DB", "Phase 10"),
+        # ── Symmetry ──
+        ("symmetry_vertical", "bool", "A", "Whether shape/layout has vertical axis symmetry", "Not in DB", "Phase 10"),
+        ("symmetry_horizontal", "bool", "A", "Whether shape/layout has horizontal axis symmetry", "Not in DB", "Phase 10"),
+        ("symmetry_radial", "bool", "A", "Whether shape/layout has radial symmetry (rotational invariance)", "Not in DB", "Phase 10"),
+        ("symmetry_axis_location", "Dict", "A", "Position of symmetry axis: {x, y, angle} — center line for mirror operations", "Not in DB", "Phase 10"),
+        # ── Normalized ratios ──
+        ("ratio_to_parent", "Dict", "A", "Shape dimensions as ratio of parent: {x_ratio, y_ratio, cx_ratio, cy_ratio}", "Not in DB", "Phase 10"),
+        ("ratio_to_slide", "Dict", "A", "Shape dimensions as ratio of slide: {x_ratio, y_ratio, cx_ratio, cy_ratio}", "Not in DB", "Phase 10"),
+        # ── Visual taper (opaque/non-identity transforms) ──
+        ("structural_core_visual_ratios", "List[float]", "A", "Per-stage visual width of structural core shape as ratio of max — the actual taper curve the eye sees", "Not in DB", "Phase 10"),
+        ("structural_core_fractions", "List[float]", "A", "Per-stage structural core ext / parent chExt — fraction of child space occupied by core shape", "Not in DB", "Phase 10"),
+        # ── Governance-Tactical Generation (Shape-First Phase C) ──
+        ("governance_envelope", "Dict", "A", "Bounding region {x,y,cx,cy} in EMU — all stages must fit within this envelope", "canonical_geometry.envelope", "Phase C"),
+        ("governance_taper_angle_left", "float", "A", "Left wall angle in degrees — width at Y = top_width - y_offset * tan(angle)", "type_specific.funnel_left_wall_angle", "Phase C"),
+        ("governance_taper_angle_right", "float", "A", "Right wall angle in degrees — may differ from left for asymmetric tapers", "type_specific.funnel_right_wall_angle", "Phase C"),
+        ("governance_outer_radius", "float", "A", "Outer radius for radial layouts in EMU — stages distributed at this radius from center", "type_specific.cycle_outer_radius", "Phase C"),
+        ("governance_inner_radius", "float", "A", "Inner radius for radial layouts — defines ring width for donut/ring types", "type_specific.cycle_inner_radius", "Phase C"),
+        ("governance_angular_gap", "float", "A", "Gap angle between radial segments in degrees", "type_specific.cycle_gap_angle", "Phase C"),
+        ("governance_flow_direction", "str", "A", "Flow direction: clockwise, counterclockwise, left-to-right, top-to-bottom", "type_specific.cycle_flow_direction", "Phase C"),
+        ("governance_centering_rule", "str", "A", "Cross-axis alignment: center_x, center_y, center_both, none", "canonical_geometry.centering_rule", "Phase C"),
+        ("governance_spacing_mode", "str", "A", "Inter-stage spacing: overlap, uniform, proportional", "canonical_geometry.spacing_mode", "Phase C"),
+        ("governance_overlap_ratio", "float", "A", "Overlap as fraction of stage size along progress axis", "canonical_geometry.overlap_ratio", "Phase C"),
+        ("governance_rotation_rule", "str", "A", "How rotation varies per stage: tangential (follows angle), constant, alternating, incremental, none", "_detect_rotation_rule()", "Done"),
+        ("governance_rotation_offset", "float", "A", "Base rotation offset in degrees (for tangential: rot = angle + offset)", "_detect_rotation_rule()", "Done"),
+        ("governance_dual_orientation", "bool", "A", "Whether stages use two orientations (portrait at L/R, landscape at T/B in radial layouts)", "_compute_radial_targets()", "Done"),
+        ("governance_portrait_card_size", "Dict", "A", "Portrait card dimensions {cx, cy} for dual-orientation radial layouts", "_compute_radial_targets()", "Done"),
+        ("governance_landscape_card_size", "Dict", "A", "Landscape card dimensions {cx, cy} for dual-orientation radial layouts", "_compute_radial_targets()", "Done"),
+        ("governance_companion_pattern", "str", "A", "Companion placement rule: alternating_lr, all_right, stacked, radial_outward", "desc.cross_axis_positions", "Phase E"),
+        ("governance_decorative_anchoring", "str", "A", "How decoratives relate to stages: between, around, overlay", "Not in DB", "Phase E"),
+        # ── Connector geometry (between stages) ──
+        ("connector_endpoints", "List[Dict]", "A", "Connector line start/end positions as stage-relative ratios: [{from_stage, to_stage, from_anchor, to_anchor}]", "Not in DB", "Phase 11"),
+        ("connector_line_type", "str", "A", "Connector routing: straight, elbow, curved", "Not in DB", "Phase 11"),
+        ("connector_progression_rule", "str", "A", "How connectors scale with stage count: chain (1→2→3), hub (all from center), ring (circular)", "Not in DB", "Phase 11"),
+        # ── Fill/color progression ──
+        ("fill_progression_type", "str", "A", "How fill changes per stage: fixed, darkening, lightening, hue_shift, custom", "Not in DB", "Phase 11"),
+        ("fill_color_sequence", "List[str]", "A", "Per-stage fill colors as hex values", "Not in DB", "Phase 11"),
+        ("fill_darkening_ratio", "float", "A", "Per-stage color darkening ratio (e.g., 0.85 = 15% darker each stage)", "Not in DB", "Phase 11"),
+        # ── Text progression ──
+        ("text_size_sequence", "List[float]", "A", "Per-stage font sizes in points — captures lid vs body differences", "Not in DB", "Phase 11"),
+        ("text_weight_sequence", "List[str]", "A", "Per-stage font weight: bold, regular, light", "Not in DB", "Phase 11"),
+        # ── Effects progression ──
+        ("shadow_properties", "Dict", "A", "Shadow settings: {offset_x, offset_y, blur, color, opacity}", "Not in DB", "Phase 11"),
+        ("shadow_progression", "str", "A", "How shadow varies per stage: fixed, intensifying, none", "Not in DB", "Phase 11"),
+        # ── Shape constraints ──
+        ("aspect_ratio_locked", "bool", "A", "Whether shape has noChangeAspect lock — prevents distortion during resize", "Not in DB", "Phase 11"),
+        ("adj_parameter_sequence", "List[List]", "A", "Per-stage adjustment handle values — captures progressive chevron depth etc.", "Not in DB", "Phase 11"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 38. TYPE-SPECIFIC: LIST / STACKED CARDS / VERTICAL BLOCKS
+    # ══════════════════════════════════════════════════════════════════════════
+    ("38. TYPE-SPECIFIC: LIST / STACKED CARDS", [
+        ("list_block_count", "int", "A", "Number of stacked blocks/cards in the list", "Not in DB", "Phase 10"),
+        ("list_per_block_bbox", "List[Dict]", "A", "Bounding box per block: [{x, y, cx, cy}]", "Not in DB", "Phase 10"),
+        ("list_inter_block_spacing", "List[float]", "A", "Gap between consecutive blocks in EMU", "Not in DB", "Phase 10"),
+        ("list_height_uniformity", "str", "A", "uniform or variable — whether all blocks have equal height", "Not in DB", "Phase 10"),
+        ("list_corner_radii", "List[float]", "A", "Corner radius per block (0 = sharp corners)", "Not in DB", "Phase 10"),
+        ("list_card_padding", "Dict", "A", "Internal padding within each card: {left, top, right, bottom} in EMU", "Not in DB", "Phase 10"),
+        ("list_alignment_spine", "float", "A", "X-coordinate of the alignment spine (left edge, center, or custom)", "Not in DB", "Phase 10"),
+        ("list_divider_positions", "List[float]", "A", "Y-positions of divider lines between blocks", "Not in DB", "Phase 10"),
+        ("list_background_banding", "bool", "A", "Whether alternating background fills are used", "Not in DB", "Phase 10"),
+        ("list_alternating_offsets", "List[float]", "A", "Left-right alternating X-offsets per block (0 if none)", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 39. TYPE-SPECIFIC: HORIZONTAL PROCESS / SEQUENTIAL BOXES
+    # ══════════════════════════════════════════════════════════════════════════
+    ("39. TYPE-SPECIFIC: HORIZONTAL PROCESS", [
+        ("hproc_stage_count", "int", "A", "Number of sequential process stages", "Not in DB", "Phase 10"),
+        ("hproc_stage_order", "List[int]", "A", "Left-to-right ordering of stages", "Not in DB", "Phase 10"),
+        ("hproc_per_stage_bbox", "List[Dict]", "A", "Bounding box per stage: [{x, y, cx, cy}]", "Not in DB", "Phase 10"),
+        ("hproc_step_widths", "List[float]", "A", "Width of each step in EMU", "Not in DB", "Phase 10"),
+        ("hproc_step_heights", "List[float]", "A", "Height of each step in EMU", "Not in DB", "Phase 10"),
+        ("hproc_inter_step_gap", "List[float]", "A", "Gap between consecutive steps in EMU", "Not in DB", "Phase 10"),
+        ("hproc_separator_type", "str", "A", "Type of separator between steps: arrow, caret, line, gap, none", "Not in DB", "Phase 10"),
+        ("hproc_baseline_y", "float", "A", "Central baseline Y-coordinate for vertical alignment", "Not in DB", "Phase 10"),
+        ("hproc_progression_direction", "str", "A", "left_to_right or right_to_left", "Not in DB", "Phase 10"),
+        ("hproc_connector_anchors", "List[Dict]", "A", "Connector attachment points between steps: [{from_step, to_step, x, y}]", "Not in DB", "Phase 10"),
+        ("hproc_proportions_type", "str", "A", "repeated (equal widths) or variable (different widths per step)", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 40. TYPE-SPECIFIC: CHEVRON PROCESS
+    # ══════════════════════════════════════════════════════════════════════════
+    ("40. TYPE-SPECIFIC: CHEVRON PROCESS", [
+        ("chevron_count", "int", "A", "Number of chevron shapes in the process", "Not in DB", "Phase 10"),
+        ("chevron_head_angle", "float", "A", "Angle of the chevron point/head in degrees", "Not in DB", "Phase 10"),
+        ("chevron_tail_angle", "float", "A", "Angle of the chevron tail notch in degrees", "Not in DB", "Phase 10"),
+        ("chevron_notch_depth", "float", "A", "Depth of the tail notch in EMU", "Not in DB", "Phase 10"),
+        ("chevron_overlap", "float", "A", "Overlap amount between adjacent chevrons in EMU", "Not in DB", "Phase 10"),
+        ("chevron_shaft_length", "float", "A", "Length of the chevron body (excluding head) in EMU", "Not in DB", "Phase 10"),
+        ("chevron_edge_symmetry", "bool", "A", "Whether top and bottom edges are symmetric", "Not in DB", "Phase 10"),
+        ("chevron_seam_positions", "List[float]", "A", "X-positions where chevrons connect/overlap", "Not in DB", "Phase 10"),
+        ("chevron_label_safe_area", "List[Dict]", "A", "Text-safe rectangle inside each chevron: [{x, y, cx, cy}]", "Not in DB", "Phase 10"),
+        ("chevron_taper_consistency", "bool", "A", "Whether all chevrons have identical proportions or taper across stages", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 41. TYPE-SPECIFIC: ARROW PROCESS
+    # ══════════════════════════════════════════════════════════════════════════
+    ("41. TYPE-SPECIFIC: ARROW PROCESS", [
+        ("arrow_body_length", "float", "A", "Arrow body length in EMU", "Not in DB", "Phase 10"),
+        ("arrow_body_height", "float", "A", "Arrow body height in EMU", "Not in DB", "Phase 10"),
+        ("arrow_head_width", "float", "A", "Arrowhead width in EMU", "Not in DB", "Phase 10"),
+        ("arrow_head_length", "float", "A", "Arrowhead length in EMU", "Not in DB", "Phase 10"),
+        ("arrow_shaft_thickness", "float", "A", "Shaft thickness in EMU", "Not in DB", "Phase 10"),
+        ("arrow_notch_depth", "float", "A", "Tail notch depth in EMU", "Not in DB", "Phase 10"),
+        ("arrow_direction", "str", "A", "Arrow direction: right, left, up, down, bidirectional", "Not in DB", "Phase 10"),
+        ("arrow_multi_overlap", "float", "A", "Overlap between multi-arrow segments in EMU", "Not in DB", "Phase 10"),
+        ("arrow_segment_boundaries", "List[float]", "A", "Boundary positions for segmented/stacked arrows", "Not in DB", "Phase 10"),
+        ("arrow_head_style", "str", "A", "Arrowhead style: triangle, stealth, diamond, oval, open, none", "Not in DB", "Phase 10"),
+        ("arrow_centerline", "Dict", "A", "Centerline start/end: {x1, y1, x2, y2}", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 42. TYPE-SPECIFIC: RIBBON / FOLDED PROCESS / BANNER
+    # ══════════════════════════════════════════════════════════════════════════
+    ("42. TYPE-SPECIFIC: RIBBON / BANNER", [
+        ("ribbon_outline_path", "str", "R", "Main path outline of ribbon shape as serialized path commands", "Not in DB", "Phase 10"),
+        ("ribbon_fold_lines", "List[Dict]", "A", "Fold line positions and angles: [{x, y, angle}]", "Not in DB", "Phase 10"),
+        ("ribbon_fold_depth", "float", "A", "Depth of each fold in EMU", "Not in DB", "Phase 10"),
+        ("ribbon_thickness", "float", "A", "Visual thickness of the ribbon band in EMU", "Not in DB", "Phase 10"),
+        ("ribbon_front_back_faces", "List[Dict]", "R", "Polygon coordinates for front/back face regions", "Not in DB", "Phase 10"),
+        ("ribbon_shadow_offset", "Dict", "A", "Shadow offset used for depth cue: {dx, dy} in EMU", "Not in DB", "Phase 10"),
+        ("ribbon_tail_cut_angle", "float", "A", "Angle of the tail cut in degrees", "Not in DB", "Phase 10"),
+        ("ribbon_curl_radius", "float", "A", "Curl radius at ribbon ends in EMU", "Not in DB", "Phase 10"),
+        ("ribbon_overlap_order", "List[int]", "A", "Z-order stacking of overlapping ribbon segments", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 43. TYPE-SPECIFIC: TIMELINE (LINEAR)
+    # ══════════════════════════════════════════════════════════════════════════
+    ("43. TYPE-SPECIFIC: TIMELINE (LINEAR)", [
+        ("timeline_axis_start", "Dict", "A", "Main axis line start point: {x, y} in EMU", "Not in DB", "Phase 10"),
+        ("timeline_axis_end", "Dict", "A", "Main axis line end point: {x, y} in EMU", "Not in DB", "Phase 10"),
+        ("timeline_orientation", "str", "A", "horizontal or vertical axis orientation", "Not in DB", "Phase 10"),
+        ("timeline_scale_type", "str", "A", "even_spacing or proportional_time — how milestones are distributed", "Not in DB", "Phase 10"),
+        ("timeline_milestone_positions", "List[float]", "A", "Position of each milestone along the axis (0.0-1.0 normalized)", "Not in DB", "Phase 10"),
+        ("timeline_marker_shapes", "List[str]", "A", "Shape type at each milestone: circle, diamond, square, etc.", "Not in DB", "Phase 10"),
+        ("timeline_marker_sizes", "List[float]", "A", "Size of each milestone marker in EMU", "Not in DB", "Phase 10"),
+        ("timeline_callout_lengths", "List[float]", "A", "Leader line lengths from axis to callout boxes in EMU", "Not in DB", "Phase 10"),
+        ("timeline_placement_pattern", "str", "A", "above, below, or alternating — where labels appear relative to axis", "Not in DB", "Phase 10"),
+        ("timeline_label_offsets", "List[Dict]", "A", "Label box offset from milestone: [{dx, dy}] in EMU", "Not in DB", "Phase 10"),
+        ("timeline_tick_spacing", "float", "A", "Interval tick spacing along axis in EMU", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 44. TYPE-SPECIFIC: TIMELINE (CURVED / SERPENTINE)
+    # ══════════════════════════════════════════════════════════════════════════
+    ("44. TYPE-SPECIFIC: TIMELINE (CURVED)", [
+        ("curved_tl_spline_path", "str", "R", "Underlying spline/bezier path as serialized commands", "Not in DB", "Phase 10"),
+        ("curved_tl_arc_lengths", "List[float]", "A", "Arc length between consecutive milestones along the path", "Not in DB", "Phase 10"),
+        ("curved_tl_curvature", "List[float]", "A", "Curvature values at sampled points along the path", "Not in DB", "Phase 10"),
+        ("curved_tl_milestone_anchors", "List[Dict]", "A", "Milestone positions on path: [{t, x, y}] where t is path parameter", "Not in DB", "Phase 10"),
+        ("curved_tl_tangent_angles", "List[float]", "A", "Tangent angle at each milestone in degrees", "Not in DB", "Phase 10"),
+        ("curved_tl_label_alternation", "str", "A", "Label alternation pattern: above_below, left_right, none", "Not in DB", "Phase 10"),
+        ("curved_tl_turn_radii", "List[float]", "A", "Radius of each turn/bend in EMU", "Not in DB", "Phase 10"),
+        ("curved_tl_direction_reversals", "List[int]", "A", "Indices where path direction reverses (serpentine turns)", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 45. TYPE-SPECIFIC: ROADMAP / GANTT-STYLE
+    # ══════════════════════════════════════════════════════════════════════════
+    ("45. TYPE-SPECIFIC: ROADMAP / GANTT", [
+        ("gantt_lane_count", "int", "A", "Number of swimlanes/rows", "Not in DB", "Phase 10"),
+        ("gantt_lane_heights", "List[float]", "A", "Height of each lane in EMU", "Not in DB", "Phase 10"),
+        ("gantt_lane_y_positions", "List[float]", "A", "Y-position of each lane top edge", "Not in DB", "Phase 10"),
+        ("gantt_phase_boundaries", "List[Dict]", "A", "Phase band boundaries: [{x_start, x_end, label}]", "Not in DB", "Phase 10"),
+        ("gantt_bar_positions", "List[Dict]", "A", "Activity bars: [{lane, x_start, x_end, y, height}]", "Not in DB", "Phase 10"),
+        ("gantt_milestone_symbols", "List[Dict]", "A", "Milestone markers: [{lane, x, symbol_type}]", "Not in DB", "Phase 10"),
+        ("gantt_dependency_connectors", "List[Dict]", "A", "Dependency arrows: [{from_bar, to_bar, path_points}]", "Not in DB", "Phase 10"),
+        ("gantt_grid_spacing", "Dict", "A", "Time grid: {unit: month/quarter/week, spacing_emu, label_positions}", "Not in DB", "Phase 10"),
+        ("gantt_overlap_logic", "str", "A", "How overlapping activities display: stacked, overlapping, offset", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 46. TYPE-SPECIFIC: STEP / STAIRCASE / LADDER
+    # ══════════════════════════════════════════════════════════════════════════
+    ("46. TYPE-SPECIFIC: STEP / STAIRCASE", [
+        ("stair_step_count", "int", "A", "Number of steps in the staircase", "Not in DB", "Phase 10"),
+        ("stair_riser_height", "float", "A", "Vertical rise per step in EMU", "Not in DB", "Phase 10"),
+        ("stair_tread_width", "float", "A", "Horizontal depth per step in EMU", "Not in DB", "Phase 10"),
+        ("stair_slope_direction", "str", "A", "ascending_right, ascending_left, descending_right, descending_left", "Not in DB", "Phase 10"),
+        ("stair_cumulative_profile", "List[Dict]", "A", "Cumulative step positions: [{x, y}] defining the stair outline", "Not in DB", "Phase 10"),
+        ("stair_dimension_uniformity", "str", "A", "equal or variable — whether all steps are same size", "Not in DB", "Phase 10"),
+        ("stair_outline_path", "str", "R", "Complete stair outline path as serialized commands", "Not in DB", "Phase 10"),
+        ("stair_label_anchors", "List[Dict]", "A", "Label-safe area per step: [{x, y, cx, cy}]", "Not in DB", "Phase 10"),
+        ("stair_connector_positions", "List[Dict]", "A", "Handrail/connector line positions if present", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 47. TYPE-SPECIFIC: FUNNEL (CLASSIC TRAPEZOID STACK)
+    # ══════════════════════════════════════════════════════════════════════════
+    ("47. TYPE-SPECIFIC: FUNNEL", [
+        ("funnel_overall_height", "float", "A", "Total funnel height in EMU", "Not in DB", "Phase 10"),
+        ("funnel_top_width", "float", "A", "Width at the top (widest point) in EMU", "Not in DB", "Phase 10"),
+        ("funnel_bottom_width", "float", "A", "Width at the bottom (narrowest point) in EMU", "Not in DB", "Phase 10"),
+        ("funnel_center_spine_x", "float", "A", "X-coordinate of the funnel center spine", "Not in DB", "Phase 10"),
+        ("funnel_left_wall_angle", "float", "A", "Left wall angle from vertical in degrees — defines the taper silhouette", "Not in DB", "Phase 10"),
+        ("funnel_right_wall_angle", "float", "A", "Right wall angle from vertical in degrees", "Not in DB", "Phase 10"),
+        ("funnel_per_stage_top_width", "List[float]", "A", "Top width of each stage in EMU — captures the actual visual taper curve", "Not in DB", "Phase 10"),
+        ("funnel_per_stage_bottom_width", "List[float]", "A", "Bottom width of each stage in EMU", "Not in DB", "Phase 10"),
+        ("funnel_per_stage_height", "List[float]", "A", "Height of each stage in EMU", "Not in DB", "Phase 10"),
+        ("funnel_boundary_y_positions", "List[float]", "A", "Y-positions of stage boundaries (where one stage ends and next begins)", "Not in DB", "Phase 10"),
+        ("funnel_symmetry", "bool", "A", "Whether left and right walls are symmetric", "Not in DB", "Phase 10"),
+        ("funnel_neck_width", "float", "A", "Width of neck/outlet if present (narrow bottom) in EMU", "Not in DB", "Phase 10"),
+        ("funnel_cap_geometry", "Dict", "R", "Top cap shape geometry (rounded top, flat, etc.)", "Not in DB", "Phase 10"),
+        ("funnel_base_geometry", "Dict", "R", "Base shape geometry (flat, pointed, rounded)", "Not in DB", "Phase 10"),
+        ("funnel_wall_curvature", "str", "A", "straight or curved — whether walls follow linear or curved path", "Not in DB", "Phase 10"),
+        ("funnel_separator_style", "str", "A", "Style of lines between stages: solid, dashed, none, gap", "Not in DB", "Phase 10"),
+        ("funnel_3d_side_faces", "List[Dict]", "R", "3D side-face polygon coordinates if present", "Not in DB", "Phase 10"),
+        ("funnel_visual_taper_ratios", "List[float]", "A", "Actual visual width ratios of structural core per stage (not bbox) — the taper angle the eye sees", "Not in DB", "Phase 10"),
+        ("funnel_is_inverted", "bool", "A", "Whether funnel is inverted (narrow at top, wide at bottom)", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 48. TYPE-SPECIFIC: FRUSTUM / CONE / TAPERED CYLINDER
+    # ══════════════════════════════════════════════════════════════════════════
+    ("48. TYPE-SPECIFIC: FRUSTUM / CONE", [
+        ("frustum_top_width", "float", "A", "Top ellipse or edge width in EMU", "Not in DB", "Phase 10"),
+        ("frustum_bottom_width", "float", "A", "Bottom ellipse or edge width in EMU", "Not in DB", "Phase 10"),
+        ("frustum_taper_angle", "float", "A", "Taper angle from vertical in degrees", "Not in DB", "Phase 10"),
+        ("frustum_front_arc_depth", "float", "A", "Depth of front arc curve in EMU (3D illusion)", "Not in DB", "Phase 10"),
+        ("frustum_rear_arc_depth", "float", "A", "Depth of rear arc curve in EMU", "Not in DB", "Phase 10"),
+        ("frustum_horizon_line_y", "float", "A", "Y-position of visible horizon line", "Not in DB", "Phase 10"),
+        ("frustum_segment_curves", "List[Dict]", "R", "Curve coordinates for segment split lines between tiers", "Not in DB", "Phase 10"),
+        ("frustum_wall_curvature", "float", "A", "Wall curvature radius (0 = straight, >0 = convex/concave)", "Not in DB", "Phase 10"),
+        ("frustum_3d_faces", "List[Dict]", "R", "3D extrusion illusion face polygons", "Not in DB", "Phase 10"),
+        ("frustum_highlight_boundaries", "List[Dict]", "R", "Highlight and shadow boundary shapes for 3D effect", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 49. TYPE-SPECIFIC: PYRAMID (SEGMENTED)
+    # ══════════════════════════════════════════════════════════════════════════
+    ("49. TYPE-SPECIFIC: PYRAMID", [
+        ("pyramid_base_width", "float", "A", "Width at the base (widest point) in EMU", "Not in DB", "Phase 10"),
+        ("pyramid_apex_point", "Dict", "A", "Apex coordinates: {x, y} in EMU", "Not in DB", "Phase 10"),
+        ("pyramid_left_edge_angle", "float", "A", "Left edge angle from vertical in degrees", "Not in DB", "Phase 10"),
+        ("pyramid_right_edge_angle", "float", "A", "Right edge angle from vertical in degrees", "Not in DB", "Phase 10"),
+        ("pyramid_tier_count", "int", "A", "Number of horizontal tiers/segments", "Not in DB", "Phase 10"),
+        ("pyramid_tier_boundary_y", "List[float]", "A", "Y-positions of tier boundaries from apex to base", "Not in DB", "Phase 10"),
+        ("pyramid_tier_widths", "List[float]", "A", "Width at each tier boundary in EMU", "Not in DB", "Phase 10"),
+        ("pyramid_apex_centered", "bool", "A", "Whether apex is centered (symmetric) or offset", "Not in DB", "Phase 10"),
+        ("pyramid_symmetry", "bool", "A", "Whether left and right edges are symmetric", "Not in DB", "Phase 10"),
+        ("pyramid_separator_thickness", "float", "A", "Thickness of separator lines between tiers in EMU", "Not in DB", "Phase 10"),
+        ("pyramid_3d_side_faces", "List[Dict]", "R", "3D side-face polygon coordinates for 3D pyramids", "Not in DB", "Phase 10"),
+        ("pyramid_label_safe_regions", "List[Dict]", "A", "Text-safe area per tier: [{x, y, cx, cy}]", "Not in DB", "Phase 10"),
+        ("pyramid_is_inverted", "bool", "A", "Whether pyramid is inverted (apex at bottom)", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 50. TYPE-SPECIFIC: TRIANGLE / WEDGE / SUMMIT
+    # ══════════════════════════════════════════════════════════════════════════
+    ("50. TYPE-SPECIFIC: TRIANGLE / WEDGE", [
+        ("triangle_corners", "List[Dict]", "A", "Three corner coordinates: [{x, y}] in EMU", "Not in DB", "Phase 10"),
+        ("triangle_apex_angle", "float", "A", "Angle at the apex vertex in degrees", "Not in DB", "Phase 10"),
+        ("triangle_base_width", "float", "A", "Width of the base edge in EMU", "Not in DB", "Phase 10"),
+        ("triangle_internal_splits", "List[Dict]", "A", "Internal split lines: [{type: horizontal/radial, position}]", "Not in DB", "Phase 10"),
+        ("triangle_wedge_angles", "List[float]", "A", "Angle of each wedge segment in degrees", "Not in DB", "Phase 10"),
+        ("triangle_center_of_mass", "Dict", "A", "Centroid position: {x, y} in EMU", "Not in DB", "Phase 10"),
+        ("triangle_text_safe_area", "Dict", "A", "Largest inscribed text-safe rectangle: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 51. TYPE-SPECIFIC: HOURGLASS / BOW-TIE / DOUBLE FUNNEL
+    # ══════════════════════════════════════════════════════════════════════════
+    ("51. TYPE-SPECIFIC: HOURGLASS / BOW-TIE", [
+        ("hourglass_left_geometry", "Dict", "R", "Left cone/funnel geometry: {top_width, bottom_width, height, wall_angles}", "Not in DB", "Phase 10"),
+        ("hourglass_right_geometry", "Dict", "R", "Right cone/funnel geometry: {top_width, bottom_width, height, wall_angles}", "Not in DB", "Phase 10"),
+        ("hourglass_waist_position", "Dict", "A", "Waist/neck position: {x, y} in EMU", "Not in DB", "Phase 10"),
+        ("hourglass_waist_width", "float", "A", "Width at the waist/neck in EMU", "Not in DB", "Phase 10"),
+        ("hourglass_waist_symmetry", "bool", "A", "Whether the two halves are symmetric across the waist", "Not in DB", "Phase 10"),
+        ("hourglass_crossing_angle", "float", "A", "Angle at the neck crossing point in degrees", "Not in DB", "Phase 10"),
+        ("hourglass_per_side_stages", "List[Dict]", "A", "Stage segmentation on each side: [{side, stage_idx, top_w, bottom_w, height}]", "Not in DB", "Phase 10"),
+        ("hourglass_taper_symmetry", "str", "A", "mirrored or asymmetric — taper behavior across the two halves", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 52. TYPE-SPECIFIC: CYCLE (CIRCULAR ARROWS)
+    # ══════════════════════════════════════════════════════════════════════════
+    ("52. TYPE-SPECIFIC: CYCLE (CIRCULAR ARROWS)", [
+        ("cycle_outer_radius", "float", "A", "Outer radius of the cycle ring in EMU", "Not in DB", "Phase 10"),
+        ("cycle_inner_radius", "float", "A", "Inner radius of the cycle ring in EMU", "Not in DB", "Phase 10"),
+        ("cycle_ring_thickness", "float", "A", "Ring thickness (outer - inner) in EMU", "Not in DB", "Phase 10"),
+        ("cycle_start_angle", "float", "A", "Start angle of the first segment in degrees (0 = 3 o'clock)", "Not in DB", "Phase 10"),
+        ("cycle_segment_count", "int", "A", "Number of arc segments in the cycle", "Not in DB", "Phase 10"),
+        ("cycle_per_segment_sweep", "List[float]", "A", "Sweep angle per segment in degrees", "Not in DB", "Phase 10"),
+        ("cycle_gap_angle", "float", "A", "Gap angle between segments in degrees", "Not in DB", "Phase 10"),
+        ("cycle_arrowhead_geometry", "List[Dict]", "R", "Arrowhead shapes embedded in ring: [{segment, path, direction}]", "Not in DB", "Phase 10"),
+        ("cycle_flow_direction", "str", "A", "clockwise or counterclockwise", "Not in DB", "Phase 10"),
+        ("cycle_hub_size", "float", "A", "Central hub radius in EMU (0 if no hub)", "Not in DB", "Phase 10"),
+        ("cycle_label_anchor_angles", "List[float]", "A", "Angle at which each segment's label is anchored", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 53. TYPE-SPECIFIC: DONUT / RING / SEGMENTED RING
+    # ══════════════════════════════════════════════════════════════════════════
+    ("53. TYPE-SPECIFIC: DONUT / RING", [
+        ("donut_outer_radius", "float", "A", "Outer radius in EMU", "Not in DB", "Phase 10"),
+        ("donut_inner_radius", "float", "A", "Inner radius (hole size) in EMU", "Not in DB", "Phase 10"),
+        ("donut_ring_thickness", "float", "A", "Ring thickness in EMU", "Not in DB", "Phase 10"),
+        ("donut_segment_sweeps", "List[float]", "A", "Sweep angle per segment in degrees", "Not in DB", "Phase 10"),
+        ("donut_gap_spacing", "float", "A", "Gap between segments in degrees", "Not in DB", "Phase 10"),
+        ("donut_nested_ring_count", "int", "A", "Number of concentric rings (1 = single donut)", "Not in DB", "Phase 10"),
+        ("donut_concentric_alignment", "bool", "A", "Whether nested rings share the same center", "Not in DB", "Phase 10"),
+        ("donut_radial_dividers", "List[float]", "A", "Angles of radial divider lines in degrees", "Not in DB", "Phase 10"),
+        ("donut_label_leader_angles", "List[float]", "A", "Callout leader line angles for each segment", "Not in DB", "Phase 10"),
+        ("donut_center_hole_size", "float", "A", "Center hole diameter in EMU", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 54. TYPE-SPECIFIC: PIE / WEDGE / POLAR SEGMENTS
+    # ══════════════════════════════════════════════════════════════════════════
+    ("54. TYPE-SPECIFIC: PIE / WEDGE", [
+        ("pie_center", "Dict", "A", "Center point: {x, y} in EMU", "Not in DB", "Phase 10"),
+        ("pie_radius", "float", "A", "Radius of the pie in EMU", "Not in DB", "Phase 10"),
+        ("pie_per_wedge_angles", "List[Dict]", "A", "Start/end angle per wedge: [{start, end}] in degrees", "Not in DB", "Phase 10"),
+        ("pie_inner_radius", "float", "A", "Inner radius if partial donut (0 = full pie)", "Not in DB", "Phase 10"),
+        ("pie_wedge_ordering", "List[int]", "A", "Clockwise ordering of wedges", "Not in DB", "Phase 10"),
+        ("pie_explode_offsets", "List[float]", "A", "Explode distance per wedge in EMU (0 = not exploded)", "Not in DB", "Phase 10"),
+        ("pie_proportional_vs_equal", "str", "A", "percent_proportional or equal_sectors — sizing method", "Not in DB", "Phase 10"),
+        ("pie_label_radial_lines", "List[Dict]", "A", "Radial label leader lines: [{wedge, inner_r, outer_r, angle}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 55. TYPE-SPECIFIC: RADIAL HUB-AND-SPOKE
+    # ══════════════════════════════════════════════════════════════════════════
+    ("55. TYPE-SPECIFIC: RADIAL HUB-AND-SPOKE", [
+        ("radial_hub_center", "Dict", "A", "Hub center: {x, y} in EMU", "Not in DB", "Phase 10"),
+        ("radial_hub_radius", "float", "A", "Hub radius in EMU", "Not in DB", "Phase 10"),
+        ("radial_spoke_count", "int", "A", "Number of spokes radiating from hub", "Not in DB", "Phase 10"),
+        ("radial_spoke_angles", "List[float]", "A", "Angle of each spoke in degrees", "Not in DB", "Phase 10"),
+        ("radial_spoke_lengths", "List[float]", "A", "Length of each spoke in EMU", "Not in DB", "Phase 10"),
+        ("radial_spoke_thickness", "float", "A", "Spoke line thickness in EMU", "Not in DB", "Phase 10"),
+        ("radial_node_sizes", "List[float]", "A", "Size of node at each spoke endpoint in EMU", "Not in DB", "Phase 10"),
+        ("radial_angle_distribution", "str", "A", "equal_angle or custom_angle — how spokes are distributed", "Not in DB", "Phase 10"),
+        ("radial_ring_anchors", "List[float]", "A", "Radii of concentric ring anchors if present", "Not in DB", "Phase 10"),
+        ("radial_branch_depth", "List[int]", "A", "Hierarchy depth from each spoke (1 = no sub-branches)", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 56. TYPE-SPECIFIC: WHEEL / ORBIT / CONCENTRIC
+    # ══════════════════════════════════════════════════════════════════════════
+    ("56. TYPE-SPECIFIC: WHEEL / ORBIT", [
+        ("orbit_ring_count", "int", "A", "Number of concentric orbital rings", "Not in DB", "Phase 10"),
+        ("orbit_ring_radii", "List[float]", "A", "Radius of each orbital ring in EMU", "Not in DB", "Phase 10"),
+        ("orbit_node_angular_positions", "List[List[float]]", "A", "Angular positions of nodes per ring: [[angles_ring_0], [angles_ring_1], ...]", "Not in DB", "Phase 10"),
+        ("orbit_node_ring_attachment", "List[Dict]", "A", "Which ring each node sits on: [{node_id, ring_idx, angle}]", "Not in DB", "Phase 10"),
+        ("orbit_center_to_node_connectors", "List[Dict]", "A", "Connector paths from center to nodes: [{node_id, path}]", "Not in DB", "Phase 10"),
+        ("orbit_satellite_spacing", "str", "A", "equal_angle, packed, or custom — how satellites are distributed per ring", "Not in DB", "Phase 10"),
+        ("orbit_collision_offsets", "List[Dict]", "A", "Collision-avoidance offsets for overlapping nodes: [{node_id, dx, dy}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 57. TYPE-SPECIFIC: TARGET / BULLSEYE
+    # ══════════════════════════════════════════════════════════════════════════
+    ("57. TYPE-SPECIFIC: TARGET / BULLSEYE", [
+        ("target_ring_count", "int", "A", "Number of concentric rings", "Not in DB", "Phase 10"),
+        ("target_ring_radii", "List[float]", "A", "Radius of each ring in EMU (inner to outer)", "Not in DB", "Phase 10"),
+        ("target_center", "Dict", "A", "Center point: {x, y} in EMU", "Not in DB", "Phase 10"),
+        ("target_ring_thickness_uniformity", "str", "A", "equal or variable — whether rings have same thickness", "Not in DB", "Phase 10"),
+        ("target_quadrant_overlays", "List[Dict]", "A", "Quadrant overlay lines/fills if present", "Not in DB", "Phase 10"),
+        ("target_callout_anchors", "List[Dict]", "A", "Callout leader anchors per ring: [{ring_idx, angle, length}]", "Not in DB", "Phase 10"),
+        ("target_marker_positions", "List[Dict]", "A", "Marker/pin positions: [{ring_idx, angle, offset}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 58. TYPE-SPECIFIC: VENN / EULER OVERLAP
+    # ══════════════════════════════════════════════════════════════════════════
+    ("58. TYPE-SPECIFIC: VENN / EULER", [
+        ("venn_circle_centers", "List[Dict]", "A", "Center of each circle/ellipse: [{x, y}] in EMU", "Not in DB", "Phase 10"),
+        ("venn_radii_x", "List[float]", "A", "X-radius of each circle/ellipse in EMU", "Not in DB", "Phase 10"),
+        ("venn_radii_y", "List[float]", "A", "Y-radius of each circle/ellipse in EMU", "Not in DB", "Phase 10"),
+        ("venn_rotation", "List[float]", "A", "Rotation per ellipse in degrees", "Not in DB", "Phase 10"),
+        ("venn_overlap_regions", "List[Dict]", "R", "Overlap area geometry: [{circles_involved, area_path}]", "Not in DB", "Phase 10"),
+        ("venn_region_adjacency", "List[Dict]", "A", "Region adjacency graph: [{region_a, region_b, shared_boundary}]", "Not in DB", "Phase 10"),
+        ("venn_label_anchors", "List[Dict]", "A", "Label anchor for each unique overlap region: [{region_id, x, y}]", "Not in DB", "Phase 10"),
+        ("venn_intersection_contours", "List[str]", "R", "Exact intersection contour paths for non-circular shapes", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 59. TYPE-SPECIFIC: PETAL / FLOWER / ROSETTE
+    # ══════════════════════════════════════════════════════════════════════════
+    ("59. TYPE-SPECIFIC: PETAL / FLOWER", [
+        ("petal_hub_size", "float", "A", "Center hub radius in EMU", "Not in DB", "Phase 10"),
+        ("petal_count", "int", "A", "Number of petals", "Not in DB", "Phase 10"),
+        ("petal_angle_spacing", "float", "A", "Angular spacing between petals in degrees", "Not in DB", "Phase 10"),
+        ("petal_width", "float", "A", "Width of each petal in EMU", "Not in DB", "Phase 10"),
+        ("petal_height", "float", "A", "Height/length of each petal in EMU", "Not in DB", "Phase 10"),
+        ("petal_rotation_per", "float", "A", "Rotation applied to each successive petal in degrees", "Not in DB", "Phase 10"),
+        ("petal_overlap", "float", "A", "Overlap between adjacent petals in EMU", "Not in DB", "Phase 10"),
+        ("petal_inner_outer_radius", "Dict", "A", "Inner and outer extent of petal tips: {inner, outer} in EMU", "Not in DB", "Phase 10"),
+        ("petal_symmetry_order", "int", "A", "Rotational symmetry order (e.g., 5 for 5-fold symmetry)", "Not in DB", "Phase 10"),
+        ("petal_label_safe_area", "List[Dict]", "A", "Text-safe area per petal: [{x, y, cx, cy}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 60. TYPE-SPECIFIC: MATRIX (2x2, 3x3, NxM)
+    # ══════════════════════════════════════════════════════════════════════════
+    ("60. TYPE-SPECIFIC: MATRIX", [
+        ("matrix_outer_bbox", "Dict", "A", "Overall matrix bounding box: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+        ("matrix_row_count", "int", "A", "Number of rows", "Not in DB", "Phase 10"),
+        ("matrix_col_count", "int", "A", "Number of columns", "Not in DB", "Phase 10"),
+        ("matrix_row_heights", "List[float]", "A", "Height of each row in EMU", "Not in DB", "Phase 10"),
+        ("matrix_col_widths", "List[float]", "A", "Width of each column in EMU", "Not in DB", "Phase 10"),
+        ("matrix_gutter_width", "float", "A", "Gap between cells in EMU", "Not in DB", "Phase 10"),
+        ("matrix_cell_bboxes", "List[List[Dict]]", "A", "Per-cell bounding box: [[{x,y,cx,cy}...] per row]", "Not in DB", "Phase 10"),
+        ("matrix_central_axes", "Dict", "A", "Central axis positions: {x_axis_y, y_axis_x}", "Not in DB", "Phase 10"),
+        ("matrix_headers", "Dict", "A", "Header positions: {row_headers, col_headers, corner}", "Not in DB", "Phase 10"),
+        ("matrix_cell_uniformity", "str", "A", "equal or variable — whether all cells are same size", "Not in DB", "Phase 10"),
+        ("matrix_merge_spans", "List[Dict]", "A", "Merged cell spans: [{row, col, row_span, col_span}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 61. TYPE-SPECIFIC: QUADRANT / PERCEPTUAL MAP
+    # ══════════════════════════════════════════════════════════════════════════
+    ("61. TYPE-SPECIFIC: QUADRANT / MAP", [
+        ("quadrant_x_axis", "Dict", "A", "X-axis: {start_x, end_x, y, arrow_start, arrow_end}", "Not in DB", "Phase 10"),
+        ("quadrant_y_axis", "Dict", "A", "Y-axis: {start_y, end_y, x, arrow_start, arrow_end}", "Not in DB", "Phase 10"),
+        ("quadrant_boundaries", "Dict", "A", "Quadrant boundary positions: {x_intercept, y_intercept}", "Not in DB", "Phase 10"),
+        ("quadrant_axis_labels", "List[Dict]", "A", "Axis label positions: [{axis, text, x, y}]", "Not in DB", "Phase 10"),
+        ("quadrant_plot_points", "List[Dict]", "A", "Data point positions: [{x, y, label, radius}]", "Not in DB", "Phase 10"),
+        ("quadrant_background_bands", "List[Dict]", "A", "Background band fills per quadrant", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 62. TYPE-SPECIFIC: GRID / HEATMAP / SCORECARD
+    # ══════════════════════════════════════════════════════════════════════════
+    ("62. TYPE-SPECIFIC: GRID / HEATMAP", [
+        ("grid_dimensions", "Dict", "A", "Grid size: {rows, cols}", "Not in DB", "Phase 10"),
+        ("grid_cell_positions", "List[List[Dict]]", "A", "Per-cell position: [[{x,y,cx,cy}...] per row]", "Not in DB", "Phase 10"),
+        ("grid_row_col_bands", "List[Dict]", "A", "Alternating row/column band fills", "Not in DB", "Phase 10"),
+        ("grid_merged_cells", "List[Dict]", "A", "Merged cell spans: [{row, col, row_span, col_span}]", "Not in DB", "Phase 10"),
+        ("grid_label_columns", "List[int]", "A", "Column indices that serve as labels (not data)", "Not in DB", "Phase 10"),
+        ("grid_icon_placement", "List[Dict]", "A", "Icon placement cells: [{row, col, icon_type}]", "Not in DB", "Phase 10"),
+        ("grid_conditional_markers", "List[Dict]", "A", "Conditional formatting markers: [{row, col, marker_type, color}]", "Not in DB", "Phase 10"),
+        ("grid_cell_padding", "Dict", "A", "Internal padding per cell: {left, top, right, bottom}", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 63. TYPE-SPECIFIC: HIERARCHY / ORG CHART / TREE
+    # ══════════════════════════════════════════════════════════════════════════
+    ("63. TYPE-SPECIFIC: HIERARCHY / ORG CHART", [
+        ("tree_node_bboxes", "List[Dict]", "A", "Node bounding box per level: [{level, idx, x, y, cx, cy}]", "Not in DB", "Phase 10"),
+        ("tree_depth", "int", "A", "Maximum depth of the tree hierarchy", "Not in DB", "Phase 10"),
+        ("tree_parent_child_links", "List[Dict]", "A", "Parent-child relationships: [{parent_id, child_id}]", "Not in DB", "Phase 10"),
+        ("tree_sibling_spacing", "float", "A", "Horizontal spacing between sibling nodes in EMU", "Not in DB", "Phase 10"),
+        ("tree_branch_routing", "str", "A", "Connector routing: straight, elbow, curved", "Not in DB", "Phase 10"),
+        ("tree_assistant_offsets", "List[Dict]", "A", "Assistant-node offset positions from manager: [{node_id, dx, dy}]", "Not in DB", "Phase 10"),
+        ("tree_layout_type", "str", "A", "hanging, centered, left_aligned, right_aligned", "Not in DB", "Phase 10"),
+        ("tree_connector_elbows", "List[Dict]", "R", "Connector elbow/bend coordinates: [{from_node, to_node, points}]", "Not in DB", "Phase 10"),
+        ("tree_subtree_bboxes", "List[Dict]", "A", "Bounding box of each subtree: [{root_id, x, y, cx, cy}]", "Not in DB", "Phase 10"),
+        ("tree_node_sibling_order", "List[Dict]", "A", "Order of siblings at each level: [{parent_id, ordered_children}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 64. TYPE-SPECIFIC: DECISION TREE / BRANCHING FLOW
+    # ══════════════════════════════════════════════════════════════════════════
+    ("64. TYPE-SPECIFIC: DECISION TREE", [
+        ("dtree_root_node", "Dict", "A", "Root node bbox and shape: {x, y, cx, cy, shape_type}", "Not in DB", "Phase 10"),
+        ("dtree_branch_splits", "List[Dict]", "A", "Branch split coordinates: [{parent_id, split_x, split_y, children}]", "Not in DB", "Phase 10"),
+        ("dtree_branch_order", "List[Dict]", "A", "Left-to-right ordering of branches at each split", "Not in DB", "Phase 10"),
+        ("dtree_label_anchors", "List[Dict]", "A", "Yes/no label positions on branches: [{branch, x, y, label}]", "Not in DB", "Phase 10"),
+        ("dtree_branch_angles", "List[float]", "A", "Angle of each branch from parent in degrees", "Not in DB", "Phase 10"),
+        ("dtree_connector_paths", "List[Dict]", "R", "Connector path control points: [{from_node, to_node, control_points}]", "Not in DB", "Phase 10"),
+        ("dtree_terminal_geometry", "List[Dict]", "A", "Terminal/leaf node shapes: [{node_id, shape_type, bbox}]", "Not in DB", "Phase 10"),
+        ("dtree_parallel_spacing", "float", "A", "Spacing between parallel branches in EMU", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 65. TYPE-SPECIFIC: FLOWCHART / PROCESS NETWORK
+    # ══════════════════════════════════════════════════════════════════════════
+    ("65. TYPE-SPECIFIC: FLOWCHART", [
+        ("flow_node_symbols", "List[Dict]", "A", "Node type per shape: [{node_id, symbol: process/decision/terminator/io/...}]", "Not in DB", "Phase 10"),
+        ("flow_connector_routes", "List[Dict]", "R", "Connector routing paths: [{from_id, to_id, waypoints, direction}]", "Not in DB", "Phase 10"),
+        ("flow_entry_exit_anchors", "List[Dict]", "A", "Entry/exit anchor points per node: [{node_id, entry_side, exit_side}]", "Not in DB", "Phase 10"),
+        ("flow_directionality", "str", "A", "top_to_bottom, left_to_right, or mixed", "Not in DB", "Phase 10"),
+        ("flow_loopback_paths", "List[Dict]", "R", "Loopback connector paths: [{from_id, to_id, loop_path}]", "Not in DB", "Phase 10"),
+        ("flow_branch_merge_points", "List[Dict]", "A", "Branch/merge junction positions: [{type, x, y, connected_nodes}]", "Not in DB", "Phase 10"),
+        ("flow_swimlane_assignment", "List[Dict]", "A", "Node-to-swimlane mapping: [{node_id, lane_idx}]", "Not in DB", "Phase 10"),
+        ("flow_routing_type", "str", "A", "orthogonal or freeform — connector routing style", "Not in DB", "Phase 10"),
+        ("flow_junction_nodes", "List[Dict]", "A", "Junction/merge node positions: [{x, y, type}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 66. TYPE-SPECIFIC: SWIMLANE DIAGRAM
+    # ══════════════════════════════════════════════════════════════════════════
+    ("66. TYPE-SPECIFIC: SWIMLANE", [
+        ("swimlane_count", "int", "A", "Number of swimlanes", "Not in DB", "Phase 10"),
+        ("swimlane_boundaries", "List[Dict]", "A", "Lane boundary positions: [{y_top, y_bottom}] or [{x_left, x_right}]", "Not in DB", "Phase 10"),
+        ("swimlane_labels", "List[Dict]", "A", "Lane labels: [{lane_idx, text, bbox}]", "Not in DB", "Phase 10"),
+        ("swimlane_header_width", "float", "A", "Width of lane header column in EMU", "Not in DB", "Phase 10"),
+        ("swimlane_node_assignment", "List[Dict]", "A", "Node-to-lane mapping: [{node_id, lane_idx}]", "Not in DB", "Phase 10"),
+        ("swimlane_cross_connectors", "List[Dict]", "R", "Cross-lane connector paths: [{from_lane, to_lane, path}]", "Not in DB", "Phase 10"),
+        ("swimlane_node_order", "List[Dict]", "A", "Process node order within each lane: [{lane_idx, ordered_nodes}]", "Not in DB", "Phase 10"),
+        ("swimlane_separator_thickness", "float", "A", "Separator line thickness between lanes in EMU", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 67. TYPE-SPECIFIC: SANKEY / ALLUVIAL / FLOW VOLUME
+    # ══════════════════════════════════════════════════════════════════════════
+    ("67. TYPE-SPECIFIC: SANKEY / ALLUVIAL", [
+        ("sankey_node_positions", "List[Dict]", "A", "Node positions and sizes: [{node_id, x, y, height}]", "Not in DB", "Phase 10"),
+        ("sankey_node_heights", "List[float]", "A", "Node heights proportional to flow volume in EMU", "Not in DB", "Phase 10"),
+        ("sankey_link_thickness_source", "List[float]", "A", "Link thickness at source end in EMU", "Not in DB", "Phase 10"),
+        ("sankey_link_thickness_target", "List[float]", "A", "Link thickness at target end in EMU", "Not in DB", "Phase 10"),
+        ("sankey_link_bezier_controls", "List[Dict]", "R", "Bezier control points for each link: [{from_id, to_id, cp1, cp2}]", "Not in DB", "Phase 10"),
+        ("sankey_link_stacking_order", "List[int]", "A", "Z-order stacking of overlapping links", "Not in DB", "Phase 10"),
+        ("sankey_split_merge_ratios", "List[Dict]", "A", "Split/merge ratios at nodes: [{node_id, in_ratios, out_ratios}]", "Not in DB", "Phase 10"),
+        ("sankey_ribbon_gap", "float", "A", "Gap between adjacent ribbons at a node in EMU", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 68. TYPE-SPECIFIC: NETWORK / CONSTELLATION / GRAPH
+    # ══════════════════════════════════════════════════════════════════════════
+    ("68. TYPE-SPECIFIC: NETWORK / GRAPH", [
+        ("network_node_positions", "List[Dict]", "A", "Node positions: [{node_id, x, y}]", "Not in DB", "Phase 10"),
+        ("network_node_sizes", "List[float]", "A", "Node sizes in EMU (radius or side length)", "Not in DB", "Phase 10"),
+        ("network_node_clusters", "List[Dict]", "A", "Cluster assignments: [{node_id, cluster_id}]", "Not in DB", "Phase 10"),
+        ("network_edges", "List[Dict]", "A", "Edge list: [{from_id, to_id, weight, directed}]", "Not in DB", "Phase 10"),
+        ("network_edge_routing", "List[Dict]", "R", "Edge routing paths: [{from_id, to_id, waypoints}]", "Not in DB", "Phase 10"),
+        ("network_edge_weights_visual", "List[float]", "A", "Visual edge thickness (weight encoding) in EMU", "Not in DB", "Phase 10"),
+        ("network_cluster_hulls", "List[Dict]", "R", "Cluster boundary hull paths: [{cluster_id, hull_path}]", "Not in DB", "Phase 10"),
+        ("network_layout_type", "str", "A", "radial, force_directed, hierarchical, circular, or manual", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 69. TYPE-SPECIFIC: FISHBONE / ISHIKAWA
+    # ══════════════════════════════════════════════════════════════════════════
+    ("69. TYPE-SPECIFIC: FISHBONE / ISHIKAWA", [
+        ("fishbone_spine_path", "Dict", "R", "Main spine path: {start, end, waypoints}", "Not in DB", "Phase 10"),
+        ("fishbone_head_shape", "Dict", "R", "Head shape geometry at the effect end", "Not in DB", "Phase 10"),
+        ("fishbone_rib_count", "int", "A", "Number of ribs (cause branches)", "Not in DB", "Phase 10"),
+        ("fishbone_rib_angles", "List[float]", "A", "Angle of each rib from spine in degrees", "Not in DB", "Phase 10"),
+        ("fishbone_rib_lengths", "List[float]", "A", "Length of each rib in EMU", "Not in DB", "Phase 10"),
+        ("fishbone_side_alternation", "str", "A", "Alternation pattern of ribs: above_below, same_side", "Not in DB", "Phase 10"),
+        ("fishbone_sub_rib_anchors", "List[Dict]", "A", "Sub-rib attachment points on each rib: [{rib_idx, position, angle}]", "Not in DB", "Phase 10"),
+        ("fishbone_category_labels", "List[Dict]", "A", "Category label positions: [{rib_idx, x, y, text}]", "Not in DB", "Phase 10"),
+        ("fishbone_branch_symmetry", "bool", "A", "Whether top and bottom branches are symmetric", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 70. TYPE-SPECIFIC: BRIDGE / CONTINUUM / MATURITY MODEL
+    # ══════════════════════════════════════════════════════════════════════════
+    ("70. TYPE-SPECIFIC: BRIDGE / CONTINUUM", [
+        ("bridge_baseline_path", "Dict", "R", "Main baseline or arch path: {path_commands}", "Not in DB", "Phase 10"),
+        ("bridge_stage_blocks", "List[Dict]", "A", "Stage blocks along continuum: [{x, y, cx, cy, label}]", "Not in DB", "Phase 10"),
+        ("bridge_stage_width_type", "str", "A", "equal or weighted — stage block sizing method", "Not in DB", "Phase 10"),
+        ("bridge_deck_curvature", "float", "A", "Bridge deck curvature radius (0 = flat)", "Not in DB", "Phase 10"),
+        ("bridge_support_pillars", "List[Dict]", "A", "Support pillar positions: [{x, y, height}]", "Not in DB", "Phase 10"),
+        ("bridge_gradient_direction", "str", "A", "Maturity gradient direction: left_to_right, bottom_to_top", "Not in DB", "Phase 10"),
+        ("bridge_label_anchors", "List[Dict]", "A", "Label positions per stage: [{stage_idx, x, y}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 71. TYPE-SPECIFIC: MOUNTAIN / PEAK / JOURNEY PATH
+    # ══════════════════════════════════════════════════════════════════════════
+    ("71. TYPE-SPECIFIC: MOUNTAIN / PEAK", [
+        ("mountain_path_points", "List[Dict]", "R", "Polyline/curve control points: [{x, y}]", "Not in DB", "Phase 10"),
+        ("mountain_peak_positions", "List[Dict]", "A", "Peak coordinates: [{x, y, label}]", "Not in DB", "Phase 10"),
+        ("mountain_slopes", "List[float]", "A", "Ascent/descent slope values between milestones", "Not in DB", "Phase 10"),
+        ("mountain_milestone_anchors", "List[Dict]", "A", "Milestone positions on path: [{t, x, y}]", "Not in DB", "Phase 10"),
+        ("mountain_terrain_polygon", "str", "R", "Terrain fill polygon path (area under curve)", "Not in DB", "Phase 10"),
+        ("mountain_stage_regions", "List[Dict]", "A", "Stage regions under the curve: [{x_start, x_end, area_path}]", "Not in DB", "Phase 10"),
+        ("mountain_summit_markers", "List[Dict]", "A", "Summit marker shapes: [{x, y, shape_type}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 72. TYPE-SPECIFIC: WAVE / SINE / CURVED JOURNEY
+    # ══════════════════════════════════════════════════════════════════════════
+    ("72. TYPE-SPECIFIC: WAVE / SINE", [
+        ("wave_amplitude", "float", "A", "Wave amplitude in EMU", "Not in DB", "Phase 10"),
+        ("wave_wavelength", "float", "A", "Wavelength in EMU", "Not in DB", "Phase 10"),
+        ("wave_phase", "float", "A", "Phase offset in degrees", "Not in DB", "Phase 10"),
+        ("wave_crest_positions", "List[Dict]", "A", "Crest coordinates: [{x, y}]", "Not in DB", "Phase 10"),
+        ("wave_trough_positions", "List[Dict]", "A", "Trough coordinates: [{x, y}]", "Not in DB", "Phase 10"),
+        ("wave_path_thickness", "float", "A", "Wave path stroke thickness in EMU", "Not in DB", "Phase 10"),
+        ("wave_milestone_positions", "List[Dict]", "A", "Milestone placements on curve: [{t, x, y}]", "Not in DB", "Phase 10"),
+        ("wave_unit_geometry", "Dict", "R", "Repeated wave unit shape geometry for pattern replication", "Not in DB", "Phase 10"),
+        ("wave_label_tangent_offsets", "List[Dict]", "A", "Label offsets relative to tangent at each milestone: [{dx, dy}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 73. TYPE-SPECIFIC: SPIRAL / CIRCULAR JOURNEY
+    # ══════════════════════════════════════════════════════════════════════════
+    ("73. TYPE-SPECIFIC: SPIRAL", [
+        ("spiral_center", "Dict", "A", "Spiral center: {x, y} in EMU", "Not in DB", "Phase 10"),
+        ("spiral_start_radius", "float", "A", "Starting radius in EMU", "Not in DB", "Phase 10"),
+        ("spiral_end_radius", "float", "A", "Ending radius in EMU", "Not in DB", "Phase 10"),
+        ("spiral_turn_count", "float", "A", "Number of full turns", "Not in DB", "Phase 10"),
+        ("spiral_growth_rate", "float", "A", "Radial growth rate per revolution in EMU", "Not in DB", "Phase 10"),
+        ("spiral_angle_per_step", "float", "A", "Angle increment per step/milestone in degrees", "Not in DB", "Phase 10"),
+        ("spiral_milestone_positions", "List[Dict]", "A", "Milestone positions: [{angle, radius, x, y}]", "Not in DB", "Phase 10"),
+        ("spiral_label_side", "str", "A", "inner or outer — which side labels appear", "Not in DB", "Phase 10"),
+        ("spiral_stroke_width_variation", "List[float]", "A", "Stroke width at sampled points (for tapered spirals)", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 74. TYPE-SPECIFIC: INFINITY LOOP / CLOSED-LOOP
+    # ══════════════════════════════════════════════════════════════════════════
+    ("74. TYPE-SPECIFIC: INFINITY LOOP", [
+        ("infinity_left_radius", "float", "A", "Left loop radius in EMU", "Not in DB", "Phase 10"),
+        ("infinity_right_radius", "float", "A", "Right loop radius in EMU", "Not in DB", "Phase 10"),
+        ("infinity_crossover", "Dict", "A", "Crossover coordinates: {x, y} in EMU", "Not in DB", "Phase 10"),
+        ("infinity_loop_thickness", "float", "A", "Loop band thickness in EMU", "Not in DB", "Phase 10"),
+        ("infinity_symmetry", "bool", "A", "Whether left and right loops are symmetric", "Not in DB", "Phase 10"),
+        ("infinity_node_positions", "List[Dict]", "A", "Node positions on loop: [{t, x, y, loop_side}]", "Not in DB", "Phase 10"),
+        ("infinity_label_anchors", "List[Dict]", "A", "Label anchor positions: [{node_id, x, y}]", "Not in DB", "Phase 10"),
+        ("infinity_direction_arrows", "List[Dict]", "A", "Direction arrows on loop: [{position, angle}]", "Not in DB", "Phase 10"),
+        ("infinity_turn_continuity", "bool", "A", "Whether the path is continuous through the crossover", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 75. TYPE-SPECIFIC: COMPARISON (BEFORE/AFTER, PROS/CONS)
+    # ══════════════════════════════════════════════════════════════════════════
+    ("75. TYPE-SPECIFIC: COMPARISON", [
+        ("comparison_panel_count", "int", "A", "Number of comparison panels (usually 2)", "Not in DB", "Phase 10"),
+        ("comparison_panel_widths", "List[float]", "A", "Width of each panel in EMU", "Not in DB", "Phase 10"),
+        ("comparison_divider", "Dict", "A", "Central divider: {x, y, height, thickness, style}", "Not in DB", "Phase 10"),
+        ("comparison_mirrored", "bool", "A", "Whether geometry is mirrored across divider", "Not in DB", "Phase 10"),
+        ("comparison_icon_alignment", "Dict", "A", "Icon alignment rules: {side, spacing, baseline_y}", "Not in DB", "Phase 10"),
+        ("comparison_arrow_directions", "List[str]", "A", "Direction of opposing arrows: [left, right]", "Not in DB", "Phase 10"),
+        ("comparison_shared_baseline", "float", "A", "Shared baseline Y-coordinate for alignment", "Not in DB", "Phase 10"),
+        ("comparison_internal_spacing", "Dict", "A", "Internal spacing equivalence: {left_spacing, right_spacing, balanced}", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 76. TYPE-SPECIFIC: TABLE INFOGRAPHIC
+    # ══════════════════════════════════════════════════════════════════════════
+    ("76. TYPE-SPECIFIC: TABLE INFOGRAPHIC", [
+        ("table_infog_outer_bbox", "Dict", "A", "Table outer bounding box: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+        ("table_infog_row_heights", "List[float]", "A", "Height of each row in EMU", "Not in DB", "Phase 10"),
+        ("table_infog_col_widths", "List[float]", "A", "Width of each column in EMU", "Not in DB", "Phase 10"),
+        ("table_infog_merged_cells", "List[Dict]", "A", "Merged cell spans: [{row, col, row_span, col_span}]", "Not in DB", "Phase 10"),
+        ("table_infog_header_bands", "List[Dict]", "A", "Header band fills and positions", "Not in DB", "Phase 10"),
+        ("table_infog_divider_positions", "List[Dict]", "A", "Row/column divider line positions", "Not in DB", "Phase 10"),
+        ("table_infog_icon_text_slots", "List[Dict]", "A", "Icon and text placement slots inside cells: [{row, col, slot_type, bbox}]", "Not in DB", "Phase 10"),
+        ("table_infog_grouping_bands", "List[Dict]", "A", "Row/column grouping band fills", "Not in DB", "Phase 10"),
+        ("table_infog_callout_cells", "List[Dict]", "A", "Callout cells: [{row, col, leader_path}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 77. TYPE-SPECIFIC: KPI CARDS / METRIC TILES
+    # ══════════════════════════════════════════════════════════════════════════
+    ("77. TYPE-SPECIFIC: KPI CARDS", [
+        ("kpi_card_size", "Dict", "A", "Individual card size: {cx, cy} in EMU", "Not in DB", "Phase 10"),
+        ("kpi_grid_placement", "List[Dict]", "A", "Grid placement per card: [{row, col, x, y}]", "Not in DB", "Phase 10"),
+        ("kpi_internal_zones", "Dict", "A", "Internal zone layout: {icon_bbox, value_bbox, title_bbox, delta_bbox}", "Not in DB", "Phase 10"),
+        ("kpi_progress_bar_bbox", "Dict", "A", "Progress bar bounding box within card: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+        ("kpi_mini_chart_bbox", "Dict", "A", "Mini-chart/sparkline bounding box: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+        ("kpi_corner_badge_position", "Dict", "A", "Corner badge position: {corner, offset_x, offset_y}", "Not in DB", "Phase 10"),
+        ("kpi_alignment_grid", "Dict", "A", "Alignment grid: {col_count, row_count, gutter}", "Not in DB", "Phase 10"),
+        ("kpi_template_offsets", "List[Dict]", "A", "Repeated card template offsets: [{dx, dy}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 78. TYPE-SPECIFIC: GAUGE / SPEEDOMETER
+    # ══════════════════════════════════════════════════════════════════════════
+    ("78. TYPE-SPECIFIC: GAUGE / SPEEDOMETER", [
+        ("gauge_center", "Dict", "A", "Center point: {x, y} in EMU", "Not in DB", "Phase 10"),
+        ("gauge_outer_radius", "float", "A", "Outer radius in EMU", "Not in DB", "Phase 10"),
+        ("gauge_inner_radius", "float", "A", "Inner radius in EMU", "Not in DB", "Phase 10"),
+        ("gauge_sweep_angle", "float", "A", "Total sweep angle in degrees (e.g., 180 for semicircle)", "Not in DB", "Phase 10"),
+        ("gauge_zero_angle", "float", "A", "Angle where zero/min value starts in degrees", "Not in DB", "Phase 10"),
+        ("gauge_max_angle", "float", "A", "Angle where max value ends in degrees", "Not in DB", "Phase 10"),
+        ("gauge_needle_pivot", "Dict", "A", "Needle pivot point: {x, y} in EMU", "Not in DB", "Phase 10"),
+        ("gauge_needle_length", "float", "A", "Needle length in EMU", "Not in DB", "Phase 10"),
+        ("gauge_needle_angle", "float", "A", "Current needle angle in degrees", "Not in DB", "Phase 10"),
+        ("gauge_tick_positions", "List[float]", "A", "Tick mark positions as angles in degrees", "Not in DB", "Phase 10"),
+        ("gauge_threshold_bands", "List[Dict]", "A", "Colored threshold bands: [{start_angle, end_angle, color}]", "Not in DB", "Phase 10"),
+        ("gauge_label_anchors", "List[Dict]", "A", "Label positions: [{angle, x, y}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 79. TYPE-SPECIFIC: THERMOMETER / PROGRESS FILL
+    # ══════════════════════════════════════════════════════════════════════════
+    ("79. TYPE-SPECIFIC: THERMOMETER", [
+        ("thermo_tube_bbox", "Dict", "A", "Tube bounding box: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+        ("thermo_bulb_radius", "float", "A", "Bulb radius at bottom in EMU", "Not in DB", "Phase 10"),
+        ("thermo_fill_height_ratio", "float", "A", "Current fill height as ratio of total tube height (0.0-1.0)", "Not in DB", "Phase 10"),
+        ("thermo_scale_ticks", "List[float]", "A", "Scale tick positions as Y-coordinates", "Not in DB", "Phase 10"),
+        ("thermo_cap_geometry", "Dict", "R", "Top cap shape geometry", "Not in DB", "Phase 10"),
+        ("thermo_threshold_markers", "List[Dict]", "A", "Threshold markers: [{y_position, label, color}]", "Not in DB", "Phase 10"),
+        ("thermo_label_anchors", "List[Dict]", "A", "Label positions at scale ticks: [{tick_idx, x, y}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 80. TYPE-SPECIFIC: BATTERY / SEGMENTED PROGRESS
+    # ══════════════════════════════════════════════════════════════════════════
+    ("80. TYPE-SPECIFIC: BATTERY / PROGRESS BAR", [
+        ("battery_shell_bbox", "Dict", "A", "Outer shell bounding box: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+        ("battery_terminal_cap", "Dict", "A", "Terminal cap size and position: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+        ("battery_segment_count", "int", "A", "Number of segments inside the battery", "Not in DB", "Phase 10"),
+        ("battery_segment_gap", "float", "A", "Gap between segments in EMU", "Not in DB", "Phase 10"),
+        ("battery_fill_index", "int", "A", "Index of the current fill segment (0-based)", "Not in DB", "Phase 10"),
+        ("battery_fill_direction", "str", "A", "left_to_right, bottom_to_top, etc.", "Not in DB", "Phase 10"),
+        ("battery_corner_radii", "float", "A", "Rounded-corner radius of shell in EMU", "Not in DB", "Phase 10"),
+        ("battery_overlay_icons", "List[Dict]", "A", "Overlay icon positions: [{icon_type, x, y}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 81. TYPE-SPECIFIC: LAYER CAKE / STACKED ARCHITECTURE
+    # ══════════════════════════════════════════════════════════════════════════
+    ("81. TYPE-SPECIFIC: LAYER CAKE / STACKED", [
+        ("layer_count", "int", "A", "Number of stacked layers", "Not in DB", "Phase 10"),
+        ("layer_heights", "List[float]", "A", "Height of each layer in EMU", "Not in DB", "Phase 10"),
+        ("layer_widths", "List[float]", "A", "Width of each layer in EMU", "Not in DB", "Phase 10"),
+        ("layer_centerline_x", "float", "A", "Alignment centerline X-coordinate", "Not in DB", "Phase 10"),
+        ("layer_inset_per_level", "List[float]", "A", "Horizontal inset per layer level in EMU (for pyramid-like stacking)", "Not in DB", "Phase 10"),
+        ("layer_3d_depth_offset", "Dict", "A", "3D depth offset: {dx, dy} in EMU for isometric effect", "Not in DB", "Phase 10"),
+        ("layer_connector_anchors", "List[Dict]", "A", "Connector anchor points between layers: [{from_layer, to_layer, x, y}]", "Not in DB", "Phase 10"),
+        ("layer_side_face_polygons", "List[Dict]", "R", "Side-face polygon paths for depth effect per layer", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 82. TYPE-SPECIFIC: NESTED CONTAINERS / BOXES-WITHIN-BOXES
+    # ══════════════════════════════════════════════════════════════════════════
+    ("82. TYPE-SPECIFIC: NESTED CONTAINERS", [
+        ("nested_container_tree", "List[Dict]", "A", "Parent-child container tree: [{id, parent_id, depth}]", "Not in DB", "Phase 10"),
+        ("nested_inset_per_level", "List[float]", "A", "Inset/margin per nesting level in EMU", "Not in DB", "Phase 10"),
+        ("nested_border_offsets", "List[Dict]", "A", "Border offset per container: [{id, left, top, right, bottom}]", "Not in DB", "Phase 10"),
+        ("nested_padding", "List[Dict]", "A", "Padding between nested shells: [{id, padding}]", "Not in DB", "Phase 10"),
+        ("nested_title_bar_bboxes", "List[Dict]", "A", "Title bar bounding boxes per container: [{id, bbox}]", "Not in DB", "Phase 10"),
+        ("nested_containment_depth", "int", "A", "Maximum nesting depth", "Not in DB", "Phase 10"),
+        ("nested_overlap_exceptions", "List[Dict]", "A", "Elements that break containment nesting: [{child_id, overlaps_with}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 83. TYPE-SPECIFIC: CALLOUT CLUSTER / ANNOTATION
+    # ══════════════════════════════════════════════════════════════════════════
+    ("83. TYPE-SPECIFIC: CALLOUT CLUSTER", [
+        ("callout_primary_bbox", "Dict", "A", "Primary object bounding box: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+        ("callout_anchor_points", "List[Dict]", "A", "Callout line anchor points on primary: [{x, y}]", "Not in DB", "Phase 10"),
+        ("callout_box_bboxes", "List[Dict]", "A", "Callout box bounding boxes: [{x, y, cx, cy}]", "Not in DB", "Phase 10"),
+        ("callout_leader_type", "str", "A", "Leader path type: straight, elbow, curve", "Not in DB", "Phase 10"),
+        ("callout_side_placement", "List[str]", "A", "Which side each callout is on: [left, right, above, below]", "Not in DB", "Phase 10"),
+        ("callout_collision_offsets", "List[Dict]", "A", "Collision-avoidance offsets: [{callout_idx, dx, dy}]", "Not in DB", "Phase 10"),
+        ("callout_numbering_badges", "List[Dict]", "A", "Numbering badge positions: [{callout_idx, x, y, shape}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 84. TYPE-SPECIFIC: PHOTO / PICTURE INFOGRAPHIC
+    # ══════════════════════════════════════════════════════════════════════════
+    ("84. TYPE-SPECIFIC: PHOTO / PICTURE", [
+        ("photo_frame_geometry", "Dict", "R", "Image frame shape geometry path", "Not in DB", "Phase 10"),
+        ("photo_crop_mask_path", "str", "R", "Crop mask path as serialized commands", "Not in DB", "Phase 10"),
+        ("photo_fit_box", "Dict", "A", "Picture-fit bounding box: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+        ("photo_content_rect", "Dict", "A", "Image content rectangle after cropping: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+        ("photo_aspect_treatment", "str", "A", "fill, fit, stretch, or tile — how image fits frame", "Not in DB", "Phase 10"),
+        ("photo_clipping_path", "str", "R", "Clipping path for non-rectangular crops", "Not in DB", "Phase 10"),
+        ("photo_caption_zone", "Dict", "A", "Caption area bounding box: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+        ("photo_border_inset", "Dict", "A", "Border inset from frame edge: {left, top, right, bottom}", "Not in DB", "Phase 10"),
+        ("photo_grid_logic", "Dict", "A", "Repeated picture grid: {rows, cols, spacing, pattern}", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 85. TYPE-SPECIFIC: DEVICE / BROWSER MOCKUP
+    # ══════════════════════════════════════════════════════════════════════════
+    ("85. TYPE-SPECIFIC: DEVICE MOCKUP", [
+        ("device_frame_path", "str", "R", "Outer device frame shape path", "Not in DB", "Phase 10"),
+        ("device_screen_inset", "Dict", "A", "Screen inset rectangle: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+        ("device_notch_positions", "List[Dict]", "A", "Notch/camera/button positions: [{type, x, y, cx, cy}]", "Not in DB", "Phase 10"),
+        ("device_bezel_thickness", "Dict", "A", "Bezel thickness: {top, right, bottom, left} in EMU", "Not in DB", "Phase 10"),
+        ("device_shadow_offset", "Dict", "A", "Device shadow offset: {dx, dy, blur}", "Not in DB", "Phase 10"),
+        ("device_label_callouts", "List[Dict]", "A", "Label callout positions: [{x, y, leader_path}]", "Not in DB", "Phase 10"),
+        ("device_multi_overlap_order", "List[int]", "A", "Z-order for multi-device overlapping display", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 86. TYPE-SPECIFIC: MAP INFOGRAPHIC
+    # ══════════════════════════════════════════════════════════════════════════
+    ("86. TYPE-SPECIFIC: MAP INFOGRAPHIC", [
+        ("map_region_paths", "List[Dict]", "R", "Path per region: [{region_id, path_commands}]", "Not in DB", "Phase 10"),
+        ("map_projection_scale", "Dict", "A", "Projection/scale used in slide space: {type, center, scale_factor}", "Not in DB", "Phase 10"),
+        ("map_region_centroids", "List[Dict]", "A", "Region centroids: [{region_id, x, y}]", "Not in DB", "Phase 10"),
+        ("map_pin_coordinates", "List[Dict]", "A", "Pin/marker positions: [{x, y, label}]", "Not in DB", "Phase 10"),
+        ("map_callout_leaders", "List[Dict]", "R", "Callout leader paths from pins: [{pin_idx, path}]", "Not in DB", "Phase 10"),
+        ("map_region_grouping", "List[Dict]", "A", "Region grouping: [{group_id, region_ids}]", "Not in DB", "Phase 10"),
+        ("map_inset_bbox", "Dict", "A", "Inset map bounding box: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+        ("map_legend_geometry", "Dict", "A", "Choropleth legend bounding box and structure", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 87. TYPE-SPECIFIC: CALENDAR / SCHEDULE GRID
+    # ══════════════════════════════════════════════════════════════════════════
+    ("87. TYPE-SPECIFIC: CALENDAR", [
+        ("calendar_cell_grid", "Dict", "A", "Grid structure: {rows, cols, cell_width, cell_height}", "Not in DB", "Phase 10"),
+        ("calendar_header_bands", "List[Dict]", "A", "Header band fills and positions (day-of-week row, month title)", "Not in DB", "Phase 10"),
+        ("calendar_date_anchors", "List[Dict]", "A", "Date number anchor positions per cell: [{row, col, x, y}]", "Not in DB", "Phase 10"),
+        ("calendar_event_spans", "List[Dict]", "A", "Event bar spans: [{row, col_start, col_end, y, height}]", "Not in DB", "Phase 10"),
+        ("calendar_merged_dates", "List[Dict]", "A", "Merged date cells for multi-day events", "Not in DB", "Phase 10"),
+        ("calendar_banding", "Dict", "A", "Weekend/weekday banding: {weekend_fill, weekday_fill}", "Not in DB", "Phase 10"),
+        ("calendar_month_title_bbox", "Dict", "A", "Month title bounding box: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 88. TYPE-SPECIFIC: PYRAMID LIST / TEXT-OVER-SHAPE HYBRID
+    # ══════════════════════════════════════════════════════════════════════════
+    ("88. TYPE-SPECIFIC: PYRAMID LIST / HYBRID", [
+        ("hybrid_background_shape", "Dict", "R", "Background pyramid/cone shape geometry path and bbox", "Not in DB", "Phase 10"),
+        ("hybrid_tier_boundaries", "List[float]", "A", "Tier boundary Y-positions on the background shape", "Not in DB", "Phase 10"),
+        ("hybrid_overlay_card_bboxes", "List[Dict]", "A", "Overlaid label rectangle bounding boxes: [{x, y, cx, cy}]", "Not in DB", "Phase 10"),
+        ("hybrid_connector_leaders", "List[Dict]", "A", "Connector leaders from tiers to overlay cards: [{tier, card, path}]", "Not in DB", "Phase 10"),
+        ("hybrid_centroid_offsets", "List[Dict]", "A", "Relative offsets of cards from tier centroids: [{tier, dx, dy}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 89. TYPE-SPECIFIC: SMARTART-NATIVE DIAGRAMS
+    # ══════════════════════════════════════════════════════════════════════════
+    ("89. TYPE-SPECIFIC: SMARTART-NATIVE", [
+        ("smartart_layout_type", "str", "A", "SmartArt layout identifier (List, Process, Cycle, Hierarchy, etc.)", "Not in DB", "Phase 10"),
+        ("smartart_layout_uri", "str", "R", "SmartArt layout URI from dgm:layoutDef", "Not in DB", "Phase 10"),
+        ("smartart_node_hierarchy", "List[Dict]", "A", "Node hierarchy: [{node_id, parent_id, depth, order}]", "Not in DB", "Phase 10"),
+        ("smartart_node_count", "int", "A", "Number of SmartArt nodes", "Not in DB", "Phase 10"),
+        ("smartart_rendered_node_paths", "List[Dict]", "R", "Flattened rendered geometry per node: [{node_id, path, fill, stroke}]", "Not in DB", "Phase 10"),
+        ("smartart_rendered_connectors", "List[Dict]", "R", "Rendered connector paths: [{from_id, to_id, path}]", "Not in DB", "Phase 10"),
+        ("smartart_rendered_labels", "List[Dict]", "R", "Rendered label boxes: [{node_id, bbox, text}]", "Not in DB", "Phase 10"),
+        ("smartart_group_transforms", "List[Dict]", "R", "Group transforms applied to SmartArt rendering: [{group_id, xfrm}]", "Not in DB", "Phase 10"),
+        ("smartart_routed_paths", "List[str]", "R", "Actual routed connector paths after SmartArt layout engine", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 90. TYPE-SPECIFIC: GROUPED COMPOSITE INFOGRAPHIC
+    # ══════════════════════════════════════════════════════════════════════════
+    ("90. TYPE-SPECIFIC: GROUPED COMPOSITE", [
+        ("composite_group_bbox", "Dict", "A", "Group bounding box: {x, y, cx, cy}", "Not in DB", "Phase 10"),
+        ("composite_child_transforms", "List[Dict]", "R", "Child-local transforms: [{child_id, off, ext, chOff, chExt}]", "Not in DB", "Phase 10"),
+        ("composite_child_order", "List[int]", "A", "Child ordering within group (rendering order)", "Not in DB", "Phase 10"),
+        ("composite_child_clipping", "List[Dict]", "A", "Per-child clipping rectangles within group", "Not in DB", "Phase 10"),
+        ("composite_inherited_rotation", "float", "A", "Rotation inherited from parent group in degrees", "Not in DB", "Phase 10"),
+        ("composite_inherited_flip", "Dict", "A", "Inherited flip: {flipH, flipV}", "Not in DB", "Phase 10"),
+        ("composite_nested_depth", "int", "A", "Nesting depth of group hierarchy", "Not in DB", "Phase 10"),
+        ("composite_normalized_children", "List[Dict]", "A", "Normalized child positions relative to group: [{child_id, x_ratio, y_ratio, cx_ratio, cy_ratio}]", "Not in DB", "Phase 10"),
+        ("composite_anchor_point", "Dict", "A", "Group anchor point for alignment: {x, y}", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 91. TYPE-SPECIFIC: CONNECTOR-DRIVEN INFOGRAPHIC
+    # ══════════════════════════════════════════════════════════════════════════
+    ("91. TYPE-SPECIFIC: CONNECTOR-DRIVEN", [
+        ("connector_rendered_points", "List[Dict]", "R", "Actual rendered connector path points: [{connector_id, points}]", "Not in DB", "Phase 10"),
+        ("connector_source_target_ids", "List[Dict]", "A", "Source/target shape IDs: [{connector_id, source_id, target_id}]", "Not in DB", "Phase 10"),
+        ("connector_site_indices", "List[Dict]", "A", "Connection-site indices: [{connector_id, source_site, target_site}]", "Not in DB", "Phase 10"),
+        ("connector_elbow_points", "List[Dict]", "R", "Elbow/bend point coordinates: [{connector_id, bend_points}]", "Not in DB", "Phase 10"),
+        ("connector_spline_controls", "List[Dict]", "R", "Spline control points for curved connectors: [{connector_id, controls}]", "Not in DB", "Phase 10"),
+        ("connector_arrowheads", "List[Dict]", "A", "Arrowhead properties: [{connector_id, head_type, tail_type}]", "Not in DB", "Phase 10"),
+        ("connector_label_anchors", "List[Dict]", "A", "Label anchor positions on connectors: [{connector_id, t, x, y}]", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 92. TYPE-SPECIFIC: CUSTOM / FREEFORM ELEMENT
+    # ══════════════════════════════════════════════════════════════════════════
+    ("92. TYPE-SPECIFIC: CUSTOM / FREEFORM", [
+        ("freeform_path_commands", "List[Dict]", "R", "Full path command list: [{type, coords, close}] — move, line, arc, bezier", "Not in DB", "Phase 10"),
+        ("freeform_guide_formulas", "List[str]", "R", "Guide formulas from custGeom gdLst — mathematical constraint relationships", "Not in DB", "Phase 10"),
+        ("freeform_adjust_handles", "List[Dict]", "A", "Adjust handles: [{name, min, max, current_value}]", "Not in DB", "Phase 10"),
+        ("freeform_inscribed_rect", "Dict", "A", "Inscribed text rectangle: {l, t, r, b} in shape-local coordinates", "Not in DB", "Phase 10"),
+        ("freeform_connection_sites", "List[Dict]", "A", "Connection sites: [{x, y, angle}] on shape perimeter", "Not in DB", "Phase 10"),
+        ("freeform_local_coord_system", "Dict", "R", "Local coordinate system: {width, height} of the path space", "Not in DB", "Phase 10"),
+        ("freeform_handle_ranges", "List[Dict]", "A", "Handle parameter ranges: [{handle, min_val, max_val}]", "Not in DB", "Phase 10"),
+        ("freeform_normalized_path", "str", "A", "Normalized path for shape matching (scale-invariant)", "Not in DB", "Phase 10"),
+        ("freeform_winding_order", "str", "A", "Winding order: clockwise or counterclockwise", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 93. TYPE-SPECIFIC: STACKED BLOCKS / LEGO / BRICKS
+    # ══════════════════════════════════════════════════════════════════════════
+    ("93. TYPE-SPECIFIC: STACKED BLOCKS", [
+        ("blocks_dimensions", "Dict", "A", "Individual block size: {cx, cy} in EMU", "Not in DB", "Phase 10"),
+        ("blocks_course_offsets", "List[float]", "A", "Vertical offset of each course/row in EMU", "Not in DB", "Phase 10"),
+        ("blocks_seam_lines", "List[Dict]", "A", "Seam/mortar line positions: [{x1, y1, x2, y2}]", "Not in DB", "Phase 10"),
+        ("blocks_row_col_counts", "Dict", "A", "Grid: {rows, cols_per_row}", "Not in DB", "Phase 10"),
+        ("blocks_stagger_pattern", "str", "A", "Stagger pattern: none, half_offset, third_offset", "Not in DB", "Phase 10"),
+        ("blocks_connector_studs", "List[Dict]", "A", "Decorative stud positions (LEGO-style): [{x, y, radius}]", "Not in DB", "Phase 10"),
+        ("blocks_size_uniformity", "str", "A", "equal or variable — whether all blocks are same size", "Not in DB", "Phase 10"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 94. COMPANION FAMILY SYSTEM (Phase 13)
+    # ══════════════════════════════════════════════════════════════════════════
+    ("94. COMPANION FAMILY SYSTEM", [
+        # ── Per-element family membership (DB columns) ──
+        ("companion_family_id", "int", "A", "Index into companion_families array — links element to its structural family (NULL = not in a family)", "shape_elements.companion_family_id", "Phase 13"),
+        ("companion_member_idx", "int", "A", "0-based order within family, sorted by stage proximity", "shape_elements.companion_member_idx", "Phase 13"),
+        # ── Family-level fields (stored in canonical_geometry.companion_families) ──
+        ("cf_signature_hash", "str", "A", "Compact structural fingerprint: tag_childCount_sizeBucket_preset", "canonical_geometry.companion_families[].signature_hash", "Phase 13"),
+        ("cf_source_count", "int", "A", "Number of family members in source template", "canonical_geometry.companion_families[].source_count", "Phase 13"),
+        ("cf_count_relationship", "str", "A", "Relationship to stage count: 1:1, 2:1, partial, singleton, no_alignment", "canonical_geometry.companion_families[].count_relationship", "Phase 13"),
+        ("cf_transform_pattern", "str", "A", "Inferred placement pattern: constant, alternating, progressive, rotational, mirrored, clustered, per_instance", "canonical_geometry.companion_families[].transform_pattern", "Phase 13"),
+        ("cf_transform_params", "Dict", "A", "Pattern-specific parameters: first_side_a, offset_a/b, angular_offset, interpolation_fn, etc.", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        # ── Per-member fields (stored in companion_families[].members[]) ──
+        ("cf_member_element_id", "str", "A", "Reference to shape_elements.id for this family member", "canonical_geometry.companion_families[].members[].element_id", "Phase 13"),
+        ("cf_member_stage_index", "int", "A", "1-based stage this member is assigned to (by spatial proximity)", "canonical_geometry.companion_families[].members[].stage_index", "Phase 13"),
+        ("cf_member_dx", "int", "A", "Raw X offset from stage center to member center (EMU)", "canonical_geometry.companion_families[].members[].dx", "Phase 13"),
+        ("cf_member_dy", "int", "A", "Raw Y offset from stage center to member center (EMU)", "canonical_geometry.companion_families[].members[].dy", "Phase 13"),
+        ("cf_member_dx_ratio", "float", "A", "Normalized X offset: dx / avg_stage_cx (scale-invariant)", "canonical_geometry.companion_families[].members[].dx_ratio", "Phase 13"),
+        ("cf_member_dy_ratio", "float", "A", "Normalized Y offset: dy / avg_stage_cy (scale-invariant)", "canonical_geometry.companion_families[].members[].dy_ratio", "Phase 13"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 95. STRUCTURAL SIGNATURE (Phase 13 — Element Fingerprinting)
+    # ══════════════════════════════════════════════════════════════════════════
+    ("95. STRUCTURAL SIGNATURE", [
+        ("sig_tag", "str", "A", "XML element type: sp, grpSp, cxnSp, pic", "In-memory (ElementSignature)", "Phase 13"),
+        ("sig_n_children_grp", "int", "A", "Count of child group elements in this shape", "In-memory (ElementSignature)", "Phase 13"),
+        ("sig_n_children_sp", "int", "A", "Count of child shape elements", "In-memory (ElementSignature)", "Phase 13"),
+        ("sig_n_children_cxn", "int", "A", "Count of child connector elements", "In-memory (ElementSignature)", "Phase 13"),
+        ("sig_n_children_pic", "int", "A", "Count of child picture elements", "In-memory (ElementSignature)", "Phase 13"),
+        ("sig_approx_cx", "int", "A", "Width rounded to 50,000 EMU buckets for size-class matching", "In-memory (ElementSignature)", "Phase 13"),
+        ("sig_approx_cy", "int", "A", "Height rounded to 50,000 EMU buckets for size-class matching", "In-memory (ElementSignature)", "Phase 13"),
+        ("sig_prst_geom", "str", "A", "Preset geometry type (rect, roundRect, chevron, etc.) or empty", "In-memory (ElementSignature)", "Phase 13"),
+        ("sig_has_text", "bool", "A", "Whether element contains txBody with text content", "In-memory (ElementSignature)", "Phase 13"),
+        ("sig_has_image", "bool", "A", "Whether element contains blipFill (embedded image)", "In-memory (ElementSignature)", "Phase 13"),
+        ("sig_child_tag_sequence", "str", "A", "Sorted child tag types for deeper structural fingerprinting", "In-memory (ElementSignature)", "Phase 13"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 96. TRANSFORM PATTERN VOCABULARY (Phase 13 — Detected Placement Rules)
+    # ══════════════════════════════════════════════════════════════════════════
+    ("96. TRANSFORM PATTERN VOCABULARY", [
+        ("tp_constant_dx_ratio", "float", "A", "Constant pattern: uniform X offset ratio applied to all target stages", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        ("tp_constant_dy_ratio", "float", "A", "Constant pattern: uniform Y offset ratio applied to all target stages", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        ("tp_alternating_first_side_a", "bool", "A", "Alternating pattern: True = stage 1 on side A (right/below)", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        ("tp_alternating_offset_a", "Dict", "A", "Alternating pattern: side A offset {dx_ratio, dy_ratio}", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        ("tp_alternating_offset_b", "Dict", "A", "Alternating pattern: side B offset {dx_ratio, dy_ratio}", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        ("tp_progressive_start_dx", "float", "A", "Progressive pattern: X offset at stage 0 (beginning)", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        ("tp_progressive_end_dx", "float", "A", "Progressive pattern: X offset at stage N-1 (end)", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        ("tp_progressive_start_dy", "float", "A", "Progressive pattern: Y offset at stage 0 (beginning)", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        ("tp_progressive_end_dy", "float", "A", "Progressive pattern: Y offset at stage N-1 (end)", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        ("tp_rotational_angular_offset", "float", "A", "Rotational pattern: fixed angular offset (degrees) from stage angle to companion", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        ("tp_rotational_radial_offset", "float", "A", "Rotational pattern: radial distance offset ratio from center", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        ("tp_mirrored_axis", "str", "A", "Mirrored pattern: axis of symmetry — x (vertical mirror) or y (horizontal mirror)", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        ("tp_clustered_anchor", "str", "A", "Clustered/legend pattern: anchor position — left, right, top, bottom, center", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        ("tp_clustered_layout", "str", "A", "Clustered/legend pattern: internal layout — vertical_stack, horizontal_row, grid", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        ("tp_per_instance_offsets", "List[Dict]", "A", "Per-instance pattern: individual {dx_ratio, dy_ratio} for each member when no pattern detected", "canonical_geometry.companion_families[].transform_params", "Phase 13"),
+        # ── Phase 14 additions: Universal Companion Placement ──
+        ("cf_alternation_axis", "str", "A", "Which axis alternates: 'cross' (cross-axis relative to template axis). Enables axis-aware alternating detection for any topology", "canonical_geometry.companion_families[].transform_params", "Phase 14a"),
+        ("cf_detection_method", "str", "A", "How pattern was detected: 'sign_alternation' (strict), 'sign_grouping' (relaxed), 'dot_product' (radial). Audit trail for debugging", "canonical_geometry.companion_families[].transform_params", "Phase 14c"),
+        ("tp_radial_outward_distance", "float", "A", "Radial-outward pattern: distance ratio from center to companion. Companion placed along stage-to-center vector at this ratio × avg_stage_size", "canonical_geometry.companion_families[].transform_params", "Phase 14c"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 95. OPAQUE INTERNAL COMPANIONS (Phase 14b)
+    # ══════════════════════════════════════════════════════════════════════════
+    ("95. OPAQUE INTERNAL COMPANIONS", [
+        ("opaque_internal_companions", "List[Dict]", "A", "Internal companion sub-groups within opaque stage groups — detected by cross-stage structural comparison", "canonical_geometry.opaque_internal_companions", "Phase 14b"),
+        ("oic_family_id", "int", "A", "Index of internal companion family within opaque_internal_companions array", "canonical_geometry.opaque_internal_companions[].family_id", "Phase 14b"),
+        ("oic_child_index", "int", "A", "Index of companion child within each stage group's direct children", "canonical_geometry.opaque_internal_companions[].child_index_in_stage", "Phase 14b"),
+        ("oic_signature_hash", "str", "A", "Compact structural fingerprint of internal companion sub-group", "canonical_geometry.opaque_internal_companions[].signature_hash", "Phase 14b"),
+        ("oic_placement_pattern", "str", "A", "Cross-stage placement pattern: alternating, constant, progressive. Same detection logic as companion families but in chExt coordinate space", "canonical_geometry.opaque_internal_companions[].placement_pattern", "Phase 14b"),
+        ("oic_placement_params", "Dict", "A", "Pattern-specific parameters: offset ratios in parent group's chExt coordinate space (not slide coordinates)", "canonical_geometry.opaque_internal_companions[].placement_params", "Phase 14b"),
+        ("oic_source_positions", "List[Dict]", "A", "Raw per-stage positions as ratios within parent chExt for fallback: [{stage_index, x_ratio, y_ratio}]", "canonical_geometry.opaque_internal_companions[].source_positions", "Phase 14b"),
+    ]),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # 96. PROTECTED REGIONS / SLIDE BOUNDARY AWARENESS (Phase 14d)
+    # ══════════════════════════════════════════════════════════════════════════
+    ("96. PROTECTED REGIONS", [
+        ("protected_regions", "List[Dict]", "A", "Title/footer/margin bounding boxes to avoid when placing companions. Detected from title/subtitle/footer element positions during learning", "canonical_geometry.protected_regions", "Phase 14d"),
+        ("pr_role", "str", "A", "Region role: title, subtitle, footer, slide_number, margin_left, margin_right", "canonical_geometry.protected_regions[].role", "Phase 14d"),
+        ("pr_y_min", "int", "A", "Top edge of protected region (EMU). Companions must not overlap y_min..y_max", "canonical_geometry.protected_regions[].y_min", "Phase 14d"),
+        ("pr_y_max", "int", "A", "Bottom edge of protected region (EMU)", "canonical_geometry.protected_regions[].y_max", "Phase 14d"),
+        ("pr_x_min", "int", "A", "Left edge of protected region (EMU)", "canonical_geometry.protected_regions[].x_min", "Phase 14d"),
+        ("pr_x_max", "int", "A", "Right edge of protected region (EMU)", "canonical_geometry.protected_regions[].x_max", "Phase 14d"),
+    ]),
 ]
 
 
@@ -1018,7 +2023,7 @@ def main():
     # Auto-filter
     ws.auto_filter.ref = f"A1:G{row}"
 
-    out_path = Path(__file__).parent.parent / "output" / "template_genome.xlsx"
+    out_path = Path(__file__).parent.parent / "docs" / "template_genome.xlsx"
     out_path.parent.mkdir(exist_ok=True)
     wb.save(str(out_path))
     print(f"Saved: {out_path}")

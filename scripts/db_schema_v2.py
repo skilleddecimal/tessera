@@ -148,6 +148,10 @@ class ShapeElement:
     # Multi-family support (Phase 4)
     family_index: int = 0  # 0 = primary family, 1+ = additional families
 
+    # Companion family assignment (Phase 13b)
+    companion_family_id: Optional[int] = None  # ID of detected companion family
+    companion_member_idx: Optional[int] = None  # Index within the companion family
+
     created_at: str = ""
 
 
@@ -307,6 +311,10 @@ class TemplateDB:
                 -- Multi-family support (Phase 4)
                 family_index INTEGER DEFAULT 0,
 
+                -- Companion family assignment (Phase 13b)
+                companion_family_id INTEGER DEFAULT NULL,
+                companion_member_idx INTEGER DEFAULT NULL,
+
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -359,6 +367,8 @@ class TemplateDB:
             ("content_hint", "TEXT DEFAULT ''"),
             ("element_role", "TEXT"),
             ("family_index", "INTEGER DEFAULT 0"),
+            ("companion_family_id", "INTEGER DEFAULT NULL"),
+            ("companion_member_idx", "INTEGER DEFAULT NULL"),
         ]
         for col_name, col_type in new_cols:
             if col_name not in existing:
@@ -565,8 +575,9 @@ class TemplateDB:
                 text_runs, paragraph_count, line_spacing,
                 space_before, space_after, text_inset,
                 text_wrap, auto_fit, max_chars, content_hint,
-                parent_id, z_order, element_role, family_index, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                parent_id, z_order, element_role, family_index,
+                companion_family_id, companion_member_idx, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             element.id, element.template_id,
             element.semantic_name, element.semantic_pattern,
@@ -585,7 +596,9 @@ class TemplateDB:
             element.space_before, element.space_after, element.text_inset,
             element.text_wrap, element.auto_fit, element.max_chars, element.content_hint,
             element.parent_id, element.z_order, element.element_role,
-            element.family_index, element.created_at or now
+            element.family_index,
+            element.companion_family_id, element.companion_member_idx,
+            element.created_at or now
         ))
 
         conn.commit()
@@ -659,6 +672,8 @@ class TemplateDB:
                 z_order=row['z_order'] or 0,
                 element_role=row['element_role'] if 'element_role' in row.keys() else None,
                 family_index=row['family_index'] if 'family_index' in row.keys() else 0,
+                companion_family_id=row['companion_family_id'] if 'companion_family_id' in row.keys() else None,
+                companion_member_idx=row['companion_member_idx'] if 'companion_member_idx' in row.keys() else None,
                 created_at=row['created_at']
             ))
 
@@ -673,6 +688,38 @@ class TemplateDB:
         """Get only fixed (non-repeatable) elements."""
         elements = self.get_elements(template_id)
         return [e for e in elements if not e.is_repeatable]
+
+    def update_element_field(self, element_id: str, field: str, value) -> None:
+        """Update a single field on a shape element."""
+        # Whitelist of allowed fields to prevent SQL injection
+        allowed = {
+            'companion_family_id', 'companion_member_idx',
+            'element_role', 'family_index', 'stage_index',
+            'semantic_name', 'semantic_pattern', 'element_category',
+            'zone_type', 'is_repeatable',
+        }
+        if field not in allowed:
+            raise ValueError(f"Field '{field}' not in allowed update fields")
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute(
+            f"UPDATE shape_elements SET {field} = ? WHERE id = ?",
+            (value, element_id)
+        )
+        conn.commit()
+        conn.close()
+
+    def update_template_descriptor(self, template_id: str,
+                                    layout_descriptor_json: str) -> None:
+        """Update only the layout_descriptor_json for a template."""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE templates SET layout_descriptor_json = ?, updated_at = ? WHERE id = ?",
+            (layout_descriptor_json, datetime.now().isoformat(), template_id)
+        )
+        conn.commit()
+        conn.close()
 
     # -------------------------------------------------------------------------
     # Relationship Operations
