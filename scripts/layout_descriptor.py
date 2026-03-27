@@ -37,6 +37,7 @@ class ProgressionKind(str, Enum):
     GEOMETRIC = "geometric"
     TWO_CLASS = "two_class"
     CENTERED = "centered"
+    PIECEWISE_LINEAR = "piecewise_linear"
 
 
 @dataclass
@@ -106,6 +107,31 @@ class ProgressionFunction:
             center = round(p["center_x"])
             # Use round() instead of // to avoid ±1 EMU error on odd widths
             return round(center - cx / 2.0)
+
+        elif self.kind == "piecewise_linear":
+            # Phase 5A: Interpolate between stored control points
+            control_points = p.get("control_points", [])
+            if not control_points:
+                return 0
+            if N <= 1:
+                return round(control_points[0][1])
+            t = i / (N - 1)
+            # Find bracketing control points
+            for k in range(len(control_points) - 1):
+                t0, v0 = control_points[k]
+                t1, v1 = control_points[k + 1]
+                if t0 <= t <= t1:
+                    frac = (t - t0) / (t1 - t0) if (t1 - t0) > 1e-9 else 0.5
+                    return round(v0 + frac * (v1 - v0))
+            # Extrapolate using last 2 points (clamped to ±2× slope)
+            if t > control_points[-1][0] and len(control_points) >= 2:
+                t0, v0 = control_points[-2]
+                t1, v1 = control_points[-1]
+                slope = (v1 - v0) / (t1 - t0) if (t1 - t0) > 1e-9 else 0
+                max_slope = abs(slope) * 2
+                slope = max(-max_slope, min(max_slope, slope))
+                return round(v1 + slope * (t - t1))
+            return round(control_points[0][1])
 
         return 0
 
@@ -232,6 +258,10 @@ class LayoutDescriptor:
     grid_cell_cx: int = 0   # uniform cell width
     grid_cell_cy: int = 0   # uniform cell height
 
+    # Phase 7A: Grid cell spanning (irregular grids)
+    # List of {unit_idx, col, row, col_span, row_span} dicts
+    grid_cell_spans: List[Dict] = field(default_factory=list)
+
     # Shape-First type inference (Phase 10B)
     fine_type: str = ""
     type_confidence: float = 0.0
@@ -282,7 +312,10 @@ class LayoutDescriptor:
             "grid_row_positions": self.grid_row_positions,
             "grid_cell_cx": self.grid_cell_cx,
             "grid_cell_cy": self.grid_cell_cy,
+            "grid_cell_spans": self.grid_cell_spans,
             "canonical_geometry": self.canonical_geometry,
+            "fine_type": self.fine_type,
+            "type_confidence": self.type_confidence,
         }
 
     @classmethod
@@ -321,7 +354,10 @@ class LayoutDescriptor:
             grid_row_positions=d.get("grid_row_positions", []),
             grid_cell_cx=d.get("grid_cell_cx", 0),
             grid_cell_cy=d.get("grid_cell_cy", 0),
+            grid_cell_spans=d.get("grid_cell_spans", []),
             canonical_geometry=d.get("canonical_geometry", {}),
+            fine_type=d.get("fine_type", ""),
+            type_confidence=d.get("type_confidence", 0.0),
         )
         return desc
 
@@ -386,12 +422,28 @@ def fit_progression(values: List[int], name: str = "") -> ProgressionFunction:
             "source_N": len(values),
         })
 
-    # Check linear
+    # Check linear — verify R² is reasonable
     deltas = [values[i + 1] - values[i] for i in range(len(values) - 1)]
     delta_avg = sum(deltas) / len(deltas)
-    return ProgressionFunction("linear", {
-        "start": values[0],
-        "step": int(delta_avg),
+
+    # Compute R² for linear fit
+    _linear_pred = [values[0] + i * delta_avg for i in range(len(values))]
+    _mean = sum(values) / len(values)
+    _ss_res = sum((v - p) ** 2 for v, p in zip(values, _linear_pred))
+    _ss_tot = sum((v - _mean) ** 2 for v in values)
+    _r2 = 1 - (_ss_res / _ss_tot) if _ss_tot > 0 else 1.0
+
+    if _r2 >= 0.95:
+        return ProgressionFunction("linear", {
+            "start": values[0],
+            "step": int(delta_avg),
+        })
+
+    # Phase 5A: Piecewise-linear fallback — store raw values as control points
+    N = len(values)
+    control_points = [(i / max(1, N - 1), values[i]) for i in range(N)]
+    return ProgressionFunction("piecewise_linear", {
+        "control_points": control_points,
     })
 
 
@@ -400,13 +452,24 @@ def fit_progression(values: List[int], name: str = "") -> ProgressionFunction:
 # ---------------------------------------------------------------------------
 
 def _read_xfrm(el, tag_prefix: str) -> Optional[Dict]:
-    """Read xfrm transform from a grpSpPr or spPr element."""
+    """Read xfrm transform from a grpSpPr, spPr, or direct p:xfrm element.
+
+    C4 Fix: graphicFrame elements store their transform at p:xfrm directly,
+    not inside spPr. Try multiple paths.
+    """
     if tag_prefix == "grpSp":
         xfrm_path = '{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a'])
+    elif tag_prefix == "graphicFrame":
+        xfrm_path = '{%s}xfrm' % NS['p']
     else:
         xfrm_path = '{%s}spPr/{%s}xfrm' % (NS['p'], NS['a'])
 
     xfrm = el.find(xfrm_path)
+    # Fallback: try other common paths
+    if xfrm is None and tag_prefix != "grpSp":
+        xfrm = el.find('{%s}xfrm' % NS['p'])  # graphicFrame direct
+    if xfrm is None:
+        xfrm = el.find('{%s}spPr/{%s}xfrm' % (NS['a'], NS['a']))  # a: ns inside groups
     if xfrm is None:
         return None
 
@@ -415,9 +478,14 @@ def _read_xfrm(el, tag_prefix: str) -> Optional[Dict]:
     if off is None or ext is None:
         return None
 
+    # Rotation in OOXML is 60,000ths of a degree
+    rot_raw = xfrm.get('rot', '0')
+    rot_deg = int(rot_raw) / 60000.0
+
     result = {
         'x': int(off.get('x', 0)), 'y': int(off.get('y', 0)),
         'cx': int(ext.get('cx', 0)), 'cy': int(ext.get('cy', 0)),
+        'rot': rot_deg,
     }
 
     # Child offset/extent (only for groups)
@@ -488,21 +556,23 @@ def find_parent_group(sp_tree, max_depth: int = 10) -> Optional[etree._Element]:
         for grp_el in grp_children:
             direct_sps = grp_el.findall('{%s}sp' % P)
             if len(direct_sps) >= 3:
+                # Reject groups where ALL children are plain rect (text layout)
+                _trivial_prst = {'rect', 'line', 'straightConnector1', ''}
+                n_nontrivial = sum(
+                    1 for sp in direct_sps
+                    if sp.find('.//{%s}custGeom' % A) is not None
+                    or (sp.find('.//{%s}prstGeom' % A) is not None
+                        and sp.find('.//{%s}prstGeom' % A).get('prst', '')
+                        not in _trivial_prst))
+                if n_nontrivial == 0:
+                    continue
                 n_custom = sum(1 for sp in direct_sps
                                if sp.find('.//{%s}custGeom' % A) is not None)
-                # Skip purely decorative freeform groups (no preset shapes at all)
-                # BUT allow groups where custGeom shapes are stage shapes
-                # (annotated with "Stage" or "Shape" in name, or named "Infographic")
-                if n_custom > len(direct_sps) * 0.5:
-                    # Check if this is an annotated infographic container
-                    grp_name = _grp_name(grp_el).lower()
-                    if 'infographic' not in grp_name:
-                        # Check if children have stage-like names
-                        stage_names = sum(1 for sp in direct_sps
-                                          if 'stage' in _grp_name(sp).lower()
-                                          or 'shape' in _grp_name(sp).lower())
-                        if stage_names < 2:
-                            continue
+                # C12 Fix: Removed name-dependent custGeom rejection.
+                # Freeform shapes ARE valid stage elements in professional templates.
+                # The old gate required names containing "infographic"/"stage"/"shape"
+                # which is anti-universal. The downstream consensus count and
+                # structural similarity checks are sufficient to filter decoratives.
                 direct_grps = grp_el.findall('{%s}grpSp' % P)
                 if direct_grps:
                     # Allow mixed groups if they are annotated infographic containers
@@ -525,6 +595,39 @@ def find_parent_group(sp_tree, max_depth: int = 10) -> Optional[etree._Element]:
     return _check_level(sp_tree, 0)
 
 
+def _has_meaningful_content(grp_el) -> bool:
+    """Check whether a grpSp candidate has meaningful content for an infographic stage.
+
+    A valid stage group should have at least one of:
+    - Text content (txBody with non-empty runs)
+    - Multiple child shapes (>=2)
+    - Nested groups with geometry
+    A single decorative shape with no text is not a stage.
+    """
+    P, A = NS['p'], NS['a']
+    # Count child shapes and groups
+    child_sps = grp_el.findall('{%s}sp' % P)
+    child_grps = grp_el.findall('{%s}grpSp' % P)
+    total_children = len(child_sps) + len(child_grps)
+    if total_children >= 2:
+        return True
+    # Check for text in any descendant
+    for tx in grp_el.iter('{%s}txBody' % A):
+        for r_el in tx.iter('{%s}r' % A):
+            t_el = r_el.find('{%s}t' % A)
+            if t_el is not None and t_el.text and t_el.text.strip():
+                return True
+    for tx in grp_el.iter('{%s}txBody' % P):
+        for r_el in tx.iter('{%s}r' % A):
+            t_el = r_el.find('{%s}t' % A)
+            if t_el is not None and t_el.text and t_el.text.strip():
+                return True
+    # Nested groups with geometry
+    if child_grps:
+        return True
+    return False
+
+
 def _are_similar_groups(groups) -> bool:
     """Check if groups have the same structural signature (child counts by type)."""
     if len(groups) < 2:
@@ -536,6 +639,246 @@ def _are_similar_groups(groups) -> bool:
         signatures.append((n_grp, n_sp))
     # All must share the same signature
     return len(set(signatures)) == 1
+
+
+# ---------------------------------------------------------------------------
+#  Composite Stage Detection — universal multi-shape stage grouping
+# ---------------------------------------------------------------------------
+
+def _create_composite_grpSp(elements, orig_idx_map=None):
+    """Create a virtual grpSp wrapping a band of sp elements into one stage.
+
+    The group gets identity transform (chOff=off, chExt=ext) so children
+    are in slide space.  Generation rescales via ext:chExt ratio.
+
+    If orig_idx_map is provided ({id(el) → int}), each child gets a
+    ``_origIdx`` attribute recording its original spTree position.  This
+    lets the flatten-on-output step restore the original z-order.
+    """
+    P, A = NS['p'], NS['a']
+    xfs = [_read_xfrm(el, "sp") for el in elements]
+    xfs = [xf for xf in xfs if xf is not None]
+    if not xfs:
+        return None
+
+    min_x = min(xf['x'] for xf in xfs)
+    min_y = min(xf['y'] for xf in xfs)
+    max_x = max(xf['x'] + xf['cx'] for xf in xfs)
+    max_y = max(xf['y'] + xf['cy'] for xf in xfs)
+    cx = int(max_x - min_x)
+    cy = int(max_y - min_y)
+    ox, oy = int(min_x), int(min_y)
+
+    grp = etree.Element('{%s}grpSp' % P)
+    nv = etree.SubElement(grp, '{%s}nvGrpSpPr' % P)
+    cnv = etree.SubElement(nv, '{%s}cNvPr' % P)
+    cnv.set('id', '99990')
+    cnv.set('name', '_CompositeBand')
+    etree.SubElement(nv, '{%s}cNvGrpSpPr' % P)
+    etree.SubElement(nv, '{%s}nvPr' % P)
+
+    grp_sp_pr = etree.SubElement(grp, '{%s}grpSpPr' % P)
+    xfrm = etree.SubElement(grp_sp_pr, '{%s}xfrm' % A)
+    off = etree.SubElement(xfrm, '{%s}off' % A)
+    off.set('x', str(ox)); off.set('y', str(oy))
+    ext = etree.SubElement(xfrm, '{%s}ext' % A)
+    ext.set('cx', str(cx)); ext.set('cy', str(cy))
+    ch_off = etree.SubElement(xfrm, '{%s}chOff' % A)
+    ch_off.set('x', str(ox)); ch_off.set('y', str(oy))
+    ch_ext = etree.SubElement(xfrm, '{%s}chExt' % A)
+    ch_ext.set('cx', str(cx)); ch_ext.set('cy', str(cy))
+
+    for el in elements:
+        child = deepcopy(el)
+        if orig_idx_map and id(el) in orig_idx_map:
+            child.set('_origIdx', str(orig_idx_map[id(el)]))
+        grp.append(child)
+    return grp
+
+
+def _try_composite_detection(sp_elements, slide_w=0, slide_h=0, verbose=False,
+                             orig_idx_map=None):
+    """Universal composite stage detection for bare sp elements.
+
+    When many ungrouped shapes form visual 'stages' (e.g., pyramid tiers,
+    layered diagrams), detect the composite structure and wrap each stage's
+    shapes into a virtual grpSp.
+
+    Two complementary strategies:
+      A) Annotation marker detection — find evenly-spaced uniform shapes that
+         mark stage positions, then group body shapes by proximity to markers.
+      B) Spatial band clustering — cluster body shapes into bands along the
+         primary axis using gap analysis.
+
+    orig_idx_map: optional {id(el) → int} mapping each element to its
+        original XML position in spTree.  Passed through to
+        _create_composite_grpSp so the z-order can be restored at output.
+
+    Returns (virtual_groups, originals) or (None, None).
+    """
+    if len(sp_elements) < 6:
+        return None, None
+
+    slide_area = slide_w * slide_h if slide_w and slide_h else 0
+
+    # ── Read transforms, filter tiny / zero-area shapes ──
+    xfs = []
+    valid = []
+    for el in sp_elements:
+        xf = _read_xfrm(el, "sp")
+        if xf is None or xf['cx'] <= 0 or xf['cy'] <= 0:
+            continue
+        area = xf['cx'] * xf['cy']
+        if slide_area and area < slide_area * 0.0005:
+            continue
+        xfs.append(xf)
+        valid.append(el)
+
+    if len(valid) < 6:
+        return None, None
+
+    # ── Strategy A: Annotation Marker Detection ──
+    # Group shapes by approximate dimensions (5 % bucket)
+    bucket_w_unit = max(slide_w * 0.05, 100000) if slide_w else 100000
+    bucket_h_unit = max(slide_h * 0.05, 100000) if slide_h else 100000
+    dim_groups = {}
+    for i, xf in enumerate(xfs):
+        key = (round(xf['cx'] / bucket_w_unit), round(xf['cy'] / bucket_h_unit))
+        dim_groups.setdefault(key, []).append(i)
+
+    best_markers = None
+    best_marker_score = 0
+
+    for key, member_indices in dim_groups.items():
+        if len(member_indices) < 3:
+            continue
+        for axis in ('y', 'x'):
+            dim_key = 'cy' if axis == 'y' else 'cx'
+            positions = sorted(
+                (xfs[i][axis] + xfs[i][dim_key] / 2, i) for i in member_indices)
+            gaps = [positions[j + 1][0] - positions[j][0]
+                    for j in range(len(positions) - 1)]
+            if not gaps:
+                continue
+            avg_gap = sum(gaps) / len(gaps)
+            if avg_gap <= 0:
+                continue
+            # All gaps within 35 % of average → evenly spaced
+            max_dev = max(abs(g - avg_gap) for g in gaps)
+            gap_cv = max_dev / avg_gap
+            if gap_cv < 0.35:
+                score = len(member_indices) * (1 - gap_cv)
+                if score > best_marker_score:
+                    best_marker_score = score
+                    best_markers = {
+                        'axis': axis,
+                        'count': len(member_indices),
+                        'positions': [p[0] for p in positions],
+                        'member_indices': set(p[1] for p in positions),
+                    }
+
+    if best_markers is not None and best_markers['count'] >= 3:
+        n_stages = best_markers['count']
+        marker_pos = best_markers['positions']
+        axis = best_markers['axis']
+        marker_idx = best_markers['member_indices']
+        dim_key = 'cy' if axis == 'y' else 'cx'
+
+        body = [(valid[i], xfs[i]) for i in range(len(valid))
+                if i not in marker_idx]
+
+        if len(body) >= n_stages:
+            bands = [[] for _ in range(n_stages)]
+            for el, xf in body:
+                center = xf[axis] + xf[dim_key] / 2
+                best_b = min(range(n_stages),
+                             key=lambda b: abs(center - marker_pos[b]))
+                bands[best_b].append(el)
+
+            non_empty = sum(1 for b in bands if b)
+            if non_empty >= max(2, n_stages * 0.7):
+                vgroups = []
+                for band_els in bands:
+                    if not band_els:
+                        continue
+                    vg = _create_composite_grpSp(band_els, orig_idx_map)
+                    if vg is not None:
+                        vgroups.append(vg)
+                if len(vgroups) >= 2:
+                    if verbose:
+                        print(f"  Composite detection (markers): {n_stages} stages "
+                              f"from {len(valid)} shapes, "
+                              f"{len(marker_idx)} markers on {axis}-axis")
+                    return vgroups, sp_elements
+
+    # ── Strategy B: Spatial Band Clustering (fallback) ──
+    # Try both axes; for each, find the K that best separates bands.
+    best_result = None
+    best_band_score = 0
+
+    for axis in ('y', 'x'):
+        dim_key = 'cy' if axis == 'y' else 'cx'
+        centers = sorted(
+            (xfs[i][axis] + xfs[i][dim_key] / 2, i) for i in range(len(valid)))
+        if len(centers) < 4:
+            continue
+
+        gaps = [(centers[j + 1][0] - centers[j][0], j)
+                for j in range(len(centers) - 1)]
+
+        # Try different K values (number of bands)
+        for K in range(2, min(len(valid) // 2 + 1, 13)):
+            if K - 1 > len(gaps):
+                break
+            # Pick the K-1 largest gaps as band boundaries
+            sorted_gaps = sorted(gaps, key=lambda g: -g[0])
+            boundary_positions = sorted(g[1] for g in sorted_gaps[:K - 1])
+
+            # Form bands
+            bands = []
+            start = 0
+            for bp in boundary_positions:
+                band_indices = [centers[j][1] for j in range(start, bp + 1)]
+                bands.append(band_indices)
+                start = bp + 1
+            bands.append([centers[j][1] for j in range(start, len(centers))])
+
+            # Score: avg shapes per band (want >1) × consistency
+            sizes = [len(b) for b in bands]
+            avg_per_band = sum(sizes) / len(sizes)
+            if avg_per_band < 1.8:
+                continue
+            # Consistency: coefficient of variation of band sizes
+            mean_s = avg_per_band
+            std_s = (sum((s - mean_s) ** 2 for s in sizes) / len(sizes)) ** 0.5
+            cv = std_s / mean_s if mean_s > 0 else 1.0
+            # Between-gap / within-spread ratio
+            boundary_gap_sum = sum(sorted_gaps[i][0] for i in range(min(K - 1, len(sorted_gaps))))
+            remaining_gap_sum = sum(g[0] for g in gaps) - boundary_gap_sum
+            ratio = boundary_gap_sum / max(remaining_gap_sum, 1)
+
+            score = avg_per_band * (1 - cv * 0.5) * ratio
+            if score > best_band_score:
+                best_band_score = score
+                best_result = (axis, K, bands)
+
+    if best_result is not None:
+        axis, K, bands = best_result
+        vgroups = []
+        for band_indices in bands:
+            band_els = [valid[i] for i in band_indices]
+            if not band_els:
+                continue
+            vg = _create_composite_grpSp(band_els, orig_idx_map)
+            if vg is not None:
+                vgroups.append(vg)
+        if len(vgroups) >= 2:
+            if verbose:
+                print(f"  Composite detection (bands): {len(vgroups)} stages "
+                      f"from {len(valid)} shapes on {axis}-axis")
+            return vgroups, sp_elements
+
+    return None, None
 
 
 def _wrap_sp_as_group(sp_el, xf_dict):
@@ -579,7 +922,8 @@ def _make_virtual_wrapper(stage_groups):
     min_x = min_y = float('inf')
     max_r = max_b = 0
     for g in stage_groups:
-        xf = _read_xfrm(g, "grpSp")
+        tag = g.tag.split('}')[-1] if '}' in g.tag else g.tag
+        xf = _read_xfrm(g, "grpSp" if tag == "grpSp" else "sp")
         if xf:
             min_x = min(min_x, xf['x'])
             min_y = min(min_y, xf['y'])
@@ -616,7 +960,236 @@ def _make_virtual_wrapper(stage_groups):
     return wrapper
 
 
-def find_repeating_structure(sp_tree):
+# ---------------------------------------------------------------------------
+#  Convergence Point Model — radial detection helpers
+# ---------------------------------------------------------------------------
+
+def _get_path_signature(sp):
+    """Rotation-invariant structural fingerprint for any sp shape.
+
+    For custGeom: sequence of command_type:point_count (path data is in local
+    coordinates, so rotation doesn't change the signature).
+    For prstGeom: 'prst:<type_name>' — shapes with the same preset type are
+    structurally identical (e.g. 'prst:ellipse', 'prst:blockArc').
+    Returns None for shapes with neither geometry type.
+    """
+    A = NS['a']
+    cg = sp.find('.//{%s}custGeom' % A)
+    if cg is not None:
+        pl = cg.find('{%s}pathLst' % A)
+        if pl is None:
+            return None
+        sig_parts = []
+        for path_el in pl.findall('{%s}path' % A):
+            for child in path_el:
+                cmd = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+                n_pts = len(child.findall('{%s}pt' % A))
+                sig_parts.append(f'{cmd}:{n_pts}')
+        return '|'.join(sig_parts) if sig_parts else None
+
+    # prstGeom — preset geometry shapes (ellipse, pie, blockArc, etc.)
+    # Exclude generic/text-box presets that are too common to be infographic stages.
+    _PRST_EXCLUDE = {
+        'rect', 'line', 'straightConnector1', 'bentConnector3',
+    }
+    pg = sp.find('.//{%s}prstGeom' % A)
+    if pg is not None:
+        prst_type = pg.get('prst', '')
+        if prst_type and prst_type not in _PRST_EXCLUDE:
+            return f'prst:{prst_type}'
+
+    return None
+
+
+def _circle_fit_radial(centers):
+    """Fit circle to N >= 3 centers.  Returns (cx, cy, mean_r, r_cv, gap_cv) or None.
+
+    r_cv  = coefficient of variation of radii  (0 = perfect circle)
+    gap_cv = coefficient of variation of angular gaps (0 = perfectly even spacing)
+    """
+    n = len(centers)
+    if n < 3:
+        return None
+    cx = sum(c[0] for c in centers) / n
+    cy = sum(c[1] for c in centers) / n
+    radii = [math.hypot(c[0] - cx, c[1] - cy) for c in centers]
+    mean_r = sum(radii) / n
+    if mean_r == 0:
+        return None
+    r_cv = (sum((r - mean_r) ** 2 for r in radii) / n) ** 0.5 / mean_r
+
+    angles = sorted([math.degrees(math.atan2(c[1] - cy, c[0] - cx))
+                     for c in centers])
+    gaps = []
+    for j in range(n):
+        gap = angles[(j + 1) % n] - angles[j]
+        if gap <= 0:
+            gap += 360
+        gaps.append(gap)
+    mean_gap = 360 / n
+    gap_cv = (sum((g - mean_gap) ** 2 for g in gaps) / n) ** 0.5 / mean_gap
+
+    return cx, cy, mean_r, r_cv, gap_cv
+
+
+def _effective_bbox(sxf):
+    """Compute effective axis-aligned bounding box for a possibly-rotated shape.
+
+    When a shape has a rotation attribute, the axis-aligned bounding box of
+    the rotated corners differs from the raw x/y/cx/cy.  Returns
+    (eff_x, eff_y, eff_cx, eff_cy) — always in EMU.
+    """
+    import math
+    x, y, cx, cy = sxf['x'], sxf['y'], sxf['cx'], sxf['cy']
+    rot_deg = sxf.get('rot', 0)
+    if rot_deg == 0:
+        return x, y, cx, cy
+    rot_rad = math.radians(rot_deg)
+    cos_r, sin_r = math.cos(rot_rad), math.sin(rot_rad)
+    center_x, center_y = x + cx / 2, y + cy / 2
+    corners = [(x, y), (x + cx, y), (x + cx, y + cy), (x, y + cy)]
+    rot_corners = []
+    for px, py in corners:
+        dx, dy = px - center_x, py - center_y
+        rot_corners.append((center_x + dx * cos_r - dy * sin_r,
+                            center_y + dx * sin_r + dy * cos_r))
+    eff_x = min(c[0] for c in rot_corners)
+    eff_y = min(c[1] for c in rot_corners)
+    eff_cx = max(c[0] for c in rot_corners) - eff_x
+    eff_cy = max(c[1] for c in rot_corners) - eff_y
+    return eff_x, eff_y, eff_cx, eff_cy
+
+
+def _spatial_density_filter(elements_with_xfrm):
+    """Keep only the largest spatially-connected cluster of shapes.
+
+    Builds a connectivity graph using effective (rotated) bounding boxes
+    with 25% gap tolerance, then returns only the shapes in the largest
+    connected component.  Isolated decorative shapes are filtered out.
+
+    Args:
+        elements_with_xfrm: list of (element, sxf_dict) tuples
+
+    Returns:
+        Filtered list of (element, sxf_dict) tuples — largest connected component.
+    """
+    if len(elements_with_xfrm) < 2:
+        return elements_with_xfrm
+
+    # Compute effective bboxes
+    ebbs = []
+    for el, sxf in elements_with_xfrm:
+        ex, ey, ecx, ecy = _effective_bbox(sxf)
+        ebbs.append((ex, ey, ecx, ecy))
+
+    # Gap tolerance: 25% of average effective shape dimension
+    avg_dim = sum(e[2] + e[3] for e in ebbs) / (2 * len(ebbs))
+    gap = avg_dim * 0.25
+
+    # Build adjacency via bbox overlap (with gap tolerance)
+    neighbors = [[] for _ in range(len(ebbs))]
+    for i in range(len(ebbs)):
+        ax1, ay1 = ebbs[i][0] - gap, ebbs[i][1] - gap
+        ax2 = ebbs[i][0] + ebbs[i][2] + gap
+        ay2 = ebbs[i][1] + ebbs[i][3] + gap
+        for j in range(i + 1, len(ebbs)):
+            bx1, by1 = ebbs[j][0], ebbs[j][1]
+            bx2 = ebbs[j][0] + ebbs[j][2]
+            by2 = ebbs[j][1] + ebbs[j][3]
+            if ax1 <= bx2 and ax2 >= bx1 and ay1 <= by2 and ay2 >= by1:
+                neighbors[i].append(j)
+                neighbors[j].append(i)
+
+    # BFS — find all connected components
+    visited = [False] * len(ebbs)
+    components = []
+    for start in range(len(ebbs)):
+        if visited[start]:
+            continue
+        queue = [start]
+        visited[start] = True
+        component = []
+        while queue:
+            node = queue.pop(0)
+            component.append(node)
+            for nb in neighbors[node]:
+                if not visited[nb]:
+                    visited[nb] = True
+                    queue.append(nb)
+        components.append(component)
+
+    largest = max(components, key=len)
+    return [elements_with_xfrm[i] for i in largest]
+
+
+def _collect_training_sample(sp_tree, slide_w, slide_h, label, source,
+                             slide_index=0, confidence=0.0):
+    """Auto-collect a labeled feature vector for ML training.
+
+    Runs the universal element_classifier → feature_extractor pipeline on
+    the spTree, pairs the resulting 90-feature vector with the detected
+    label, and appends to data/training/auto_collected.json.
+
+    Called automatically at the end of learn().  Silently swallows all
+    errors so it never disrupts the learn pipeline.
+    """
+    import json as _json
+    import os as _os
+
+    out_dir = _os.path.join(_os.path.dirname(__file__), '..', 'data', 'training')
+    out_path = _os.path.join(out_dir, 'auto_collected.json')
+    _os.makedirs(out_dir, exist_ok=True)
+
+    # Extract features via universal path
+    from scripts.element_classifier import get_stage_elements
+    from scripts.feature_extractor import extract_slide_features
+
+    stages, all_elems = get_stage_elements(sp_tree, slide_w or 12192000,
+                                            slide_h or 6858000)
+    if len(stages) < 1:
+        return
+
+    stage_els = [s.element for s in stages]
+    all_els = [e.element for e in all_elems]
+    feats = extract_slide_features(sp_tree, slide_w or 12192000,
+                                   slide_h or 6858000, stage_els, all_els)
+
+    # Map fine_type to family label for training
+    _FINE_TO_FAMILY = {
+        'chevron_process': 'chevron', 'chevron': 'chevron',
+        'funnel': 'funnel', 'pyramid': 'pyramid',
+        'horizontal_process': 'linear', 'list': 'list',
+        'cycle_circular_arrows': 'cycle', 'radial_hub_spoke': 'radial',
+        'matrix': 'matrix', 'quadrant': 'grid',
+        'hierarchy': 'hierarchy', 'org_chart': 'hierarchy',
+        'network': 'network', 'timeline_linear': 'timeline',
+    }
+    family_label = _FINE_TO_FAMILY.get(label, label)
+
+    record = dict(feats)
+    record['_label'] = family_label
+    record['_source'] = f"{_os.path.basename(str(source))}_slide{slide_index}"
+    record['_confidence'] = confidence
+
+    # Append to JSON array (read-modify-write)
+    existing = []
+    if _os.path.exists(out_path):
+        try:
+            with open(out_path, 'r') as f:
+                existing = _json.load(f)
+        except (ValueError, _json.JSONDecodeError):
+            existing = []
+
+    # Dedup by source key
+    source_key = record['_source']
+    existing = [r for r in existing if r.get('_source') != source_key]
+    existing.append(record)
+
+    with open(out_path, 'w') as f:
+        _json.dump(existing, f, indent=2)
+
+
+def find_repeating_structure(sp_tree, slide_w=0, slide_h=0):
     """Find repeating units in the slide tree.
 
     Tries strategies in order:
@@ -627,25 +1200,167 @@ def find_repeating_structure(sp_tree):
     group (e.g., "Full Infographic"), that's the correct parent. Strategy 2
     only fires when no real wrapper exists (stages are direct sp_tree children).
 
+    Args:
+        sp_tree: The spTree element from the slide XML.
+        slide_w: Slide width in EMU (for background filtering). 0 = skip filter.
+        slide_h: Slide height in EMU (for background filtering). 0 = skip filter.
+
     Returns:
         (parent_grp, is_virtual, original_elements)
         - parent_grp: Group containing repeating units (real or virtual wrapper)
         - is_virtual: True if parent_grp is a synthetic wrapper over top-level siblings
         - original_elements: List of original sp_tree children that were wrapped (empty if not virtual)
     """
+    slide_area = slide_w * slide_h if slide_w and slide_h else 0
+
+    # Tag every top-level element with its original XML index directly
+    # on the element.  This survives lxml proxy instability (id() is NOT
+    # stable) and deepcopy operations.  _create_composite_grpSp preserves
+    # these tags so _flatten_to_sptree can restore interleaved z-order.
+    _sp_idx = 0
+    for _oiel in sp_tree:
+        _otag = _oiel.tag.split('}')[-1] if '}' in _oiel.tag else _oiel.tag
+        if _otag in ('sp', 'grpSp', 'cxnSp', 'pic', 'graphicFrame'):
+            _oiel.set('_origIdx', str(_sp_idx))
+            _sp_idx += 1
+
     # Collect all top-level grpSp elements and their structural signatures
+    # Phase 18: Size-aware clustering — sub-cluster by area within each
+    # (n_grp, n_sp) bucket so groups with same child counts but very
+    # different sizes (e.g. stage units vs icon groups) stay separate.
     top_groups = []
-    sig_map = {}
+    _raw_sig_map = {}  # (n_grp, n_sp) -> [(el, area), ...]
     for el in sp_tree:
         tag = el.tag.split('}')[-1] if '}' in el.tag else el.tag
         if tag == 'grpSp':
+            gxf = _read_xfrm(el, "grpSp")
+            area = gxf['cx'] * gxf['cy'] if gxf else 0
+            # I-1: Skip full-slide background groups (>70% of slide area)
+            if slide_area and area > slide_area * 0.70:
+                continue
             top_groups.append(el)
             n_grp = len(el.findall('{%s}grpSp' % NS['p']))
             n_sp = len(el.findall('{%s}sp' % NS['p']))
             sig = (n_grp, n_sp)
-            if sig not in sig_map:
-                sig_map[sig] = []
-            sig_map[sig].append(el)
+            if sig not in _raw_sig_map:
+                _raw_sig_map[sig] = []
+            _raw_sig_map[sig].append((el, area))
+
+    # Sub-cluster each signature bucket by area: sort by area, split where
+    # consecutive ratio exceeds 2x.  This separates e.g. 1.5M×1.5M stage
+    # groups from 550K×550K icon groups even though both have sig (0, 2).
+    sig_map = {}
+    _el_to_sig = {}  # el id -> sig key (for parent_sig lookup)
+    for base_sig, members in _raw_sig_map.items():
+        members.sort(key=lambda x: x[1])
+        cluster_start = 0
+        sub_idx = 0
+        for i in range(1, len(members)):
+            prev_area = members[i - 1][1] if members[i - 1][1] > 0 else 1
+            if members[i][1] / prev_area > 2.0:
+                key = (*base_sig, sub_idx)
+                sig_map[key] = [m[0] for m in members[cluster_start:i]]
+                for m in members[cluster_start:i]:
+                    _el_to_sig[id(m[0])] = key
+                cluster_start = i
+                sub_idx += 1
+        key = (*base_sig, sub_idx)
+        sig_map[key] = [m[0] for m in members[cluster_start:]]
+        for m in members[cluster_start:]:
+            _el_to_sig[id(m[0])] = key
+
+    # Pre-compute element classifier stage count for Strategy 4 validation.
+    # This runs once and is reused both as a validation check and as a fallback.
+    _ec_stages = []
+    try:
+        from element_classifier import get_stage_elements as _ec_get_stages
+        _ec_stages, _ = _ec_get_stages(sp_tree, slide_w or 12192000,
+                                       slide_h or 6858000)
+    except Exception:
+        pass
+
+    # --- Early radial sp detection ---
+    # Run Convergence Point + cross-signature merge on top-level sp shapes
+    # BEFORE Strategy 1/2, so radial freeforms take precedence over grpSp
+    # companion groups that happen to match find_parent_group.
+    _early_radial_sp = None  # (originals_list, avg_area) if radial found
+    _early_top_sp = []
+    _early_sp_min_area = int(slide_area * 0.001) if slide_area else 200000 * 200000
+    for _el in sp_tree:
+        _tag = _el.tag.split('}')[-1] if '}' in _el.tag else _el.tag
+        if _tag == 'sp':
+            _sxf = _read_xfrm(_el, "sp")
+            if _sxf and _sxf['cx'] > 0 and _sxf['cy'] > 0:
+                _a = _sxf['cx'] * _sxf['cy']
+                if slide_area and _a > slide_area * 0.70:
+                    continue
+                if _a < _early_sp_min_area:
+                    continue
+                _early_top_sp.append((_el, _sxf))
+
+    if len(_early_top_sp) >= 3:
+        import hashlib
+        from collections import defaultdict as _ddict
+        _early_by_sig = _ddict(list)
+        for _el, _sxf in _early_top_sp:
+            _sig = _get_path_signature(_el)
+            if _sig is not None:
+                _sh = hashlib.md5(_sig.encode()).hexdigest()[:8]
+                _ctr = (_sxf['x'] + _sxf['cx'] / 2.0,
+                        _sxf['y'] + _sxf['cy'] / 2.0)
+                _early_by_sig[_sh].append((_el, _sxf, _ctr))
+
+        # Per-signature check
+        _early_best = None
+        _early_best_n = 0
+        _early_best_area = 0
+        for _sh, _mems in _early_by_sig.items():
+            if len(_mems) < 3:
+                continue
+            _ctrs = [m[2] for m in _mems]
+            _fit = _circle_fit_radial(_ctrs)
+            if _fit is None:
+                continue
+            if _fit[3] < 0.10 and _fit[4] < 0.25:
+                _avg_a = sum(m[1]['cx'] * m[1]['cy'] for m in _mems) / len(_mems)
+                if (len(_mems) > _early_best_n or
+                        (len(_mems) == _early_best_n and _avg_a > _early_best_area)):
+                    _early_best = [m[0] for m in _mems]
+                    _early_best_n = len(_mems)
+                    _early_best_area = _avg_a
+
+        # Cross-signature merge
+        _all_cg = [(el, sxf, ctr) for mems in _early_by_sig.values()
+                    for (el, sxf, ctr) in mems]
+        if len(_all_cg) >= 4:
+            _sorted_cg = sorted(_all_cg, key=lambda m: m[1]['cx'] * m[1]['cy'])
+            _aclusters = [[_sorted_cg[0]]]
+            for _m in _sorted_cg[1:]:
+                _pa = _aclusters[-1][-1][1]['cx'] * _aclusters[-1][-1][1]['cy']
+                _ca = _m[1]['cx'] * _m[1]['cy']
+                if _pa > 0 and _ca / _pa > 1.4:
+                    _aclusters.append([_m])
+                else:
+                    _aclusters[-1].append(_m)
+            for _ac in _aclusters:
+                if len(_ac) < 3:
+                    continue
+                if _early_best is not None and len(_ac) < _early_best_n:
+                    continue
+                _ctrs = [m[2] for m in _ac]
+                _fit = _circle_fit_radial(_ctrs)
+                if _fit is None:
+                    continue
+                if _fit[3] < 0.12 and _fit[4] < 0.30:
+                    _avg_a = sum(m[1]['cx'] * m[1]['cy'] for m in _ac) / len(_ac)
+                    if (len(_ac) > _early_best_n or
+                            (len(_ac) == _early_best_n and _avg_a > _early_best_area)):
+                        _early_best = [m[0] for m in _ac]
+                        _early_best_n = len(_ac)
+                        _early_best_area = _avg_a
+
+        if _early_best is not None and _early_best_n >= 3:
+            _early_radial_sp = (_early_best, _early_best_area)
 
     # Strategy 1 & 2: try existing logic first (real wrapper groups)
     parent = find_parent_group(sp_tree)
@@ -656,25 +1371,51 @@ def find_repeating_structure(sp_tree):
         # with all similar siblings is the correct grouping.
         is_top_level = any(parent is g for g in top_groups)
         if is_top_level and sig_map:
-            parent_n_grp = len(parent.findall('{%s}grpSp' % NS['p']))
-            parent_n_sp = len(parent.findall('{%s}sp' % NS['p']))
-            parent_sig = (parent_n_grp, parent_n_sp)
-            similar_siblings = sig_map.get(parent_sig, [])
+            # Phase 18: Use area-aware sig from _el_to_sig
+            parent_sig = _el_to_sig.get(id(parent))
+            similar_siblings = sig_map.get(parent_sig, []) if parent_sig else []
             # If there are more similar siblings than sub-groups inside
             # the parent, the siblings ARE the stages, not the parent's children
+            parent_n_grp = len(parent.findall('{%s}grpSp' % NS['p']))
             if len(similar_siblings) > parent_n_grp and len(similar_siblings) >= 2:
+                # Override: if early radial detection found more sp stages
+                # than this grpSp sibling cluster, prefer the radial shapes
+                if (_early_radial_sp is not None and
+                        _early_radial_sp[0] is not None and
+                        len(_early_radial_sp[0]) > len(similar_siblings)):
+                    wrapper = _make_virtual_wrapper(_early_radial_sp[0])
+                    return wrapper, True, _early_radial_sp[0]
                 wrapper = _make_virtual_wrapper(similar_siblings)
                 return wrapper, True, similar_siblings
 
+        # Strategy 4a: Validate Strategy 1 against element classifier.
+        # Only fires when the parent contains ONLY flat sp children (no grpSp
+        # sub-groups).  When grpSp children exist, Strategy 1 already found
+        # structured stage groups and should be trusted.
+        parent_n_grp = len(parent.findall('{%s}grpSp' % NS['p']))
+        if _ec_stages and parent_n_grp < 2:
+            parent_sp = parent.findall('{%s}sp' % NS['p'])
+            if len(_ec_stages) > len(parent_sp) and len(_ec_stages) >= 3:
+                ec_originals = [s.element for s in _ec_stages]
+                wrapper = _make_virtual_wrapper(ec_originals)
+                return wrapper, True, ec_originals
+
         return parent, False, []
 
-    # Strategy 3: Virtual wrapper for top-level sibling groups.
+    # Strategy 3: Virtual wrapper for top-level sibling groups/shapes.
     # Only fires when no real wrapper group exists.
+
+    # 3a: Find best grpSp cluster
+    best_grp_cluster = None
+    best_grp_area = 0
     if sig_map:
-        # Among clusters with ≥2 members, prefer the one whose groups are
-        # LARGEST by area. Card groups (stages) are typically much bigger
-        # than icon groups or decorative sub-elements.
         candidate_clusters = [c for c in sig_map.values() if len(c) >= 2]
+        # I-6: Filter each cluster to only include groups with meaningful content
+        candidate_clusters = [
+            [g for g in c if _has_meaningful_content(g)]
+            for c in candidate_clusters
+        ]
+        candidate_clusters = [c for c in candidate_clusters if len(c) >= 2]
         if candidate_clusters:
             def _cluster_avg_area(cluster):
                 areas = []
@@ -684,71 +1425,394 @@ def find_repeating_structure(sp_tree):
                         areas.append(gxf['cx'] * gxf['cy'])
                 return sum(areas) / len(areas) if areas else 0
 
-            best_cluster = max(candidate_clusters, key=_cluster_avg_area)
+            best_grp_cluster = max(candidate_clusters, key=_cluster_avg_area)
+            best_grp_area = _cluster_avg_area(best_grp_cluster)
 
-            # Expand cluster: include any other top-level elements with matching
-            # SIZE even if their internal structure or tag differs.
-            # Card groups in the same infographic typically share the same
-            # bounding box size even when internal layout varies. Some cards
-            # are standalone sp (roundRect backgrounds) rather than grpSp.
+    # 3b: Find best sp cluster.
+    #
+    # First try Convergence Point Model (path signature + circle-fit) for
+    # radial detection — this handles rotated custGeom stages where dimension
+    # clustering fails.  Falls through to dimension clustering if no radial
+    # cluster is found.
+    best_sp_cluster = None
+    best_sp_originals = []
+    best_sp_area = 0
+    _sp_is_radial = False  # True when sp cluster found via circle-fit
+    _top_sp = []
+    # I-5: Slide-relative minimum area (0.1% of slide) instead of absolute EMU
+    _sp_min_area = int(slide_area * 0.001) if slide_area else 200000 * 200000
+    for el in sp_tree:
+        tag = el.tag.split('}')[-1] if '}' in el.tag else el.tag
+        if tag == 'sp':
+            sxf = _read_xfrm(el, "sp")
+            if sxf and sxf['cx'] > 0 and sxf['cy'] > 0:
+                area = sxf['cx'] * sxf['cy']
+                # I-1: Skip full-slide background shapes (>70% of slide area)
+                if slide_area and area > slide_area * 0.70:
+                    continue
+                # I-5: Skip shapes below relative minimum area
+                if area < _sp_min_area:
+                    continue
+                _top_sp.append((el, sxf))
+
+    # --- Convergence Point: Path Signature + Circle-Fit ---
+    if len(_top_sp) >= 3:
+        import hashlib
+        from collections import defaultdict as _ddict
+        _by_sig = _ddict(list)
+        for el, sxf in _top_sp:
+            # Area filtering already done above (I-1, I-5)
+            sig = _get_path_signature(el)
+            if sig is not None:
+                sig_hash = hashlib.md5(sig.encode()).hexdigest()[:8]
+                center = (sxf['x'] + sxf['cx'] / 2.0,
+                          sxf['y'] + sxf['cy'] / 2.0)
+                _by_sig[sig_hash].append((el, sxf, center))
+
+        # Check each signature group for radial arrangement
+        _best_radial = None
+        _best_radial_n = 0
+        for _sig_h, members in _by_sig.items():
+            if len(members) < 3:
+                continue
+            _centers = [m[2] for m in members]
+            _fit = _circle_fit_radial(_centers)
+            if _fit is None:
+                continue
+            _cx, _cy, _mean_r, _r_cv, _gap_cv = _fit
+            if _r_cv < 0.10 and _gap_cv < 0.25:
+                # Valid radial ring — prefer largest group, then outermost
+                if (len(members) > _best_radial_n or
+                    (len(members) == _best_radial_n and
+                     _best_radial is not None and _mean_r > _best_radial[4])):
+                    _best_radial = (_sig_h, members, _cx, _cy, _mean_r,
+                                   _r_cv, _gap_cv)
+                    _best_radial_n = len(members)
+
+        if _best_radial is not None:
+            _sig_h, members, _, _, _, _r_cv, _gap_cv = _best_radial
+            best_sp_originals = [m[0] for m in members]
+            best_sp_cluster = [(m[0], m[1]) for m in members]
+            best_sp_area = sum(m[1]['cx'] * m[1]['cy']
+                               for m in members) / len(members)
+            _sp_is_radial = True
+
+        # --- Cross-signature radial merge ---
+        # When path signatures split visually identical shapes (e.g., one
+        # extra cubicBezTo segment due to PowerPoint re-tessellation), the
+        # per-signature groups are too small.  Merge shapes by area
+        # similarity and re-check circle-fit to recover the full ring.
+        _all_custgeom = [(el, sxf, ctr) for members in _by_sig.values()
+                         for (el, sxf, ctr) in members]
+        if len(_all_custgeom) >= 4:
+            # Cluster by area (40% ratio threshold)
+            _sorted = sorted(_all_custgeom, key=lambda m: m[1]['cx'] * m[1]['cy'])
+            _area_clusters = [[_sorted[0]]]
+            for _m in _sorted[1:]:
+                _prev_a = _area_clusters[-1][-1][1]['cx'] * _area_clusters[-1][-1][1]['cy']
+                _cur_a = _m[1]['cx'] * _m[1]['cy']
+                if _prev_a > 0 and _cur_a / _prev_a > 1.4:
+                    _area_clusters.append([_m])
+                else:
+                    _area_clusters[-1].append(_m)
+
+            for _ac in _area_clusters:
+                if len(_ac) < 3:
+                    continue
+                # Skip if this cluster has fewer members than the current best
+                if (best_sp_cluster is not None and
+                        len(_ac) < len(best_sp_cluster)):
+                    continue
+                _ac_centers = [m[2] for m in _ac]
+                _ac_fit = _circle_fit_radial(_ac_centers)
+                if _ac_fit is None:
+                    continue
+                _ac_cx, _ac_cy, _ac_mr, _ac_rcv, _ac_gcv = _ac_fit
+                if _ac_rcv < 0.12 and _ac_gcv < 0.30:
+                    _ac_area = sum(m[1]['cx'] * m[1]['cy']
+                                   for m in _ac) / len(_ac)
+                    # Prefer: more members, then larger avg area
+                    _cur_n = len(best_sp_cluster) if best_sp_cluster else 0
+                    if (len(_ac) > _cur_n or
+                            (len(_ac) == _cur_n and _ac_area > best_sp_area)):
+                        best_sp_originals = [m[0] for m in _ac]
+                        best_sp_cluster = [(m[0], m[1]) for m in _ac]
+                        best_sp_area = _ac_area
+                        _sp_is_radial = True
+
+        # Stacked concentric detection: shapes with the same signature at
+        # the same center (e.g., concentric blockArcs, pie slices, stacked
+        # ellipses). Circle-fit returns None because mean_r=0 for these.
+        if best_sp_cluster is None:
+            for _sig_h, members in _by_sig.items():
+                if len(members) < 3:
+                    continue
+                _centers = [m[2] for m in members]
+                mcx = sum(c[0] for c in _centers) / len(_centers)
+                mcy = sum(c[1] for c in _centers) / len(_centers)
+                # Check if all centers are within 5% of average shape dim
+                avg_dim = sum(m[1]['cx'] + m[1]['cy']
+                              for m in members) / (2 * len(members))
+                if avg_dim == 0:
+                    continue
+                max_spread = max(
+                    math.hypot(c[0] - mcx, c[1] - mcy) for c in _centers)
+                if max_spread < avg_dim * 0.05:
+                    # All shapes at same center — stacked concentric
+                    if len(members) > (len(best_sp_cluster) if best_sp_cluster else 0):
+                        best_sp_originals = [m[0] for m in members]
+                        best_sp_cluster = [(m[0], m[1]) for m in members]
+                        best_sp_area = sum(
+                            m[1]['cx'] * m[1]['cy']
+                            for m in members) / len(members)
+
+    # --- Fallback: Dimension clustering (for funnels/pyramids) ---
+    if len(_top_sp) >= 3 and best_sp_cluster is None:
+        dim_tol = 0.05  # 5% tolerance on the shared dimension
+
+        A = NS['a']
+
+        def _has_infographic_geometry(cluster):
+            """Check that at least one shape in the cluster has non-trivial
+            geometry (custGeom, or a prstGeom that isn't a plain rect/line).
+            Clusters of only plain rectangles are text layouts, not infographics.
+            """
+            _trivial = {'rect', 'line', 'straightConnector1', 'bentConnector3'}
+            for el, _ in cluster:
+                if el.find('.//{%s}custGeom' % A) is not None:
+                    return True
+                pg = el.find('.//{%s}prstGeom' % A)
+                if pg is not None:
+                    prst = pg.get('prst', '')
+                    if prst and prst not in _trivial:
+                        return True
+            return False
+
+        for dim_key, other_key in [('cy', 'cx'), ('cx', 'cy')]:
+            # Group by shared dimension (area filtering already done above)
+            _by_dim = {}
+            for el, sxf in _top_sp:
+                val = sxf[dim_key]
+                placed = False
+                for ref_val in list(_by_dim.keys()):
+                    if abs(val - ref_val) / max(ref_val, 1) < dim_tol:
+                        _by_dim[ref_val].append((el, sxf))
+                        placed = True
+                        break
+                if not placed:
+                    _by_dim[val] = [(el, sxf)]
+
+            for _dim_val, members in _by_dim.items():
+                if len(members) < 3:
+                    continue
+                # Reject clusters of only plain rectangles (text layouts)
+                if not _has_infographic_geometry(members):
+                    continue
+                avg_area = sum(s['cx'] * s['cy'] for _, s in members) / len(members)
+                if avg_area > best_sp_area:
+                    best_sp_area = avg_area
+                    best_sp_originals = [el for el, _ in members]
+                    best_sp_cluster = members
+
+    # I-2: Apply spatial density filter to sp cluster — keep only the
+    # largest spatially-connected component, discard isolated decoratives
+    if best_sp_cluster is not None and len(best_sp_cluster) >= 3:
+        filtered = _spatial_density_filter(best_sp_cluster)
+        if len(filtered) >= 2:
+            best_sp_cluster = filtered
+            best_sp_originals = [el for el, _ in filtered]
+            best_sp_area = sum(s['cx'] * s['cy']
+                               for _, s in filtered) / len(filtered)
+
+    # 3c: Choose grpSp cluster or sp cluster based on total area.
+    # Radial sp clusters (detected via circle-fit) override the 2x area
+    # requirement — radial freeforms are the primary structure even when
+    # grpSp companion groups have larger bounding boxes.
+    use_sp_cluster = (best_sp_cluster is not None and
+                      (best_grp_cluster is None or
+                       _sp_is_radial or
+                       best_sp_area > best_grp_area * 2))
+
+    if use_sp_cluster:
+        # Strategy 4a: If element classifier found more stages than the sp
+        # cluster, prefer the broader view (e.g. multi-ring radials where
+        # Strategy 3's single-signature match catches only one ring).
+        if len(_ec_stages) > len(best_sp_originals) and len(_ec_stages) >= 3:
+            ec_originals = [s.element for s in _ec_stages]
+            # Composite detection: many bare sp may be composite stages
+            if not _sp_is_radial and len(ec_originals) >= 8:
+                comp, _ = _try_composite_detection(ec_originals, slide_w, slide_h,
+                                                       orig_idx_map=_orig_idx_map)
+                if comp is not None:
+                    wrapper = _make_virtual_wrapper(comp)
+                    return wrapper, True, ec_originals
+            wrapper = _make_virtual_wrapper(ec_originals)
+            return wrapper, True, ec_originals
+        # Composite detection: many bare sp may be composite stages
+        if not _sp_is_radial and len(best_sp_originals) >= 8:
+            comp, _ = _try_composite_detection(best_sp_originals, slide_w, slide_h,
+                                                       orig_idx_map=_orig_idx_map)
+            if comp is not None:
+                wrapper = _make_virtual_wrapper(comp)
+                return wrapper, True, best_sp_originals
+        # Wrap sp elements as virtual wrapper (unit_tag will be "sp")
+        wrapper = _make_virtual_wrapper(best_sp_originals)
+        return wrapper, True, best_sp_originals
+
+    if best_grp_cluster is not None:
+        best_cluster = best_grp_cluster
+
+        # Expand cluster: include any other top-level elements with matching
+        # SIZE even if their internal structure or tag differs.
+        wrapped_sp_originals = []
+        ref_xf = _read_xfrm(best_cluster[0], "grpSp")
+        if ref_xf:
+            ref_cx, ref_cy = ref_xf['cx'], ref_xf['cy']
+            size_tol = 0.05  # 5% tolerance
+            cluster_set = set(id(g) for g in best_cluster)
+
+            # Check other grpSp elements
+            for g in top_groups:
+                if id(g) in cluster_set:
+                    continue
+                gxf = _read_xfrm(g, "grpSp")
+                if gxf is None:
+                    continue
+                cx_ratio = abs(gxf['cx'] - ref_cx) / max(ref_cx, 1)
+                cy_ratio = abs(gxf['cy'] - ref_cy) / max(ref_cy, 1)
+                if cx_ratio < size_tol and cy_ratio < size_tol:
+                    best_cluster.append(g)
+                    cluster_set.add(id(g))
+
+            # Also check top-level sp elements with matching size.
             wrapped_sp_originals = []
-            ref_xf = _read_xfrm(best_cluster[0], "grpSp")
-            if ref_xf:
-                ref_cx, ref_cy = ref_xf['cx'], ref_xf['cy']
-                size_tol = 0.05  # 5% tolerance
-                cluster_set = set(id(g) for g in best_cluster)
+            for el in sp_tree:
+                tag = el.tag.split('}')[-1] if '}' in el.tag else el.tag
+                if tag != 'sp' or id(el) in cluster_set:
+                    continue
+                sxf = _read_xfrm(el, "sp")
+                if sxf is None:
+                    continue
+                cx_ratio = abs(sxf['cx'] - ref_cx) / max(ref_cx, 1)
+                cy_ratio = abs(sxf['cy'] - ref_cy) / max(ref_cy, 1)
+                if cx_ratio < size_tol and cy_ratio < size_tol:
+                    synth = _wrap_sp_as_group(el, sxf)
+                    best_cluster.append(synth)
+                    cluster_set.add(id(synth))
+                    wrapped_sp_originals.append(el)
 
-                # Check other grpSp elements
-                for g in top_groups:
-                    if id(g) in cluster_set:
-                        continue
-                    gxf = _read_xfrm(g, "grpSp")
-                    if gxf is None:
-                        continue
-                    cx_ratio = abs(gxf['cx'] - ref_cx) / max(ref_cx, 1)
-                    cy_ratio = abs(gxf['cy'] - ref_cy) / max(ref_cy, 1)
-                    if cx_ratio < size_tol and cy_ratio < size_tol:
-                        best_cluster.append(g)
-                        cluster_set.add(id(g))
+        sp_tree_originals = [g for g in best_cluster
+                             if any(g is tg for tg in top_groups)]
+        sp_tree_originals.extend(wrapped_sp_originals)
+        wrapper = _make_virtual_wrapper(best_cluster)
+        return wrapper, True, sp_tree_originals
 
-                # Also check top-level sp elements with matching size.
-                # Some templates have card backgrounds as standalone sp (roundRect)
-                # alongside grouped cards. Wrap them in synthetic grpSp so the
-                # virtual wrapper has uniform children.
-                # Track the original sp elements so auto_scaler can skip them
-                # in the output loop (the synthetic grpSp won't match via `is`).
-                wrapped_sp_originals = []
-                for el in sp_tree:
-                    tag = el.tag.split('}')[-1] if '}' in el.tag else el.tag
-                    if tag != 'sp' or id(el) in cluster_set:
-                        continue
-                    sxf = _read_xfrm(el, "sp")
-                    if sxf is None:
-                        continue
-                    cx_ratio = abs(sxf['cx'] - ref_cx) / max(ref_cx, 1)
-                    cy_ratio = abs(sxf['cy'] - ref_cy) / max(ref_cy, 1)
-                    if cx_ratio < size_tol and cy_ratio < size_tol:
-                        # Wrap sp in a synthetic grpSp with matching transform
-                        synth = _wrap_sp_as_group(el, sxf)
-                        best_cluster.append(synth)
-                        cluster_set.add(id(synth))
-                        wrapped_sp_originals.append(el)
+    # Strategy 4b: Element classifier fallback (pure).
+    # Fires when strategies 1-3 all failed.  Uses pre-computed _ec_stages.
+    if len(_ec_stages) >= 2:
+        ec_originals = [s.element for s in _ec_stages]
+        # Composite detection: many bare sp may be composite stages
+        if len(ec_originals) >= 8:
+            comp, _ = _try_composite_detection(ec_originals, slide_w, slide_h,
+                                                       orig_idx_map=_orig_idx_map)
+            if comp is not None:
+                wrapper = _make_virtual_wrapper(comp)
+                return wrapper, True, ec_originals
+        wrapper = _make_virtual_wrapper(ec_originals)
+        return wrapper, True, ec_originals
 
-            # original_elements must contain elements from the actual sp_tree
-            # so auto_scaler's `is` identity check works. This includes:
-            # - Real grpSp elements (from sig_map and grpSp expansion)
-            # - Original sp elements that were wrapped in synthetic grpSp
-            # Exclude synthetic grpSp (not in sp_tree).
-            sp_tree_originals = [g for g in best_cluster
-                                 if any(g is tg for tg in top_groups)]
-            sp_tree_originals.extend(wrapped_sp_originals)
-            wrapper = _make_virtual_wrapper(best_cluster)
-            return wrapper, True, sp_tree_originals
+    # Strategy 5: Identity pass-through — wrap ALL top-level elements as a
+    # single virtual group. Detection failed, but pipeline should never crash.
+    # The resulting descriptor will have axis="identity" and generation will
+    # deepcopy elements unchanged.
+    all_top = []
+    for el in sp_tree:
+        tag = el.tag.split('}')[-1] if '}' in el.tag else el.tag
+        if tag in ('sp', 'grpSp', 'cxnSp', 'pic', 'graphicFrame'):
+            all_top.append(el)
+    if all_top:
+        log.warning("Strategies 1-4 failed; using identity pass-through (Strategy 5)")
+        wrapper = _make_virtual_wrapper(all_top)
+        return wrapper, True, all_top
 
     return None, False, []
 
 
-def find_all_repeating_structures(sp_tree):
+def compute_element_coverage(sp_tree, parent_grp, source_units, companion_elements=None):
+    """Phase 1A: Compute element coverage report for a slide.
+
+    Walks the spTree and classifies every element as processed (part of
+    primary/companion family), fixed (preserved as-is), or dropped.
+
+    Args:
+        sp_tree: The slide spTree element.
+        parent_grp: The detected parent group (may be virtual).
+        source_units: List of unit elements in the primary family.
+        companion_elements: Optional list of companion XML elements.
+
+    Returns:
+        dict: {total, processed, fixed, dropped, by_type: {tag: {total, processed, fixed, dropped}}}
+    """
+    P = NS['p']
+    TAG_NAMES = {'sp', 'grpSp', 'cxnSp', 'pic', 'graphicFrame'}
+
+    # Collect all top-level elements from spTree
+    all_elements = []
+    for el in sp_tree:
+        tag = el.tag.split('}')[-1] if '}' in el.tag else el.tag
+        if tag in TAG_NAMES:
+            all_elements.append((el, tag))
+
+    # Build identity sets for classification
+    processed_ids = set()
+    # All elements inside the parent group are "processed"
+    if parent_grp is not None:
+        for el in parent_grp.iter():
+            processed_ids.add(id(el))
+        processed_ids.add(id(parent_grp))
+
+    # Source units
+    for u in (source_units or []):
+        processed_ids.add(id(u))
+        for child in u.iter():
+            processed_ids.add(id(child))
+
+    # Companion elements
+    for ce in (companion_elements or []):
+        processed_ids.add(id(ce))
+        if hasattr(ce, 'iter'):
+            for child in ce.iter():
+                processed_ids.add(id(child))
+
+    # Classify
+    by_type = {}
+    total = processed = fixed = dropped = 0
+
+    for el, tag in all_elements:
+        total += 1
+        if tag not in by_type:
+            by_type[tag] = {"total": 0, "processed": 0, "fixed": 0, "dropped": 0}
+        by_type[tag]["total"] += 1
+
+        if id(el) in processed_ids:
+            processed += 1
+            by_type[tag]["processed"] += 1
+        else:
+            # Elements not in primary/companion family are "fixed" (preserved as-is)
+            # unless they're completely invisible or decorative
+            fixed += 1
+            by_type[tag]["fixed"] += 1
+
+    return {
+        "total": total,
+        "processed": processed,
+        "fixed": fixed,
+        "dropped": dropped,
+        "by_type": by_type,
+    }
+
+
+def find_all_repeating_structures(sp_tree, slide_w=0, slide_h=0):
     """Find ALL repeating families on a slide (Phase 4A: multi-family support).
 
     Returns a list of (parent_grp, is_virtual, original_elements, family_index)
@@ -758,7 +1822,7 @@ def find_all_repeating_structures(sp_tree):
     Currently returns a single family (delegates to find_repeating_structure).
     Future: detect multiple independent repeating structures on the same slide.
     """
-    primary = find_repeating_structure(sp_tree)
+    primary = find_repeating_structure(sp_tree, slide_w=slide_w, slide_h=slide_h)
     if primary[0] is None:
         return []
     return [(primary[0], primary[1], primary[2], 0)]
@@ -772,7 +1836,7 @@ def detect_unit_tag(parent_grp) -> str:
     return "sp"
 
 
-def _detect_repeating_pattern(values: List[int], tolerance: float = 0.03) -> bool:
+def _detect_repeating_pattern(values: List[int], tolerance: float = 0.10) -> bool:
     """Detect if values follow a repeating pattern (e.g., [A, B, A, B, ...])
     rather than a monotonic progression (e.g., [100, 90, 80, 70, ...]).
 
@@ -967,7 +2031,8 @@ def _detect_structural_core_ratios(
     return core_ratios
 
 
-def _detect_grid(units: List[UnitInfo], tolerance_emu: int = 300000) -> Tuple[bool, int, int, List[int], List[int]]:
+def _detect_grid(units: List[UnitInfo], tolerance_emu: int = 300000,
+                  slide_w: int = 0, slide_h: int = 0) -> Tuple[bool, int, int, List[int], List[int]]:
     """Detect if units form a 2D grid layout.
 
     Buckets X and Y positions with tolerance, then checks if
@@ -975,13 +2040,18 @@ def _detect_grid(units: List[UnitInfo], tolerance_emu: int = 300000) -> Tuple[bo
 
     Args:
         units: List of UnitInfo
-        tolerance_emu: Max EMU difference to consider two positions the same column/row
-                       (~0.33 inches, handles slight misalignment)
+        tolerance_emu: Max EMU difference to consider two positions the same column/row.
+                       Overridden by slide-relative 2.5% if slide_w/slide_h provided.
+        slide_w: Slide width in EMU (for relative tolerance). 0 = use tolerance_emu.
+        slide_h: Slide height in EMU (for relative tolerance). 0 = use tolerance_emu.
 
     Returns:
         (is_grid, n_cols, n_rows, col_positions, row_positions)
         col_positions and row_positions are sorted representative X/Y values.
     """
+    # Use slide-relative tolerance when slide dimensions are available
+    if slide_w > 0:
+        tolerance_emu = max(tolerance_emu, round(slide_w * 0.025))
     if len(units) < 4:
         return False, 0, 0, [], []
 
@@ -1058,7 +2128,9 @@ def _detect_grid(units: List[UnitInfo], tolerance_emu: int = 300000) -> Tuple[bo
 
 
 def learn(parent_grp, source_template: str = "", source_slide: int = 0,
-          envelope_bottom_width: int = 0, verbose: bool = False) -> LayoutDescriptor:
+          envelope_bottom_width: int = 0, verbose: bool = False,
+          sp_tree=None, slide_w: int = 0, slide_h: int = 0,
+          identity_passthrough: bool = False) -> LayoutDescriptor:
     """
     Extract a LayoutDescriptor from a parent group element.
 
@@ -1090,6 +2162,48 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
     else:
         unit_elements = parent_grp.findall('{%s}sp' % NS['p'])
 
+    # Filter out structural outliers (e.g., a spine mixed with stage bands).
+    # If all units are sp, check aspect ratios: elements whose orientation
+    # class (portrait vs landscape) differs from the majority are structural,
+    # not stages.  Only filter when there's a clear majority (≥3 in one class).
+    # Skip for radial-like arrangements where mixed orientations are expected.
+    if desc.unit_tag == "sp" and len(unit_elements) >= 3:
+        _orientations = []  # (element, 'L'andscape or 'P'ortrait)
+        _xf_list = []
+        for _el in unit_elements:
+            _xf = _read_xfrm(_el, "sp")
+            if _xf and _xf['cx'] > 0 and _xf['cy'] > 0:
+                _aspect = _xf['cx'] / _xf['cy']
+                _orientations.append((_el, 'L' if _aspect >= 1.0 else 'P'))
+                _xf_list.append(_xf)
+            else:
+                _orientations.append((_el, '?'))
+        _l_count = sum(1 for _, o in _orientations if o == 'L')
+        _p_count = sum(1 for _, o in _orientations if o == 'P')
+
+        # Detect radial-like arrangement: if both X and Y spreads are
+        # significant, the shapes are arranged in 2D (radial/grid), not
+        # along a single axis.  Orientation filtering is only valid for
+        # predominantly linear layouts.
+        _is_2d = False
+        if len(_xf_list) >= 3:
+            _xs = [xf['x'] + xf['cx'] / 2 for xf in _xf_list]
+            _ys = [xf['y'] + xf['cy'] / 2 for xf in _xf_list]
+            _x_spread = max(_xs) - min(_xs)
+            _y_spread = max(_ys) - min(_ys)
+            _max_spread = max(_x_spread, _y_spread, 1)
+            _min_spread = min(_x_spread, _y_spread)
+            # 2D if minor axis is at least 30% of major axis
+            if _min_spread > _max_spread * 0.30:
+                _is_2d = True
+
+        # Only filter if dominant class has ≥3 members and outliers exist
+        if not _is_2d:
+            if _l_count >= 3 and _p_count >= 1 and _p_count <= len(unit_elements) // 3:
+                unit_elements = [el for el, o in _orientations if o == 'L']
+            elif _p_count >= 3 and _l_count >= 1 and _l_count <= len(unit_elements) // 3:
+                unit_elements = [el for el, o in _orientations if o == 'P']
+
     desc.source_unit_count = len(unit_elements)
 
     # Extract geometry for each unit
@@ -1110,6 +2224,15 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
     if not desc.units:
         return desc
 
+    # Phase 1B: Identity pass-through — no repeating structure detected,
+    # just store raw positions for deepcopy at generation time.
+    if identity_passthrough:
+        desc.axis = "identity"
+        desc.unit_xml_order = list(range(len(desc.units)))
+        if verbose:
+            print(f"  IDENTITY PASS-THROUGH: {len(desc.units)} elements stored as-is")
+        return desc
+
     # Detect non-identity transforms (chExt != ext).
     # When present, generate() uses the opaque path: only change off/ext,
     # never touch children. PowerPoint handles scaling via ext:chExt ratio.
@@ -1118,13 +2241,44 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
         for u in desc.units
     )
 
+    # ── Extract structural elements (non-unit siblings) for corroboration ──
+    # These are arcs, rings, connectors etc. that are NOT stage units.
+    # Used as tiebreaker evidence for radial classification.
+    _unit_set = set(id(el) for el in unit_elements)
+    _structural_elements = []
+    for _ch in parent_grp:
+        if id(_ch) not in _unit_set:
+            _ch_tag = _ch.tag.split('}')[-1] if '}' in _ch.tag else _ch.tag
+            if _ch_tag in ('sp', 'grpSp', 'cxnSp'):
+                _structural_elements.append(_ch)
+    # Also check sp_tree siblings (for virtual wrappers where arcs are
+    # top-level sp elements outside the wrapper group).
+    # Walk up from parent_grp to find sp_tree, or use passed-in sp_tree.
+    _sp_tree = parent_grp.getparent() if hasattr(parent_grp, 'getparent') else None
+    if _sp_tree is not None:
+        _sp_tree_tag = _sp_tree.tag.split('}')[-1] if '}' in _sp_tree.tag else _sp_tree.tag
+        if _sp_tree_tag != 'spTree':
+            _sp_tree = None  # parent wasn't spTree, try fallback
+    if _sp_tree is None and sp_tree is not None:
+        # Virtual wrapper case: parent_grp is detached, use passed-in sp_tree
+        _sp_tree = sp_tree
+    if _sp_tree is not None:
+        _parent_id = id(parent_grp)
+        for _ch in _sp_tree:
+            if id(_ch) != _parent_id and id(_ch) not in _unit_set:
+                _ch_tag = _ch.tag.split('}')[-1] if '}' in _ch.tag else _ch.tag
+                if _ch_tag in ('sp', 'cxnSp'):
+                    _structural_elements.append(_ch)
+
     # ── Early radial check (before grid detection) ──
     # Radial layouts can appear grid-like (e.g., 4 cards in 2×2).
     # Check radial signal first to prevent false grid detection.
     _early_radial = False
     try:
         from type_geometry import infer_fine_type_early, _TYPE_AXIS_MAP
-        _early_type = infer_fine_type_early(desc.units, unit_elements, parent_grp)
+        _early_type = infer_fine_type_early(desc.units, unit_elements, parent_grp,
+                                            structural_elements=_structural_elements,
+                                            slide_w=slide_w, slide_h=slide_h)
         if _early_type and _early_type.confidence >= 0.7:
             _mapped = _TYPE_AXIS_MAP.get(_early_type.fine_type)
             if _mapped == "radial":
@@ -1144,7 +2298,8 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
     # Grid detection: bucket X and Y positions, check if cols × rows ≈ unit count
     grid_detected = False
     if len(desc.units) >= 4 and not _early_radial:
-        grid_detected, g_cols, g_rows, col_pos, row_pos = _detect_grid(desc.units)
+        grid_detected, g_cols, g_rows, col_pos, row_pos = _detect_grid(
+            desc.units, slide_w=slide_w, slide_h=slide_h)
         if grid_detected:
             desc.axis = "grid"
             desc.grid_cols = g_cols
@@ -1159,9 +2314,25 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
                 print(f"  Col positions: {col_pos}")
                 print(f"  Row positions: {row_pos}")
 
-            # Grid path: store XML order and return early.
+            # Grid path: store XML order.
             # Grid layouts don't use progression functions/overlap/regions.
             desc.unit_xml_order = list(range(len(desc.units)))
+
+            # C8 Fix: Compute canonical_geometry + DLM for grid layouts
+            # (previously returned early, leaving grid templates with no geometry model)
+            desc.canonical_geometry = {
+                "raw_positions": [{"x": u.x, "y": u.y, "cx": u.cx, "cy": u.cy}
+                                  for u in desc.units],
+            }
+            try:
+                from type_geometry import compute_design_language
+                dl = compute_design_language(
+                    desc.units, unit_elements_spatial, desc.axis,
+                )
+                dl.pop("_raw_size_classes", None)
+                desc.canonical_geometry["design_language"] = dl
+            except Exception:
+                pass
 
             if verbose:
                 print(f"LayoutDescriptor learned:")
@@ -1344,11 +2515,30 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
         unit_elements=unit_elements_spatial,
     )
 
+    # ── Compute Design Language Model (DLM) ──
+    # Adds cross_axis_rule, size_classes, interleave_pattern, scale_contract.
+    # Uses structural centers (primary geometry shapes) instead of bbox
+    # centers to avoid callout-inflated bounding boxes in opaque groups.
+    try:
+        from type_geometry import compute_design_language
+        dl = compute_design_language(
+            desc.units, unit_elements_spatial, desc.axis,
+            center=desc.canonical_geometry.get("visual_center"),
+        )
+        # Remove transient data not suitable for JSON serialization
+        dl.pop("_raw_size_classes", None)
+        desc.canonical_geometry["design_language"] = dl
+    except Exception as e:
+        if verbose:
+            print(f"  DLM computation skipped: {e}")
+
     # ── Shape-First Type Detection + Radial Geometry (Phase 10B) ──
     # Runs AFTER canonical_geometry so visual_center is available.
     try:
         from type_geometry import infer_fine_type_early, detect_type_geometry
-        type_inf = infer_fine_type_early(desc.units, unit_elements_spatial, parent_grp)
+        type_inf = infer_fine_type_early(desc.units, unit_elements_spatial, parent_grp,
+                                            structural_elements=_structural_elements,
+                                            slide_w=slide_w, slide_h=slide_h)
         if type_inf and type_inf.confidence >= 0.7:
             desc.fine_type = type_inf.fine_type
             desc.type_confidence = type_inf.confidence
@@ -1377,6 +2567,22 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
             if verbose:
                 print(f"  Shape-First: axis={desc.axis} from fine_type="
                       f"{type_inf.fine_type} (conf={type_inf.confidence:.2f})")
+            # ── Training data auto-collection (always-on) ──
+            # Collects feature vectors from both the legacy path (units from
+            # find_repeating_structure) and the universal path (all spTree
+            # elements via element_classifier).  Appends to
+            # data/training/auto_collected.json for continuous ML improvement.
+            try:
+                _collect_training_sample(
+                    sp_tree=sp_tree if sp_tree is not None else parent_grp,
+                    slide_w=slide_w, slide_h=slide_h,
+                    label=type_inf.fine_type,
+                    source=desc.source_template,
+                    slide_index=desc.source_slide,
+                    confidence=type_inf.confidence,
+                )
+            except Exception:
+                pass
     except ImportError:
         pass
 
@@ -1604,18 +2810,17 @@ def _compute_canonical_geometry(desc, _p_pos, _p_size, _c_pos, _c_size,
     # Check if actually centered: are all cross-axis centers within 5% of median?
     cross_range = max(cross_centers) - min(cross_centers) if cross_centers else 0
     if max_cross > 0 and cross_range / max_cross > 0.05:
-        if desc.is_opaque:
-            # For opaque templates (3D perspective), alternating X positions are
-            # a transform artifact, not real L/R layout. The visual intent is
-            # always centered. Use mean center as the visual center.
-            mean_center = sum(cross_centers) // len(cross_centers)
-            if desc.axis == "vertical":
-                visual_center["x"] = mean_center
-            else:
-                visual_center["y"] = mean_center
-            # Keep centering_rule — opaque alternating is NOT real de-centering
+        # Stages are NOT centered on a single axis.  Use mean center as
+        # the visual center (spine), but set centering_rule = "none" so
+        # enforce_constraints does NOT re-center them.  The DLM's
+        # cross_axis_rule (learned later) captures the actual positioning
+        # pattern (alternating_offset, monotonic, etc.) and drives generation.
+        mean_center = sum(cross_centers) // len(cross_centers)
+        if desc.axis == "vertical":
+            visual_center["x"] = mean_center
         else:
-            centering_rule = "none"  # Not centered (e.g., alternating L/R)
+            visual_center["y"] = mean_center
+        centering_rule = "none"
 
     # ── Envelope ──
     all_x = [u.x for u in units]
@@ -1749,838 +2954,18 @@ def _detect_pattern_period(values: List[float]) -> int:
     return 0
 
 
-def _interpolate_ratios(ratios: List[float], target_count: int) -> List[float]:
-    """Interpolate a list of ratios from source count to target count.
+# Backward-compat re-export: generation functions moved to geometry_engine.py
+def compute_target_geometry(desc, target_count):
+    from geometry_engine import compute_target_geometry as _ctg
+    return _ctg(desc, target_count)
 
-    Uses piecewise linear interpolation to produce smooth progression
-    at any target count.
+
+def _scan_child_bounds(grp_el):
+    """Scan all direct children of a group and return child-space bounding box.
+
+    Returns (min_x, min_y, width, height) in child-space coordinates,
+    or None if no children with transforms are found.
     """
-    N = len(ratios)
-    if N == 0:
-        return [1.0] * target_count
-    if target_count == 1:
-        return [ratios[N // 2]]  # Middle value for single stage
-    if N == 1:
-        return [ratios[0]] * target_count
-
-    result = []
-    for i in range(target_count):
-        t = i / (target_count - 1)  # 0.0 to 1.0
-        src_t = t * (N - 1)         # 0.0 to N-1
-        lo = min(int(src_t), N - 2)
-        hi = lo + 1
-        frac = src_t - lo
-        result.append(ratios[lo] + (ratios[hi] - ratios[lo]) * frac)
-    return result
-
-
-def _interpolate_values_raw(values: List, target_count: int) -> List:
-    """Interpolate arbitrary numeric values (not just 0-1 ratios) to target count.
-
-    Same piecewise linear interpolation as _interpolate_ratios but works
-    with any range (e.g., cross-center offsets that can be negative).
-    """
-    N = len(values)
-    if N == 0:
-        return [0] * target_count
-    if target_count == 1:
-        return [values[N // 2]]
-    if N == 1:
-        return [values[0]] * target_count
-
-    result = []
-    for i in range(target_count):
-        t = i / (target_count - 1)
-        src_t = t * (N - 1)
-        lo = min(int(src_t), N - 2)
-        hi = lo + 1
-        frac = src_t - lo
-        result.append(values[lo] + (values[hi] - values[lo]) * frac)
-    return result
-
-
-def _compute_canonical_targets(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
-    """Compute target geometry from canonical normalized ratios.
-
-    This replaces raw coordinate interpolation with simple arithmetic
-    on normalized values. Works correctly for ALL template types including
-    non-identity transforms (3D perspective funnels).
-
-    Algorithm:
-        1. Interpolate width_ratios and height_ratios to target_count
-        2. Compute absolute sizes from ratios * max observed sizes
-        3. Position along progression axis using spacing_mode
-        4. Center on cross axis using centering_rule + visual_center
-    """
-    cg = desc.canonical_geometry
-    if not cg:
-        return None
-
-    raw = cg.get("raw_positions", [])
-    if not raw:
-        return None
-
-    is_vertical = (desc.axis == "vertical")
-
-    # ── Reference dimensions from source ──
-    if is_vertical:
-        max_cross = max(r["cx"] for r in raw)       # max width
-        max_progress = max(r["cy"] for r in raw)     # max height
-    else:
-        max_cross = max(r["cy"] for r in raw)        # max height (cross for horizontal)
-        max_progress = max(r["cx"] for r in raw)     # max width (progress for horizontal)
-
-    # ── Interpolate ratios to target count ──
-    target_w_ratios = _interpolate_ratios(cg["width_ratios"], target_count)
-    target_h_ratios = _interpolate_ratios(cg["height_ratios"], target_count)
-
-    # ── Compute absolute sizes ──
-    cross_sizes = [max(1, round(r * max_cross)) for r in target_w_ratios]
-    progress_sizes = [max(1, round(r * max_progress)) for r in target_h_ratios]
-
-    # ── Progression-axis positioning ──
-    envelope = cg["envelope"]
-    overlap_ratio = cg.get("overlap_ratio", 0.0)
-
-    if is_vertical:
-        region_start = envelope["y"]
-        region_span = envelope["cy"]
-    else:
-        region_start = envelope["x"]
-        region_span = envelope["cx"]
-
-    # Compute body size for overlap
-    body_progress = progress_sizes[1:] if desc.has_lid and len(progress_sizes) > 1 else progress_sizes
-    body_avg = sum(body_progress) / len(body_progress) if body_progress else progress_sizes[0]
-    overlap = round(body_avg * overlap_ratio)
-
-    # Lay out stages along progression axis
-    progress_positions = []
-    for i in range(target_count):
-        if i == 0:
-            progress_positions.append(region_start)
-        else:
-            progress_positions.append(progress_positions[i - 1] + progress_sizes[i - 1] - overlap)
-
-    # ── Region stretch: fill the learned region ──
-    if target_count >= 2:
-        last_end = progress_positions[-1] + progress_sizes[-1]
-        actual_span = last_end - region_start
-        if region_span > 0 and actual_span > 0 and abs(actual_span - region_span) / region_span > 0.02:
-            stretch = region_span / actual_span
-            progress_sizes = [max(1, round(s * stretch)) for s in progress_sizes]
-            # Recompute overlap and positions with stretched sizes
-            body_progress = progress_sizes[1:] if desc.has_lid and len(progress_sizes) > 1 else progress_sizes
-            body_avg = sum(body_progress) / len(body_progress) if body_progress else progress_sizes[0]
-            overlap = round(body_avg * overlap_ratio)
-            progress_positions = []
-            for i in range(target_count):
-                if i == 0:
-                    progress_positions.append(region_start)
-                else:
-                    progress_positions.append(progress_positions[i - 1] + progress_sizes[i - 1] - overlap)
-
-    # ── Clone source selection for opaque templates ──
-    # (Computed early because structural core centering needs clone indices)
-    clone_indices = None
-    if desc.is_opaque:
-        source_w_ratios = cg["width_ratios"]
-        source_count = len(source_w_ratios)
-
-        # Clone selection by positional proximity.  Each target maps to the
-        # nearest source by fractional position.  Clone indices MUST be
-        # monotonically non-decreasing: opaque children (rings, 3D shapes)
-        # occupy different fractions of each source's child space, so going
-        # back to a wider source after a narrower one creates visual scale
-        # inversions even when ext.cx is perfectly monotonic.
-        clone_indices = []
-        for i in range(target_count):
-            src_t = i * (source_count - 1) / max(target_count - 1, 1)
-            best = min(max(round(src_t), 0), source_count - 1)
-            # Enforce monotonically non-decreasing
-            if clone_indices and best < clone_indices[-1]:
-                best = clone_indices[-1]
-            clone_indices.append(best)
-
-    # ── Cross-axis positioning ──
-    vc = cg.get("visual_center", {})
-    centering = cg.get("centering_rule", "none")
-
-    if is_vertical:
-        center_cross = vc.get("x", envelope["x"] + envelope["cx"] // 2)
-    else:
-        center_cross = vc.get("y", envelope["y"] + envelope["cy"] // 2)
-
-    cross_positions = []
-    opaque_xf = cg.get("opaque_transforms")
-
-    if centering in ("center_x", "center_y", "center_both"):
-        # Fix 2: Unified centering — always use simple geometric centering.
-        # For opaque 3D perspective templates (funnel1), structural_core_ratios
-        # alternate L/R due to perspective transforms. Using them for GROUP
-        # positioning causes zigzag. The groups should be geometrically centered;
-        # the perspective is a visual illusion handled by PowerPoint's ext:chExt.
-        # Formula: off = center_cross - size / 2
-        for cs in cross_sizes:
-            cross_positions.append(center_cross - cs // 2)
-    else:
-        # Not centered: use x_fn from descriptor (preserves original behavior)
-        for i, cs in enumerate(cross_sizes):
-            pos = desc.x_fn.evaluate(i, target_count, context={"width_at_i": cs})
-            cross_positions.append(pos)
-
-    # ── Assemble targets ──
-    targets = []
-    for i in range(target_count):
-        if is_vertical:
-            targets.append({
-                "x": cross_positions[i], "y": progress_positions[i],
-                "cx": cross_sizes[i], "cy": progress_sizes[i],
-            })
-        else:
-            targets.append({
-                "x": progress_positions[i], "y": cross_positions[i],
-                "cx": progress_sizes[i], "cy": cross_sizes[i],
-            })
-
-    # ── Attach clone source indices to targets ──
-    if clone_indices:
-        for i, t in enumerate(targets):
-            t["clone_source"] = clone_indices[i]
-
-    return targets
-
-
-def _compute_grid_geometry(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
-    """Compute target geometry for a grid layout.
-
-    Distributes target_count items into a grid, filling positions in
-    column-major order (top-left → bottom-left → top-right → bottom-right).
-
-    Scaling strategy:
-    - Keep source grid dimensions (col/row positions, cell size)
-    - For subtractive (fewer items): fill existing positions, skip extras
-    - For additive (more items): add columns if needed, interpolating X positions
-
-    The grid is balanced: tries to maintain the source aspect ratio (cols:rows).
-    """
-    src_cols = desc.grid_cols
-    src_rows = desc.grid_rows
-    col_pos = list(desc.grid_col_positions)
-    row_pos = list(desc.grid_row_positions)
-    cx = desc.grid_cell_cx
-    cy = desc.grid_cell_cy
-
-    # Determine target grid dimensions
-    if target_count <= src_cols * src_rows:
-        # Subtractive or exact: fit into existing grid, filling column-by-column
-        t_cols = src_cols
-        t_rows = src_rows
-    else:
-        # Additive: expand grid to accommodate more items.
-        # Try to maintain the source aspect ratio.
-        import math
-        ratio = src_cols / src_rows if src_rows > 0 else 1.0
-        t_rows = max(src_rows, math.ceil(math.sqrt(target_count / ratio)))
-        t_cols = math.ceil(target_count / t_rows)
-
-    # Generate column positions for any new columns
-    while len(col_pos) < t_cols:
-        if len(col_pos) >= 2:
-            step = col_pos[-1] - col_pos[-2]
-        else:
-            step = cx + 100000  # default gap
-        col_pos.append(col_pos[-1] + step)
-
-    # Generate row positions for any new rows
-    while len(row_pos) < t_rows:
-        if len(row_pos) >= 2:
-            step = row_pos[-1] - row_pos[-2]
-        else:
-            step = cy + 100000
-        row_pos.append(row_pos[-1] + step)
-
-    # Fill grid positions: column-major order
-    # (fills left column top-to-bottom, then right column, etc.)
-    targets = []
-    filled = 0
-    for col_idx in range(t_cols):
-        for row_idx in range(t_rows):
-            if filled >= target_count:
-                break
-            targets.append({
-                "x": col_pos[col_idx],
-                "y": row_pos[row_idx],
-                "cx": cx,
-                "cy": cy,
-            })
-            filled += 1
-        if filled >= target_count:
-            break
-
-    return targets
-
-
-def _compute_radial_targets(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
-    """Compute target geometry for radial layout using polar parametric model.
-
-    Core radial system (universal for ALL radial subtypes):
-      θᵢ = θ₀ + i · 360°/N          (equal angular distribution)
-      x = Cx + R·cos(θᵢ) - w/2      (center-aligned placement)
-      y = Cy + R·sin(θᵢ) - h/2
-
-    The placement radius R, center (Cx, Cy), start angle θ₀, gap angle,
-    and flow direction all come from genome type_specific fields.
-
-    Returns targets with 'angle_deg' and 'clone_source' for downstream
-    polar vertex transform.
-    """
-    cg = desc.canonical_geometry
-    ts = cg.get("type_specific", {})
-    if not ts:
-        return None
-
-    # ── Core parameters from genome ──
-    vc = cg.get("visual_center", {})
-    center_x = vc.get("x", 0)
-    center_y = vc.get("y", 0)
-    # Fix 5: If visual_center missing, compute from unit bboxes
-    if center_x == 0 and center_y == 0 and desc.units:
-        fitted = _circle_fit_center(desc.units)
-        if fitted:
-            center_x, center_y = fitted[0], fitted[1]
-        else:
-            return None
-
-    outer_r = ts.get("cycle_outer_radius", 0)
-    inner_r = ts.get("cycle_inner_radius", 0)
-    gap_angle = ts.get("cycle_gap_angle", 0)
-    flow_dir = ts.get("cycle_flow_direction", "clockwise")
-    source_angles = ts.get("cycle_stage_angles", [])
-
-    # Placement radius: use arc_mid_radius if available (arc ring templates),
-    # otherwise midpoint of outer/inner, or outer alone
-    arc_mid = ts.get("arc_mid_radius", 0)
-    if arc_mid > 0:
-        avg_radius = arc_mid
-    elif inner_r > 0:
-        avg_radius = (outer_r + inner_r) / 2
-    else:
-        avg_radius = outer_r
-
-    if avg_radius <= 0:
-        return None
-
-    N = target_count
-
-    # ── θᵢ = θ₀ + i · (360/N) — equal angular distribution ──
-    total_gap = gap_angle * N
-    if total_gap >= 360:
-        total_gap = 0
-        gap_angle = 0
-    sweep = (360.0 - total_gap) / N if N > 0 else 360.0
-
-    # Start angle θ₀
-    start_angle = ts.get("arc_start_angle",
-                         source_angles[0] if source_angles else 0.0)
-
-    # Fallback dimensions
-    raw = cg.get("raw_positions", [])
-    bboxes = cg.get("object_bbox", raw)
-    if bboxes:
-        fallback_cx = round(sum(b["cx"] for b in bboxes) / len(bboxes))
-        fallback_cy = round(sum(b["cy"] for b in bboxes) / len(bboxes))
-    else:
-        fallback_cx = fallback_cy = round(avg_radius / 2)
-
-    # Circular distance helper
-    def _circ_dist(a, b):
-        d = abs(a - b) % 360
-        return min(d, 360 - d)
-
-    source_count = len(source_angles) if source_angles else len(desc.units)
-
-    targets = []
-    for i in range(N):
-        if flow_dir == "counterclockwise":
-            angle_deg = start_angle - i * (sweep + gap_angle)
-        else:
-            angle_deg = start_angle + i * (sweep + gap_angle)
-        angle_rad = math.radians(angle_deg)
-
-        # Clone source: closest source stage by angular distance
-        if source_angles:
-            clone_idx = min(range(len(source_angles)),
-                            key=lambda j: _circ_dist(angle_deg, source_angles[j]))
-        else:
-            clone_idx = i % source_count
-
-        # Dimensions from clone source
-        if bboxes and clone_idx < len(bboxes):
-            s_cx = bboxes[clone_idx]["cx"]
-            s_cy = bboxes[clone_idx]["cy"]
-        else:
-            s_cx, s_cy = fallback_cx, fallback_cy
-
-        # x = Cx + R·cos(θ) - w/2,  y = Cy + R·sin(θ) - h/2
-        cx_pos = round(center_x + avg_radius * math.cos(angle_rad) - s_cx / 2)
-        cy_pos = round(center_y + avg_radius * math.sin(angle_rad) - s_cy / 2)
-
-        targets.append({
-            "x": cx_pos, "y": cy_pos, "cx": s_cx, "cy": s_cy,
-            "rot": 0.0,
-            "clone_source": clone_idx,
-            "angle_deg": angle_deg,
-        })
-
-    return targets
-
-
-def compute_target_geometry(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
-    """Evaluate the descriptor's progression functions to get target slot geometry."""
-
-    # === EXACT ROUNDTRIP: when target == source count, use exact source values ===
-    if target_count == desc.source_unit_count and desc.units:
-        targets = []
-        for u in desc.units:
-            targets.append({"x": u.x, "y": u.y, "cx": u.cx, "cy": u.cy})
-        return targets
-
-    # Grid layout: distribute into rows × columns
-    if desc.axis == "grid":
-        return _compute_grid_geometry(desc, target_count)
-
-    # Radial layout: distribute around a center point
-    if desc.axis == "radial" and desc.canonical_geometry:
-        radial_targets = _compute_radial_targets(desc, target_count)
-        if radial_targets is not None:
-            return radial_targets
-
-    # === CANONICAL PATH (Phase 9): genome is authoritative for ALL templates ===
-    # The canonical path handles both opaque and non-opaque templates uniformly.
-    # For opaque templates, it includes perspective offsets and clone source indices.
-    if desc.canonical_geometry:
-        canonical_targets = _compute_canonical_targets(desc, target_count)
-        if canonical_targets is not None:
-            return canonical_targets
-
-    return _compute_geometry_unified(desc, target_count)
-
-
-def _compute_geometry_unified(desc: LayoutDescriptor, target_count: int) -> List[Dict]:
-    """Axis-neutral geometry computation. Works for any orientation.
-
-    Uses two dimensions:
-    - progress_dim: the dimension along which units are laid out (Y for vertical, X for horizontal)
-    - cross_dim: the perpendicular dimension (X for vertical, Y for horizontal)
-
-    Detects from data whether cross-axis values should be interpolated (taper)
-    or cycled (repeating pattern). No axis-specific branching.
-    """
-    is_vertical = (desc.axis == "vertical")
-
-    # --- PROGRESSION AXIS (the axis units are laid out along) ---
-    # height_fn = progression-axis size, region_top/bottom = progression-axis bounds
-
-    progress_context = {
-        "region_top": desc.region_top,
-        "region_bottom": desc.region_bottom,
-        "overlap_ratio": desc.overlap_ratio,
-    }
-
-    # Compute progression-axis sizes
-    progress_sizes = []
-    for i in range(target_count):
-        s = desc.height_fn.evaluate(i, target_count, context=progress_context)
-        progress_sizes.append(s)
-
-    # Overlap (along progression axis)
-    body_sizes = progress_sizes[1:] if desc.has_lid and len(progress_sizes) > 1 else progress_sizes
-    body_s = body_sizes[0] if body_sizes else progress_sizes[0]
-    overlap = round(body_s * desc.overlap_ratio)
-
-    # Progression-axis positions
-    progress_positions = []
-    for i in range(target_count):
-        if i == 0:
-            progress_positions.append(desc.region_top)
-        elif desc.has_lid and i == 1:
-            progress_positions.append(progress_positions[0] + progress_sizes[0] - overlap)
-        else:
-            progress_positions.append(progress_positions[i - 1] + progress_sizes[i - 1] - overlap)
-
-    # --- CROSS AXIS (the perpendicular dimension) ---
-    # Detect behavior: pattern (cycle) vs taper (interpolate from envelope or progression)
-
-    cross_pattern = desc.cross_axis_heights  # stored cross-axis sizes from source
-    cross_pos_pattern = desc.cross_axis_positions  # stored cross-axis positions
-
-    has_cross_pattern = bool(cross_pattern) and _detect_repeating_pattern(cross_pattern)
-    has_cross_pos_pattern = bool(cross_pos_pattern) and _detect_repeating_pattern(cross_pos_pattern)
-
-    # Cross-axis sizes
-    if has_cross_pattern:
-        cross_sizes = [cross_pattern[i % len(cross_pattern)] for i in range(target_count)]
-    else:
-        # Use envelope interpolation if available, otherwise width_fn progression
-        total_span = desc.region_bottom - desc.region_top
-        first_cross = cross_pattern[0] if cross_pattern else (
-            desc.units[0].cx if is_vertical else desc.units[0].cy) if desc.units else 0
-        use_envelope = bool(desc.envelope_curve) and total_span > 0 and first_cross > 0
-
-        cross_sizes = []
-        for i in range(target_count):
-            if use_envelope:
-                frac = (progress_positions[i] - desc.region_top) / total_span
-                cross_sizes.append(_envelope_width_at_y(desc.envelope_curve, frac, first_cross))
-            else:
-                cross_sizes.append(desc.width_fn.evaluate(i, target_count))
-
-    # Cross-axis positions
-    if has_cross_pos_pattern:
-        cross_positions = [cross_pos_pattern[i % len(cross_pos_pattern)] for i in range(target_count)]
-    else:
-        # Center each unit on the cross axis
-        cross_positions = []
-        for i in range(target_count):
-            pos = desc.x_fn.evaluate(i, target_count, context={"width_at_i": cross_sizes[i]})
-            cross_positions.append(pos)
-
-    # --- REGION STRETCH ---
-    # If the computed units don't fill the learned region, scale progression-axis
-    # sizes uniformly so they do.  This handles e.g. 8→5 chevrons where constant-
-    # size units would leave half the slide empty.
-    if target_count >= 1:
-        region_span = desc.region_bottom - desc.region_top
-        last_end = progress_positions[-1] + progress_sizes[-1]
-        actual_span = last_end - desc.region_top
-        if region_span > 0 and actual_span > 0 and abs(actual_span - region_span) / region_span > 0.02:
-            stretch = region_span / actual_span
-            # Scale each progression size
-            progress_sizes = [round(s * stretch) for s in progress_sizes]
-            # Recompute overlap with new body size (using adaptive ratio)
-            body_sizes = progress_sizes[1:] if desc.has_lid and len(progress_sizes) > 1 else progress_sizes
-            body_s = body_sizes[0] if body_sizes else progress_sizes[0]
-            overlap = round(body_s * desc.overlap_ratio)
-            # Recompute positions
-            progress_positions = []
-            for i in range(target_count):
-                if i == 0:
-                    progress_positions.append(desc.region_top)
-                elif desc.has_lid and i == 1:
-                    progress_positions.append(progress_positions[0] + progress_sizes[0] - overlap)
-                else:
-                    progress_positions.append(progress_positions[i - 1] + progress_sizes[i - 1] - overlap)
-
-    # --- ASSEMBLE OUTPUT ---
-    targets = []
-    for i in range(target_count):
-        if is_vertical:
-            targets.append({
-                "x": cross_positions[i], "y": progress_positions[i],
-                "cx": cross_sizes[i], "cy": progress_sizes[i],
-            })
-        else:
-            targets.append({
-                "x": progress_positions[i], "y": cross_positions[i],
-                "cx": progress_sizes[i], "cy": cross_sizes[i],
-            })
-
-    return targets
-
-
-def _rescale_children(group_el, old_ch_x, old_ch_y, old_ch_cx, old_ch_cy,
-                      new_ch_x, new_ch_y, new_ch_cx, new_ch_cy):
-    """Rescale all child shape positions/sizes when changing the group's child coordinate space.
-
-    Maps each child from (old_ch_x, old_ch_y, old_ch_cx, old_ch_cy) to
-    (new_ch_x, new_ch_y, new_ch_cx, new_ch_cy) proportionally.
-    Handles sp, cxnSp, pic, and grpSp children recursively.
-    Uses round() for sub-EMU precision (max 1 EMU error per value).
-    """
-    if old_ch_cx == 0 or old_ch_cy == 0:
-        return
-
-    sx = new_ch_cx / old_ch_cx
-    sy = new_ch_cy / old_ch_cy
-
-    def _remap(old_x, old_y):
-        return (round(new_ch_x + (old_x - old_ch_x) * sx),
-                round(new_ch_y + (old_y - old_ch_y) * sy))
-
-    def _rescale_sp(child):
-        """Rescale a shape (sp, cxnSp, pic) child."""
-        for pr_tag in ['spPr', 'cxnSpPr', 'picPr']:
-            sp_pr = child.find('{%s}%s' % (NS['p'], pr_tag))
-            if sp_pr is not None:
-                break
-        else:
-            return
-        child_xfrm = sp_pr.find('{%s}xfrm' % NS['a'])
-        if child_xfrm is None:
-            return
-        child_off = child_xfrm.find('{%s}off' % NS['a'])
-        child_ext = child_xfrm.find('{%s}ext' % NS['a'])
-        if child_off is not None:
-            nx, ny = _remap(int(child_off.get('x', 0)), int(child_off.get('y', 0)))
-            child_off.set('x', str(nx))
-            child_off.set('y', str(ny))
-        if child_ext is not None:
-            old_cx = int(child_ext.get('cx', 0))
-            old_cy = int(child_ext.get('cy', 0))
-            new_cx = round(old_cx * sx)
-            new_cy = round(old_cy * sy)
-            child_ext.set('cx', str(new_cx))
-            child_ext.set('cy', str(new_cy))
-
-            # Strategy C: Scale adj guides for preset geometry shapes.
-            # When a chevron/arrow gets wider, the notch point depth should
-            # increase proportionally to maintain visual balance.
-            if old_cx > 0 and new_cx != old_cx:
-                prst_geom = sp_pr.find('{%s}prstGeom' % NS['a'])
-                if prst_geom is not None:
-                    av_lst = prst_geom.find('{%s}avLst' % NS['a'])
-                    if av_lst is not None:
-                        for gd in av_lst.findall('{%s}gd' % NS['a']):
-                            adj_name = gd.get('name', '')
-                            fmla = gd.get('fmla', '')
-                            # adj values use "val N" format where N is in
-                            # 1/50000th units relative to shape width
-                            if fmla.startswith('val '):
-                                try:
-                                    old_val = int(fmla.split()[1])
-                                    # Scale by width ratio to maintain
-                                    # proportional notch depth
-                                    new_val = round(old_val * (old_cx / new_cx))
-                                    gd.set('fmla', f'val {new_val}')
-                                except (ValueError, IndexError):
-                                    pass
-
-    def _rescale_grp(child):
-        """Rescale a sub-group (grpSp) child adaptively.
-
-        Uses SIZE RATIO to decide strategy:
-        - Large sub-groups (>40% of parent in either axis): structural,
-          scale fully with (sx, sy) and recurse into children.
-        - Small sub-groups (<=40%): decorative accents, reposition only
-          and preserve original dimensions to avoid distortion.
-        """
-        grp_xfrm = child.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
-        if grp_xfrm is None:
-            return
-        g_off = grp_xfrm.find('{%s}off' % NS['a'])
-        g_ext = grp_xfrm.find('{%s}ext' % NS['a'])
-        g_ch_off = grp_xfrm.find('{%s}chOff' % NS['a'])
-        g_ch_ext = grp_xfrm.find('{%s}chExt' % NS['a'])
-
-        if g_off is None or g_ext is None:
-            return
-
-        old_gx = int(g_off.get('x', 0))
-        old_gy = int(g_off.get('y', 0))
-        old_gcx = int(g_ext.get('cx', 0))
-        old_gcy = int(g_ext.get('cy', 0))
-
-        # Compute size ratio relative to parent child-space
-        ratio_x = old_gcx / old_ch_cx if old_ch_cx > 0 else 0
-        ratio_y = old_gcy / old_ch_cy if old_ch_cy > 0 else 0
-        is_structural = (ratio_x > 0.4 or ratio_y > 0.4)
-
-        if is_structural:
-            # Full scale: remap position AND size, recurse into children
-            new_gx, new_gy = _remap(old_gx, old_gy)
-            new_gcx = round(old_gcx * sx)
-            new_gcy = round(old_gcy * sy)
-
-            g_off.set('x', str(new_gx))
-            g_off.set('y', str(new_gy))
-            g_ext.set('cx', str(new_gcx))
-            g_ext.set('cy', str(new_gcy))
-
-            if g_ch_off is not None and g_ch_ext is not None:
-                old_sub_ch_x = int(g_ch_off.get('x', 0))
-                old_sub_ch_y = int(g_ch_off.get('y', 0))
-                old_sub_ch_cx = int(g_ch_ext.get('cx', 0))
-                old_sub_ch_cy = int(g_ch_ext.get('cy', 0))
-
-                new_sub_ch_x = new_gx
-                new_sub_ch_y = new_gy
-                new_sub_ch_cx = new_gcx
-                new_sub_ch_cy = new_gcy
-                g_ch_off.set('x', str(new_sub_ch_x))
-                g_ch_off.set('y', str(new_sub_ch_y))
-                g_ch_ext.set('cx', str(new_sub_ch_cx))
-                g_ch_ext.set('cy', str(new_sub_ch_cy))
-
-                _rescale_children(child,
-                                  old_sub_ch_x, old_sub_ch_y, old_sub_ch_cx, old_sub_ch_cy,
-                                  new_sub_ch_x, new_sub_ch_y, new_sub_ch_cx, new_sub_ch_cy)
-        else:
-            # Decorative: reposition only, preserve original dimensions
-            new_gx, new_gy = _remap(old_gx, old_gy)
-            g_off.set('x', str(new_gx))
-            g_off.set('y', str(new_gy))
-
-    # Process all direct children
-    for child in list(group_el):
-        tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
-        if tag == 'sp' or tag == 'cxnSp' or tag == 'pic':
-            _rescale_sp(child)
-        elif tag == 'grpSp':
-            _rescale_grp(child)
-
-
-
-
-def _adjust_caps_to_next_stage(unit_el, next_group_cx, center_x,
-                               cap_transition_ratio):
-    """Adjust cap children within a stage to match the next stage's width.
-
-    Uses the learned cross-group transition ratio to compute cap width
-    directly from the next stage's group width:
-        cap_cx = next_group_cx * cap_transition_ratio
-
-    This replaces the shell-bottom-vertex-derived approach with a simple
-    ratio that generalizes across stage counts and template types.
-
-    Caps are identified as non-widest shapes within the group.
-    """
-    cap_cx = round(next_group_cx * cap_transition_ratio)
-    cap_x = round(center_x - cap_cx / 2.0)
-
-    # Identify caps: collect all shape widths, widest is the shell, rest are caps
-    shapes_with_cx = []
-    for child in unit_el.findall('{%s}sp' % NS['p']):
-        sp_pr = child.find('{%s}spPr' % NS['p'])
-        if sp_pr is None:
-            continue
-        child_xfrm = sp_pr.find('{%s}xfrm' % NS['a'])
-        if child_xfrm is None:
-            continue
-        child_off = child_xfrm.find('{%s}off' % NS['a'])
-        child_ext = child_xfrm.find('{%s}ext' % NS['a'])
-        if child_off is None or child_ext is None:
-            continue
-        c_cx = int(child_ext.get('cx', 0))
-        shapes_with_cx.append((c_cx, child_off, child_ext))
-
-    if not shapes_with_cx:
-        return
-
-    max_shape_cx = max(s[0] for s in shapes_with_cx)
-    for c_cx, child_off, child_ext in shapes_with_cx:
-        if c_cx < max_shape_cx:
-            child_off.set('x', str(cap_x))
-            child_ext.set('cx', str(cap_cx))
-
-
-def _adjust_shell_taper(unit_el, ext_cx, desired_bottom_cx, cap_width_threshold):
-    """Adjust freeform path vertices in shell shapes so the bottom width matches
-    the next stage's width.
-
-    The freeform path inside a shell shape has a baked-in taper ratio from the
-    source template. When we change the stage width, that ratio becomes wrong.
-    This function progressively scales path x-coordinates by y-position to
-    achieve the correct bottom width.
-
-    With identity transforms (ext == chExt), children are directly in group
-    coordinate space. Shell shapes have cx close to ext_cx.
-
-    Args:
-        unit_el: The group element containing child shapes
-        ext_cx: The group's width (ext.cx == chExt.cx with identity)
-        desired_bottom_cx: The desired bottom width
-        cap_width_threshold: Ratio to distinguish shell from cap shapes
-    """
-    if ext_cx <= 0:
-        return
-
-    for child in unit_el.findall('{%s}sp' % NS['p']):
-        sp_pr = child.find('{%s}spPr' % NS['p'])
-        if sp_pr is None:
-            continue
-        child_xfrm = sp_pr.find('{%s}xfrm' % NS['a'])
-        if child_xfrm is None:
-            continue
-        child_ext = child_xfrm.find('{%s}ext' % NS['a'])
-        if child_ext is None:
-            continue
-
-        c_cx = int(child_ext.get('cx', 0))
-        # Shell shapes are full-width (>= threshold * group width)
-        if c_cx < ext_cx * cap_width_threshold:
-            continue
-
-        cust_geom = sp_pr.find('{%s}custGeom' % NS['a'])
-        if cust_geom is None:
-            continue
-
-        for path_el in cust_geom.findall('.//{%s}path' % NS['a']):
-            pw = int(path_el.get('w', 0))
-            ph = int(path_el.get('h', 0))
-            if pw == 0 or ph == 0:
-                continue
-
-            # Current baked-in bottom width ratio
-            all_pts = []
-            for cmd in path_el:
-                for pt in cmd.findall('{%s}pt' % NS['a']):
-                    all_pts.append((int(pt.get('x', 0)), int(pt.get('y', 0)), pt))
-
-            if not all_pts:
-                continue
-
-            # Find baked-in bottom width from path
-            bottom_pts = [(px, py) for px, py, _ in all_pts if py > ph * 0.85]
-            top_pts = [(px, py) for px, py, _ in all_pts if py < ph * 0.15]
-
-            if not bottom_pts or not top_pts:
-                continue
-
-            top_width = max(p[0] for p in top_pts) - min(p[0] for p in top_pts)
-            bottom_min_x = min(p[0] for p in bottom_pts)
-            bottom_max_x = max(p[0] for p in bottom_pts)
-            baked_bottom_width = bottom_max_x - bottom_min_x
-
-            if top_width == 0 or baked_bottom_width == 0:
-                continue
-
-            # Desired bottom width in path coordinates.
-            # Path coords map to child ext via (path_x / pw) * c_cx.
-            # Child ext maps to slide via (c_cx / ch_ext_cx) * ext_cx... but
-            # since c_cx == ch_ext_cx for full-width shells, slide_width of
-            # the path = (path_w_range / pw) * ext_cx.
-            # So: desired_path_bottom = pw * desired_bottom_cx / ext_cx
-            desired_bottom_path_width = round(pw * desired_bottom_cx / ext_cx)
-
-            if desired_bottom_path_width == baked_bottom_width:
-                continue  # No adjustment needed
-
-            # Apply progressive x-scaling: vertices at y=0 stay, y=ph get full adjustment
-            path_center_x = pw / 2.0
-
-            for px, py, pt_el in all_pts:
-                y_frac = py / ph  # 0 at top, 1 at bottom
-
-                # At this y level, what's the current width and desired width?
-                current_half_w = path_center_x * (1 - y_frac) + (baked_bottom_width / 2.0) * y_frac
-                desired_half_w = path_center_x * (1 - y_frac) + (desired_bottom_path_width / 2.0) * y_frac
-
-                if current_half_w == 0:
-                    continue
-
-                # Scale the x offset from center
-                dx = px - path_center_x
-                new_dx = dx * (desired_half_w / current_half_w)
-                new_px = round(path_center_x + new_dx)
-
-                # Clamp to valid range
-                new_px = max(0, min(pw, new_px))
-                pt_el.set('x', str(new_px))
-
-
-def _recompute_group_bounds(grp_el):
-    """Recompute a grpSp's xfrm off/ext/chOff/chExt from its children."""
     A = NS['a']
     P = NS['p']
 
@@ -2590,7 +2975,8 @@ def _recompute_group_bounds(grp_el):
     max_y = float('-inf')
 
     for child in grp_el:
-        if child.tag not in ('{%s}sp' % P, '{%s}grpSp' % P, '{%s}pic' % P):
+        tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+        if tag not in ('sp', 'grpSp', 'pic', 'cxnSp'):
             continue
         for xfrm_path in ('{%s}spPr/{%s}xfrm' % (P, A),
                           '{%s}grpSpPr/{%s}xfrm' % (P, A)):
@@ -2613,789 +2999,112 @@ def _recompute_group_bounds(grp_el):
         max_y = max(max_y, cy + ccy)
 
     if min_x == float('inf'):
-        return
+        return None
 
-    new_x = min_x
-    new_y = min_y
-    new_cx = max(1, max_x - min_x)
-    new_cy = max(1, max_y - min_y)
+    return (min_x, min_y, max(1, max_x - min_x), max(1, max_y - min_y))
+
+
+def _update_group_bounds(grp_el, *, child_bounds=None, mode="keep_origin",
+                         axis=None, expand_only=False):
+    """Update a group's off/ext/chOff/chExt while preserving the ext:chExt ratio.
+
+    This is the single correct way to update group bounds. It respects the
+    coordinate-space hierarchy: child positions are in child-space, and the
+    ext:chExt ratio maps child-space to slide-space. Destroying that ratio
+    (e.g. setting chExt = ext) destroys visual scaling like 3D perspective.
+
+    Parameters:
+        grp_el: The grpSp XML element.
+        child_bounds: (min_x, min_y, width, height) in child-space.
+                      If None, scans children via _scan_child_bounds().
+        mode: "keep_origin" (linear — anchor at current off position) or
+              "keep_center" (radial — keep slide-space center stable).
+        axis: "x", "y", or None (both). Restricts update to one axis only.
+        expand_only: If True, only grow extent, never shrink.
+    """
+    A = NS['a']
+    P = NS['p']
 
     xfrm = grp_el.find('{%s}grpSpPr/{%s}xfrm' % (P, A))
     if xfrm is None:
         return
 
-    off = xfrm.find('{%s}off' % A)
-    ext = xfrm.find('{%s}ext' % A)
-    chOff = xfrm.find('{%s}chOff' % A)
-    chExt = xfrm.find('{%s}chExt' % A)
+    off_el = xfrm.find('{%s}off' % A)
+    ext_el = xfrm.find('{%s}ext' % A)
+    chOff_el = xfrm.find('{%s}chOff' % A)
+    chExt_el = xfrm.find('{%s}chExt' % A)
 
-    if off is not None:
-        off.set('x', str(new_x))
-        off.set('y', str(new_y))
-    if ext is not None:
-        ext.set('cx', str(new_cx))
-        ext.set('cy', str(new_cy))
-    if chOff is not None:
-        chOff.set('x', str(new_x))
-        chOff.set('y', str(new_y))
-    if chExt is not None:
-        chExt.set('cx', str(new_cx))
-        chExt.set('cy', str(new_cy))
+    if not all(e is not None for e in [off_el, ext_el, chOff_el, chExt_el]):
+        return
 
+    # Read old values
+    old_off_x = int(off_el.get('x'))
+    old_off_y = int(off_el.get('y'))
+    old_ext_cx = int(ext_el.get('cx')) or 1
+    old_ext_cy = int(ext_el.get('cy')) or 1
+    old_chOff_x = int(chOff_el.get('x'))
+    old_chOff_y = int(chOff_el.get('y'))
+    old_chExt_cx = int(chExt_el.get('cx')) or 1
+    old_chExt_cy = int(chExt_el.get('cy')) or 1
 
-def _apply_polar_vertex_transform(built_units, targets, desc, verbose=False):
-    """Transform custGeom vertices using polar coordinate remapping.
+    # Compute scale ratios (the visual scale factor to preserve)
+    sx = old_ext_cx / old_chExt_cx
+    sy = old_ext_cy / old_chExt_cy
 
-    Shape-agnostic: works for ANY custGeom (arrows, blunt, rounded, petals,
-    donuts) by remapping source vertices from source angle/sweep to target
-    angle/sweep.  Radii are preserved exactly — only angles change.
+    # Get child-space bounds
+    if child_bounds is None:
+        child_bounds = _scan_child_bounds(grp_el)
+    if child_bounds is None:
+        return
 
-    The universal polar parametric model:
-      x(θ) = Cx + r(θ)·cos(θ)
-      y(θ) = Cy + r(θ)·sin(θ)
-    where r(θ) is implicitly defined by the source template's vertices.
+    cb_x, cb_y, cb_cx, cb_cy = child_bounds
 
-    For each target stage:
-    1. Deep-copy source → flatten group to slide-space (identity transform)
-    2. For custGeom children: polar vertex transform via _transform_path_radial
-    3. For non-custGeom children: rotate position around visual center
-    4. Recompute group bounds
-    """
-    from radial_engine import _transform_path_radial
+    # Compute new values per axis
+    new_chOff_x = cb_x
+    new_chOff_y = cb_y
+    new_chExt_cx = max(1, cb_cx)
+    new_chExt_cy = max(1, cb_cy)
+    new_ext_cx = max(1, round(new_chExt_cx * sx))
+    new_ext_cy = max(1, round(new_chExt_cy * sy))
 
-    A = NS['a']
-    P = NS['p']
+    if expand_only:
+        # Only grow, never shrink
+        if new_ext_cx < old_ext_cx:
+            new_ext_cx = old_ext_cx
+            new_chExt_cx = max(1, round(new_ext_cx / sx)) if sx else old_chExt_cx
+        if new_ext_cy < old_ext_cy:
+            new_ext_cy = old_ext_cy
+            new_chExt_cy = max(1, round(new_ext_cy / sy)) if sy else old_chExt_cy
 
-    cg = desc.canonical_geometry
-    ts_fields = cg.get("type_specific", {})
-    vc = cg.get("visual_center", {})
-    center_x = vc.get("x", 0)
-    center_y = vc.get("y", 0)
-
-    source_angles = ts_fields.get("cycle_stage_angles", [])
-    source_count = len(source_angles) if source_angles else len(desc.units)
-    target_count = len(targets)
-    gap_angle = ts_fields.get("cycle_gap_angle", 0)
-
-    # Source sweep per stage
-    total_gap_src = gap_angle * source_count
-    if total_gap_src >= 360:
-        total_gap_src = 0
-    source_sweep = (360.0 - total_gap_src) / source_count if source_count > 0 else 90.0
-
-    # Target sweep per stage
-    total_gap_tgt = gap_angle * target_count
-    if total_gap_tgt >= 360:
-        total_gap_tgt = 0
-    target_sweep = (360.0 - total_gap_tgt) / target_count if target_count > 0 else 90.0
-
-    angular_scale = target_sweep / source_sweep if abs(source_sweep) > 1e-10 else 1.0
-
-    if verbose:
-        print(f"\n  POLAR VERTEX TRANSFORM: {target_count} stages, "
-              f"source_sweep={source_sweep:.1f} deg, target_sweep={target_sweep:.1f} deg, "
-              f"angular_scale={angular_scale:.3f}, center=({center_x}, {center_y})")
-
-    new_built = []
-    for i, unit_el in enumerate(built_units):
-        t = targets[i]
-        target_angle_deg = t.get('angle_deg', 0)
-        clone_idx = t.get('clone_source', i % source_count)
-
-        # Source center angle
-        if source_angles and clone_idx < len(source_angles):
-            source_angle_deg = source_angles[clone_idx]
-        else:
-            source_angle_deg = target_angle_deg
-
-        source_angle_rad = math.radians(source_angle_deg)
-        target_angle_rad = math.radians(target_angle_deg)
-        rotation_rad = target_angle_rad - source_angle_rad
-
-        # ── Flatten group to source slide-space ──
-        # The unit was cloned from source. Its group xfrm maps child-space
-        # to source slide-space.  Flatten children to slide-space, then
-        # set group to identity so _transform_path_radial works correctly.
-        grp_xfrm = unit_el.find('{%s}grpSpPr/{%s}xfrm' % (P, A))
-        if grp_xfrm is None:
-            new_built.append(unit_el)
-            continue
-
-        grp_off = grp_xfrm.find('{%s}off' % A)
-        grp_ext = grp_xfrm.find('{%s}ext' % A)
-        grp_chOff = grp_xfrm.find('{%s}chOff' % A)
-        grp_chExt = grp_xfrm.find('{%s}chExt' % A)
-        if grp_off is None or grp_ext is None:
-            new_built.append(unit_el)
-            continue
-
-        # Source slide position from the ORIGINAL source unit (not the opaque-modified one)
-        if clone_idx < len(desc.units):
-            src = desc.units[clone_idx]
-            src_off_x, src_off_y = src.x, src.y
-            src_ext_cx, src_ext_cy = src.cx, src.cy
-        else:
-            src_off_x = int(grp_off.get('x', 0))
-            src_off_y = int(grp_off.get('y', 0))
-            src_ext_cx = int(grp_ext.get('cx', 1))
-            src_ext_cy = int(grp_ext.get('cy', 1))
-
-        # Child-space origin and extent (unchanged by opaque assembly)
-        cox = int(grp_chOff.get('x', 0)) if grp_chOff is not None else src_off_x
-        coy = int(grp_chOff.get('y', 0)) if grp_chOff is not None else src_off_y
-        ccx = int(grp_chExt.get('cx', 1)) if grp_chExt is not None else src_ext_cx
-        ccy = int(grp_chExt.get('cy', 1)) if grp_chExt is not None else src_ext_cy
-
-        # Scale: child-space → source slide-space
-        scale_x = src_ext_cx / ccx if ccx else 1.0
-        scale_y = src_ext_cy / ccy if ccy else 1.0
-
-        # ── Two-pass child processing ──
-        # Pass 1: Transform custGeom shapes (the structural anchors)
-        # Pass 2: Reposition non-custGeom children (text, icons) relative to
-        #         the anchor's new position. This preserves their spatial
-        #         relationship to the arc/shape they belong to.
-
-        # Collect children info
-        child_infos = []  # (child_el, ch_xfrm, ch_off, ch_ext, slide_x, slide_y, slide_cx, slide_cy, has_cust)
-        for child in list(unit_el):
-            tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
-            if tag not in ('sp', 'grpSp', 'pic', 'cxnSp'):
-                continue
-
-            ch_xfrm = None
-            for xp in ('{%s}spPr/{%s}xfrm' % (P, A),
-                       '{%s}grpSpPr/{%s}xfrm' % (P, A)):
-                ch_xfrm = child.find(xp)
-                if ch_xfrm is not None:
-                    break
-            if ch_xfrm is None:
-                continue
-
-            ch_off = ch_xfrm.find('{%s}off' % A)
-            ch_ext = ch_xfrm.find('{%s}ext' % A)
-            if ch_off is None or ch_ext is None:
-                continue
-
-            child_x = int(ch_off.get('x'))
-            child_y = int(ch_off.get('y'))
-            child_cx = int(ch_ext.get('cx'))
-            child_cy = int(ch_ext.get('cy'))
-
-            # Convert to SOURCE slide-space
-            slide_x = round(src_off_x + (child_x - cox) * scale_x)
-            slide_y = round(src_off_y + (child_y - coy) * scale_y)
-            slide_cx = max(1, round(child_cx * scale_x))
-            slide_cy = max(1, round(child_cy * scale_y))
-
-            has_cust = child.find('.//{%s}custGeom' % A) is not None
-            child_infos.append((child, ch_xfrm, ch_off, ch_ext,
-                                slide_x, slide_y, slide_cx, slide_cy, has_cust))
-
-        # Pass 1: Transform custGeom (anchor) shapes, record their movement
-        anchor_old_center = None  # (cx, cy) before transform
-        anchor_new_center = None  # (cx, cy) after transform
-        for (child, ch_xfrm, ch_off, ch_ext,
-             slide_x, slide_y, slide_cx, slide_cy, has_cust) in child_infos:
-            if not has_cust:
-                continue
-
-            # Record anchor center before transform
-            anchor_old_center = (slide_x + slide_cx / 2.0,
-                                 slide_y + slide_cy / 2.0)
-
-            # Set xfrm to source slide-space for _transform_path_radial
-            ch_off.set('x', str(slide_x))
-            ch_off.set('y', str(slide_y))
-            ch_ext.set('cx', str(slide_cx))
-            ch_ext.set('cy', str(slide_cy))
-
-            # Polar vertex transform
-            result = _transform_path_radial(
-                child, center_x, center_y,
-                source_angle_rad, angular_scale, rotation_rad)
-
-            # Record anchor center after transform
-            if result:
-                new_x, new_y, new_cx, new_cy = result
-                anchor_new_center = (new_x + new_cx / 2.0,
-                                     new_y + new_cy / 2.0)
-            else:
-                # _transform_path_radial returns None if no custGeom found
-                anchor_new_center = anchor_old_center
-
-        # Pass 2: Reposition non-custGeom children relative to anchor
-        for (child, ch_xfrm, ch_off, ch_ext,
-             slide_x, slide_y, slide_cx, slide_cy, has_cust) in child_infos:
-            if has_cust:
-                continue
-
-            if anchor_old_center and anchor_new_center:
-                # Preserve offset from anchor center
-                dx = slide_x + slide_cx / 2.0 - anchor_old_center[0]
-                dy = slide_y + slide_cy / 2.0 - anchor_old_center[1]
-
-                # Rotate the offset by the same rotation_rad
-                cos_r = math.cos(rotation_rad)
-                sin_r = math.sin(rotation_rad)
-                new_dx = dx * cos_r - dy * sin_r
-                new_dy = dx * sin_r + dy * cos_r
-
-                new_cx_center = anchor_new_center[0] + new_dx
-                new_cy_center = anchor_new_center[1] + new_dy
-            else:
-                # No anchor — rotate around visual center (fallback)
-                child_cx_center = slide_x + slide_cx / 2.0
-                child_cy_center = slide_y + slide_cy / 2.0
-
-                dx = child_cx_center - center_x
-                dy = child_cy_center - center_y
-                r = math.hypot(dx, dy)
-                theta = math.atan2(dy, dx)
-                theta_new = theta + rotation_rad
-
-                new_cx_center = center_x + r * math.cos(theta_new)
-                new_cy_center = center_y + r * math.sin(theta_new)
-
-            ch_off.set('x', str(round(new_cx_center - slide_cx / 2)))
-            ch_off.set('y', str(round(new_cy_center - slide_cy / 2)))
-            ch_ext.set('cx', str(slide_cx))
-            ch_ext.set('cy', str(slide_cy))
-
-            # Update chOff/chExt if group child
-            ch_chOff = ch_xfrm.find('{%s}chOff' % A)
-            if ch_chOff is not None:
-                ch_chOff.set('x', ch_off.get('x'))
-                ch_chOff.set('y', ch_off.get('y'))
-            ch_chExt = ch_xfrm.find('{%s}chExt' % A)
-            if ch_chExt is not None:
-                ch_chExt.set('cx', str(slide_cx))
-                ch_chExt.set('cy', str(slide_cy))
-
-        # Recompute group bounds from transformed children
-        _recompute_group_bounds(unit_el)
-        new_built.append(unit_el)
-
-    if verbose:
-        print(f"  Transformed {len(new_built)} stages via polar vertex remapping")
-
-    return new_built
-
-
-def generate(desc: LayoutDescriptor, target_count: int,
-             source_units: List, parent_grp,
-             verbose: bool = False):
-    """
-    Generate a scaled parent group from the descriptor.
-
-    Args:
-        desc: The LayoutDescriptor
-        target_count: Number of units to generate
-        source_units: List of source XML elements (the original units)
-        parent_grp: The original parent group XML element
-        verbose: Print debug info
-
-    Returns:
-        New parent group XML element with scaled units
-    """
-    targets = compute_target_geometry(desc, target_count)
-    is_roundtrip = (target_count == desc.source_unit_count)
-
-    # Keep original XML-ordered units for roundtrip z-order preservation
-    source_units_xml_order = list(source_units)
-
-    # Reorder source_units to match descriptor's spatial order.
-    # For horizontal layouts, XML order may differ from left-to-right order.
-    if desc.unit_xml_order and len(desc.unit_xml_order) == len(source_units):
-        source_units = [source_units[xml_idx] for xml_idx in desc.unit_xml_order]
-
-    if verbose:
-        if is_roundtrip:
-            print(f"\n  ROUNDTRIP MODE: target_count == source_count ({target_count}), using exact source geometry")
-        body_heights = [t['cy'] for t in targets[1:]] if desc.has_lid else [t['cy'] for t in targets]
-        body_h = body_heights[0] if body_heights else targets[0]['cy']
-        overlap = round(body_h * desc.overlap_ratio)
-        lid_h = targets[0]['cy'] if desc.has_lid else body_h
-        print(f"\n  Target stages (overlap={overlap:,}, lid_h={lid_h:,}, body_h={body_h:,}):")
-        for i, ts in enumerate(targets):
-            print(f"    Stage {i + 1}: pos=({ts['x']:,}, {ts['y']:,}) size=({ts['cx']:,} x {ts['cy']:,})")
-
-    # Clone parent group
-    new_parent = deepcopy(parent_grp)
-
-    # Remove all existing units from clone
-    if desc.unit_tag == "grpSp":
-        old_units = new_parent.findall('{%s}grpSp' % NS['p'])
+    # Compute new off based on mode
+    if mode == "keep_center":
+        old_center_x = old_off_x + old_ext_cx // 2
+        old_center_y = old_off_y + old_ext_cy // 2
+        new_off_x = old_center_x - new_ext_cx // 2
+        new_off_y = old_center_y - new_ext_cy // 2
     else:
-        old_units = new_parent.findall('{%s}sp' % NS['p'])
-    for old in old_units:
-        new_parent.remove(old)
+        # keep_origin: anchor at the position corresponding to chOff
+        # off maps to chOff, so: new_off = old_off + (new_chOff - old_chOff) * sx
+        new_off_x = round(old_off_x + (new_chOff_x - old_chOff_x) * sx)
+        new_off_y = round(old_off_y + (new_chOff_y - old_chOff_y) * sy)
 
-    # If units are grpSp, remove non-stage sp children (icons, labels, decorations)
-    # from the clone. These elements are stored in DB and handled by
-    # template_generator._reposition_callout_elements() instead.
-    if desc.unit_tag == "grpSp":
-        old_labels = new_parent.findall('{%s}sp' % NS['p'])
-        for old_lbl in old_labels:
-            new_parent.remove(old_lbl)
-
-    # Detect if source XML had stages in reverse spatial order (e.g., chevron:
-    # XML order 8→1 so that leftmost/first stage is LAST child = front in z-order).
-    # When true, we append generated stages in reverse spatial order to preserve
-    # the overlap z-ordering (earlier stages render on top at overlap junctions).
-    _reverse_z = False
-    if desc.unit_xml_order and len(desc.unit_xml_order) >= 2:
-        _reverse_z = desc.unit_xml_order[0] > desc.unit_xml_order[-1]
-
-    # === EXACT ROUNDTRIP: clone each source stage 1:1, no rescaling ===
-    if is_roundtrip:
-        # Use original XML order to preserve exact z-ordering from source
-        for unit in source_units_xml_order:
-            new_parent.append(deepcopy(unit))
-
-        # Update parent group bounds along progression axis (roundtrip)
-        if targets:
-            last_target = targets[-1]
-            _is_vert = (desc.axis == "vertical")
-            _pk = 'y' if _is_vert else 'x'
-            _sk = 'cy' if _is_vert else 'cx'
-            _origin = desc.parent_y if _is_vert else desc.parent_x
-            _new_extent = (last_target[_pk] + last_target[_sk]) - _origin
-
-            np_xfrm = new_parent.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
-            if np_xfrm is not None:
-                np_ext = np_xfrm.find('{%s}ext' % NS['a'])
-                np_ch_ext = np_xfrm.find('{%s}chExt' % NS['a'])
-                if np_ext is not None:
-                    np_ext.set(_sk, str(_new_extent))
-                if np_ch_ext is not None:
-                    np_ch_ext.set(_sk, str(_new_extent))
+    # Write values (respecting axis restriction)
+    if axis != "y":
+        off_el.set('x', str(new_off_x))
+        ext_el.set('cx', str(new_ext_cx))
+        chOff_el.set('x', str(new_chOff_x))
+        chExt_el.set('cx', str(new_chExt_cx))
+    if axis != "x":
+        off_el.set('y', str(new_off_y))
+        ext_el.set('cy', str(new_ext_cy))
+        chOff_el.set('y', str(new_chOff_y))
+        chExt_el.set('cy', str(new_chExt_cy))
 
 
-        return new_parent
-
-    # === GRID PATH: distribute units into a 2D grid ===
-    if desc.axis == "grid":
-        source_count = len(source_units)
-
-        for i in range(target_count):
-            ts = targets[i]
-            # Pick source unit: cycle through available sources
-            src_idx = i % source_count
-            new_unit = deepcopy(source_units[src_idx])
-
-            # Set position (keep original cell size — grid cells are uniform)
-            if desc.unit_tag == "grpSp":
-                xfrm_path = '{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a'])
-            else:
-                xfrm_path = '{%s}spPr/{%s}xfrm' % (NS['p'], NS['a'])
-
-            unit_xfrm = new_unit.find(xfrm_path)
-            if unit_xfrm is not None:
-                off = unit_xfrm.find('{%s}off' % NS['a'])
-                ext = unit_xfrm.find('{%s}ext' % NS['a'])
-                if off is not None:
-                    off.set('x', str(ts['x']))
-                    off.set('y', str(ts['y']))
-                if ext is not None:
-                    ext.set('cx', str(ts['cx']))
-                    ext.set('cy', str(ts['cy']))
-                # For identity transforms, also update chOff/chExt
-                ch_off = unit_xfrm.find('{%s}chOff' % NS['a'])
-                ch_ext = unit_xfrm.find('{%s}chExt' % NS['a'])
-                if ch_off is not None and ch_ext is not None:
-                    # Check if this was identity transform
-                    orig_off = unit_xfrm.find('{%s}off' % NS['a'])
-                    if ch_off.get('x') == orig_off.get('x'):
-                        ch_off.set('x', str(ts['x']))
-                        ch_off.set('y', str(ts['y']))
-
-            new_parent.append(new_unit)
-
-        # Update parent bounds to span all grid cells
-        if targets:
-            all_right = max(t['x'] + t['cx'] for t in targets)
-            all_bottom = max(t['y'] + t['cy'] for t in targets)
-            min_x = min(t['x'] for t in targets)
-            min_y = min(t['y'] for t in targets)
-
-            np_xfrm = new_parent.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
-            if np_xfrm is not None:
-                np_off = np_xfrm.find('{%s}off' % NS['a'])
-                np_ext = np_xfrm.find('{%s}ext' % NS['a'])
-                np_ch_off = np_xfrm.find('{%s}chOff' % NS['a'])
-                np_ch_ext = np_xfrm.find('{%s}chExt' % NS['a'])
-                if np_off is not None:
-                    np_off.set('x', str(min_x))
-                    np_off.set('y', str(min_y))
-                if np_ext is not None:
-                    np_ext.set('cx', str(all_right - min_x))
-                    np_ext.set('cy', str(all_bottom - min_y))
-                if np_ch_off is not None:
-                    np_ch_off.set('x', str(min_x))
-                    np_ch_off.set('y', str(min_y))
-                if np_ch_ext is not None:
-                    np_ch_ext.set('cx', str(all_right - min_x))
-                    np_ch_ext.set('cy', str(all_bottom - min_y))
-
-        if verbose:
-            print(f"\n  GRID MODE: {desc.grid_cols}×{desc.grid_rows} -> "
-                  f"{target_count} items")
+def _recompute_group_bounds(grp_el):
+    """Recompute a grpSp's xfrm from its children, preserving ext:chExt ratio."""
+    _update_group_bounds(grp_el, mode="keep_center")
 
 
-        return new_parent
 
-    # === OPAQUE PATH: only change position/display size, never touch internals ===
-    if desc.is_opaque:
-        source_count = len(source_units)
-
-        # Targets from canonical path are in spatial order (sorted by Y for vertical)
-        # (sorted by unit_xml_order before interpolation). Reorder source
-        # units to match so that cloning picks the correct visual style.
-        if desc.unit_xml_order and len(desc.unit_xml_order) == source_count:
-            # source_units is currently in spatial order (reordered at line 1802).
-            # Sort to XML order (depth progression) to match target ordering.
-            src_xml_ordered = [None] * source_count
-            for spatial_idx in range(source_count):
-                xml_pos = desc.unit_xml_order[spatial_idx]
-                src_xml_ordered[xml_pos] = source_units[spatial_idx]
-            clone_sources = src_xml_ordered
-        else:
-            clone_sources = source_units
-
-        # --- Build units: targets and clone sources are both in depth order ---
-        built_units = []  # list of unit XML elements, in depth/XML order
-
-        for i in range(target_count):
-            ts = targets[i]
-
-            # Select source unit to clone: prefer genome-driven width-ratio
-            # matching (Phase 9C), fall back to linear index mapping.
-            if 'clone_source' in ts:
-                # clone_source index is in spatial order (from canonical path).
-                # source_units is also in spatial order — use it directly.
-                best_src = ts['clone_source']
-                new_unit = deepcopy(source_units[best_src])
-            else:
-                if target_count == 1:
-                    best_src = 0
-                else:
-                    src_t = i * (source_count - 1) / (target_count - 1)
-                    best_src = min(round(src_t), source_count - 1)
-                new_unit = deepcopy(clone_sources[best_src])
-
-            # Only set off (position) and ext (display size).
-            # Leave chOff and chExt UNTOUCHED — PowerPoint scales
-            # children via the ext:chExt ratio automatically.
-            if desc.unit_tag == "grpSp":
-                xfrm_path = '{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a'])
-            else:
-                xfrm_path = '{%s}spPr/{%s}xfrm' % (NS['p'], NS['a'])
-
-            unit_xfrm = new_unit.find(xfrm_path)
-            if unit_xfrm is not None:
-                off = unit_xfrm.find('{%s}off' % NS['a'])
-                ext = unit_xfrm.find('{%s}ext' % NS['a'])
-                if off is not None:
-                    off.set('x', str(ts['x']))
-                    off.set('y', str(ts['y']))
-                if ext is not None:
-                    ext.set('cx', str(ts['cx']))
-                    ext.set('cy', str(ts['cy']))
-
-            built_units.append(new_unit)
-
-        # ── Radial polar vertex transform (opaque path) ──
-        # For radial templates with custGeom: apply polar coordinate
-        # remapping to transform source-angle vertices → target-angle.
-        # This fires BEFORE appending to parent so bounds are correct.
-        _is_radial = (desc.axis == "radial"
-                      and any(t.get('angle_deg') is not None for t in targets))
-        if _is_radial:
-            geom_src = desc.canonical_geometry.get("type_specific", {}).get(
-                "geometry_source", desc.canonical_geometry.get("geometry_source", ""))
-            has_custom = "custom" in str(geom_src).lower()
-            # Even without explicit geometry_source, check for custGeom in source units
-            if not has_custom and source_units:
-                for su in source_units[:1]:
-                    if su.find('.//{%s}custGeom' % NS['a']) is not None:
-                        has_custom = True
-                        break
-            if has_custom:
-                built_units = _apply_polar_vertex_transform(
-                    built_units, targets, desc, verbose)
-
-        # Append units in correct z-order.  built_units are in spatial
-        # order (top→bottom / left→right).  Use the same _reverse_z flag
-        # as the identity path: if the source's first spatial stage had a
-        # higher XML index than the last, reverse the append order so that
-        # earlier spatial stages end up later in XML (= rendered in front).
-        if _reverse_z:
-            for u in reversed(built_units):
-                new_parent.append(u)
-        else:
-            for u in built_units:
-                new_parent.append(u)
-
-        # ── Parent bounds update ──
-        if _is_radial:
-            # Radial: recompute parent bounds from all children
-            _recompute_group_bounds(new_parent)
-        elif targets:
-            # Linear: preserve parent off/chOff, only expand ext/chExt if needed
-            np_xfrm = new_parent.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
-            if np_xfrm is not None:
-                np_off = np_xfrm.find('{%s}off' % NS['a'])
-                np_ext = np_xfrm.find('{%s}ext' % NS['a'])
-                np_ch_ext = np_xfrm.find('{%s}chExt' % NS['a'])
-
-                if np_off is not None and np_ext is not None:
-                    orig_off_x = int(np_off.get('x'))
-                    orig_off_y = int(np_off.get('y'))
-                    orig_cx = int(np_ext.get('cx'))
-                    orig_cy = int(np_ext.get('cy'))
-
-                    max_right = max(t['x'] + t['cx'] for t in targets)
-                    max_bottom = max(t['y'] + t['cy'] for t in targets)
-                    needed_cx = max_right - orig_off_x
-                    needed_cy = max_bottom - orig_off_y
-
-                    if needed_cx > orig_cx:
-                        np_ext.set('cx', str(needed_cx))
-                        if np_ch_ext is not None:
-                            np_ch_ext.set('cx', str(needed_cx))
-                    if needed_cy > orig_cy:
-                        np_ext.set('cy', str(needed_cy))
-                        if np_ch_ext is not None:
-                            np_ch_ext.set('cy', str(needed_cy))
-
-        if verbose:
-            if _is_radial:
-                print(f"\n  OPAQUE+RADIAL MODE: polar vertex transform applied")
-            else:
-                print(f"\n  OPAQUE MODE: Preserved internal transforms, only changed off/ext")
-
-
-        return new_parent
-
-    # === IDENTITY PATH: identity transform + explicit child rescaling ===
-    # (For templates where chOff=off, chExt=ext)
-
-    # Add target units (non-roundtrip: identity transform + explicit rescaling)
-    # Build all units first, then append in correct z-order.
-    source_count = len(source_units)
-    built_units = []  # (spatial_index, xml_element) pairs
-    for i in range(target_count):
-        ts = targets[i]
-
-        # Pick clone source
-        if 'clone_source' in ts:
-            # Radial targets provide explicit clone source from angular proximity
-            best_src = ts['clone_source']
-        elif i == 0 and desc.has_lid:
-            best_src = 0
-        else:
-            # Body: match from body sources by closest primary-axis size
-            body_start = 1 if desc.has_lid else 0
-            candidates = range(body_start, source_count)
-            if not list(candidates):
-                candidates = range(source_count)
-            # Match clone source by closest cross-axis size (works for any axis)
-            _cross_key = 'cx' if desc.axis == "vertical" else 'cy'
-            best_src = min(candidates,
-                           key=lambda j: abs(
-                               (desc.units[j].cx if desc.axis == "vertical" else desc.units[j].cy)
-                               - ts[_cross_key]))
-
-        # Clone
-        new_unit = deepcopy(source_units[best_src])
-        src_info = desc.units[best_src]
-
-        # IDENTITY TRANSFORM approach:
-        # 1. Read source child coordinate space (chOff, chExt)
-        # 2. Set off = target position, ext = target size
-        # 3. Set chOff = off, chExt = ext (identity: scale = 1.0)
-        # 4. Rescale all children from source space to target space
-        #
-        # This ensures PowerPoint applies NO hidden scaling. All children
-        # are positioned explicitly with max 1 EMU rounding error per value.
-        if desc.unit_tag == "grpSp":
-            xfrm_path = '{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a'])
-        else:
-            xfrm_path = '{%s}spPr/{%s}xfrm' % (NS['p'], NS['a'])
-
-        unit_xfrm = new_unit.find(xfrm_path)
-        if unit_xfrm is not None:
-            # Read source child coordinate space
-            old_ch_off = unit_xfrm.find('{%s}chOff' % NS['a'])
-            old_ch_ext = unit_xfrm.find('{%s}chExt' % NS['a'])
-            old_ch_x = int(old_ch_off.get('x', 0)) if old_ch_off is not None else src_info.x
-            old_ch_y = int(old_ch_off.get('y', 0)) if old_ch_off is not None else src_info.y
-            old_ch_cx = int(old_ch_ext.get('cx', 0)) if old_ch_ext is not None else src_info.cx
-            old_ch_cy = int(old_ch_ext.get('cy', 0)) if old_ch_ext is not None else src_info.cy
-
-            # Set position and size
-            off = unit_xfrm.find('{%s}off' % NS['a'])
-            ext = unit_xfrm.find('{%s}ext' % NS['a'])
-            if off is not None:
-                off.set('x', str(ts['x']))
-                off.set('y', str(ts['y']))
-            if ext is not None:
-                ext.set('cx', str(ts['cx']))
-                ext.set('cy', str(ts['cy']))
-
-            # For radial templates, skip identity transform and child rescaling.
-            # The polar vertex transform handles coordinate mapping directly.
-            _skip_rescale = (desc.axis == "radial"
-                             and ts.get('angle_deg') is not None)
-            if not _skip_rescale:
-                # Set identity transform: chOff = off, chExt = ext
-                if old_ch_off is not None:
-                    old_ch_off.set('x', str(ts['x']))
-                    old_ch_off.set('y', str(ts['y']))
-                if old_ch_ext is not None:
-                    old_ch_ext.set('cx', str(ts['cx']))
-                    old_ch_ext.set('cy', str(ts['cy']))
-
-                # Rescale all children from source child space to target child space
-                if desc.unit_tag == "grpSp":
-                    _rescale_children(
-                        new_unit,
-                        old_ch_x, old_ch_y, old_ch_cx, old_ch_cy,
-                        ts['x'], ts['y'], ts['cx'], ts['cy'],
-                    )
-
-        built_units.append(new_unit)
-
-    # ── Radial polar vertex transform (identity path) ──
-    _is_radial_id = (desc.axis == "radial"
-                     and any(t.get('angle_deg') is not None for t in targets))
-    if _is_radial_id:
-        has_custom_id = False
-        if source_units:
-            for su in source_units[:1]:
-                if su.find('.//{%s}custGeom' % NS['a']) is not None:
-                    has_custom_id = True
-                    break
-        if not has_custom_id:
-            geom_src = desc.canonical_geometry.get("type_specific", {}).get(
-                "geometry_source", desc.canonical_geometry.get("geometry_source", ""))
-            has_custom_id = "custom" in str(geom_src).lower()
-        if has_custom_id:
-            built_units = _apply_polar_vertex_transform(
-                built_units, targets, desc, verbose)
-
-    # Append units to parent in correct z-order.
-    # If source had reverse spatial ordering, append in reverse so that
-    # earlier stages (left/top) render on top at overlap junctions.
-    if _reverse_z:
-        for u in reversed(built_units):
-            new_parent.append(u)
-    else:
-        for u in built_units:
-            new_parent.append(u)
-
-    # Post-process: adjust shell taper and cap alignment.
-    # Only applies when cross-axis has taper (envelope exists), not for pattern-based layouts.
-    has_taper = bool(desc.envelope_curve) and desc.cap_transition_ratio != 1.0
-    # Seam alignment is for LINEAR layouts (funnels/pyramids) where stages stack
-    # and need caps to match the next stage's width. Skip for radial — stages
-    # are arranged in a circle, not stacked.
-    if desc.unit_tag == "grpSp" and target_count >= 2 and has_taper and desc.axis != "radial":
-        center_x = desc.x_fn.params.get("center_x", targets[0]['x'] + targets[0]['cx'] // 2)
-        new_units = new_parent.findall('{%s}grpSp' % NS['p'])
-
-        # Precompute next_t for each stage (used by both passes)
-        next_targets = []
-        for i in range(target_count):
-            if i < target_count - 1:
-                next_t = targets[i + 1]
-            else:
-                last_cx = targets[i]['cx']
-                if i >= 2:
-                    ratio = targets[i]['cx'] / targets[i - 1]['cx'] if targets[i - 1]['cx'] > 0 else 1.0
-                    virtual_next_cx = round(last_cx * ratio)
-                else:
-                    virtual_next_cx = desc.envelope_bottom_width if desc.envelope_bottom_width > 0 else last_cx
-                next_t = {"cx": virtual_next_cx, "x": round(center_x - virtual_next_cx / 2.0)}
-            next_targets.append(next_t)
-
-        # Pass 1: Adjust shell tapers (freeform path vertices)
-        for i in range(target_count):
-            if i == 0 and desc.has_lid:
-                continue
-            if i < len(new_units):
-                _adjust_shell_taper(
-                    new_units[i], targets[i]['cx'], next_targets[i]['cx'],
-                    desc.cap_width_threshold,
-                )
-
-        # Pass 2: Adjust cap widths using cross-group transition ratio
-        for i in range(target_count):
-            if i == 0 and desc.has_lid:
-                continue
-            if i < len(new_units):
-                _adjust_caps_to_next_stage(
-                    new_units[i], next_targets[i]['cx'], center_x,
-                    desc.cap_transition_ratio,
-                )
-
-        if verbose:
-            print(f"\n  Seam alignment (transition ratio={desc.cap_transition_ratio:.4f}):")
-            for i, nu in enumerate(new_units):
-                shape_info = []
-                for child in nu.findall('{%s}sp' % NS['p']):
-                    sp_pr = child.find('{%s}spPr' % NS['p'])
-                    if sp_pr is None:
-                        continue
-                    cxf = sp_pr.find('{%s}xfrm' % NS['a'])
-                    if cxf is None:
-                        continue
-                    ce = cxf.find('{%s}ext' % NS['a'])
-                    if ce is None:
-                        continue
-                    ccx = int(ce.get('cx', 0))
-                    nv = child.find('{%s}nvSpPr' % NS['p'])
-                    nm = ''
-                    if nv is not None:
-                        cnv = nv.find('{%s}cNvPr' % NS['p'])
-                        if cnv is not None:
-                            nm = cnv.get('name', '')
-                    shape_info.append((ccx, nm))
-                if not shape_info:
-                    continue
-                max_cx = max(s[0] for s in shape_info)
-                next_cx = next_targets[i]['cx'] if i < len(next_targets) else 0
-                for ccx, nm in shape_info:
-                    if ccx < max_cx:
-                        expected = round(next_cx * desc.cap_transition_ratio)
-                        print(f"    Stage {i+1} {nm}: cx={ccx} expected={expected} next_group={next_cx}")
-
-    # Update parent group bounds
-    if _is_radial_id:
-        # Radial: recompute parent bounds from all children
-        _recompute_group_bounds(new_parent)
-    elif targets:
-        last_target = targets[-1]
-        is_vertical = (desc.axis == "vertical")
-        # Progression axis: y/cy for vertical, x/cx for horizontal
-        p_key = 'y' if is_vertical else 'x'
-        ps_key = 'cy' if is_vertical else 'cx'
-        attr_key = ps_key  # 'cy' or 'cx'
-        parent_origin = desc.parent_y if is_vertical else desc.parent_x
-
-        new_end = last_target[p_key] + last_target[ps_key]
-        new_parent_extent = new_end - parent_origin
-
-        np_xfrm = new_parent.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
-        if np_xfrm is not None:
-            np_ext = np_xfrm.find('{%s}ext' % NS['a'])
-            np_ch_ext = np_xfrm.find('{%s}chExt' % NS['a'])
-
-            if np_ext is not None:
-                np_ext.set(attr_key, str(new_parent_extent))
-            if np_ch_ext is not None:
-                np_ch_ext.set(attr_key, str(new_parent_extent))
-
-
-    return new_parent
+# _apply_polar_vertex_transform and generate() moved to geometry_engine.py

@@ -28,9 +28,10 @@ from geometry_analyzer import GeometryAnalyzer, GeometryAnalysis
 from rule_inferencer import RuleInferencer, ScalingRules, ScalingMethod
 from shape_transformer import ShapeTransformer
 from layout_descriptor import (
-    LayoutDescriptor, learn as ld_learn, generate as ld_generate,
+    LayoutDescriptor, learn as ld_learn,
     find_parent_group, find_repeating_structure, detect_unit_tag
 )
+from geometry_engine import generate as ld_generate
 from repeat_family_detector import (
     detect_families, compute_family_target_count, scale_companion_family,
     extract_stage_positions
@@ -537,7 +538,8 @@ class AutoScaler:
 
         # Find repeating structure (supports both real wrapper groups and
         # top-level sibling groups via virtual wrapper)
-        parent_grp, is_virtual, original_elements = find_repeating_structure(sp_tree)
+        parent_grp, is_virtual, original_elements = find_repeating_structure(
+            sp_tree, slide_w=self.slide_width, slide_h=self.slide_height)
 
         if load_descriptor:
             # Load pre-computed descriptor
@@ -546,6 +548,24 @@ class AutoScaler:
                 print(f"Loaded descriptor from {load_descriptor}")
         else:
             if parent_grp is None:
+                # Collect training data via universal path even on failure
+                try:
+                    from layout_descriptor import _collect_training_sample
+                    from type_geometry import infer_type_universal
+                    uni = infer_type_universal(sp_tree, self.slide_width,
+                                              self.slide_height)
+                    _collect_training_sample(
+                        sp_tree, self.slide_width, self.slide_height,
+                        label=uni.fine_type,
+                        source=str(self.pptx_path),
+                        slide_index=slide_index,
+                        confidence=uni.confidence,
+                    )
+                    if self.verbose:
+                        print(f"  Universal detection: {uni.fine_type} "
+                              f"(conf={uni.confidence:.2f})")
+                except Exception:
+                    pass
                 raise ValueError("No repeating group structure found in template")
 
             # Get envelope bottom width if available
@@ -561,6 +581,8 @@ class AutoScaler:
                 source_slide=slide_index,
                 envelope_bottom_width=envelope_bottom,
                 verbose=self.verbose,
+                sp_tree=sp_tree,
+                slide_w=self.slide_width, slide_h=self.slide_height,
             )
 
         if save_descriptor:
@@ -1119,8 +1141,20 @@ def main():
         action='store_true',
         help='Output analysis as JSON'
     )
+    parser.add_argument(
+        '--regression',
+        action='store_true',
+        help='Run full regression test suite (Phase 8)'
+    )
 
     args = parser.parse_args()
+
+    # Phase 8: Regression test mode
+    if args.regression:
+        from regression_test import run_regression_suite, print_report
+        report = run_regression_suite(verbose=args.verbose)
+        print_report(report)
+        sys.exit(0 if report["fail"] == 0 else 1)
 
     # Parse labels and colors
     labels = args.labels.split(',') if args.labels else None

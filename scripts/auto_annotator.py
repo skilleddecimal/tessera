@@ -347,7 +347,8 @@ def auto_annotate(pptx_path: str, template_type: str = 'auto') -> dict:
     # Run descriptor analysis first — authoritative structure detection
     descriptor = None
     try:
-        parent_grp, is_virtual, _ = find_repeating_structure(sp_tree)
+        parent_grp, is_virtual, _ = find_repeating_structure(
+            sp_tree, slide_w=prs.slide_width, slide_h=prs.slide_height)
         descriptor = ld_learn(parent_grp, source_template=pptx_path)
     except Exception:
         pass  # Fallback to heuristic path
@@ -677,7 +678,8 @@ def export_interactive_svg(pptx_path: str, annotations: list,
     # Run descriptor analysis for authoritative stage/layout detection
     descriptor = None
     try:
-        parent_grp, is_virtual, _ = find_repeating_structure(sp_tree)
+        parent_grp, is_virtual, _ = find_repeating_structure(
+            sp_tree, slide_w=prs.slide_width, slide_h=prs.slide_height)
         descriptor = ld_learn(parent_grp, source_template=pptx_path)
     except Exception:
         pass

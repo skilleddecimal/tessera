@@ -34,15 +34,36 @@ EMU_PER_INCH = 914400
 # ---------------------------------------------------------------------------
 
 class Role:
-    """Element semantic roles."""
-    INFOGRAPHIC_CORE = 'INFOGRAPHIC_CORE'
-    CALLOUT_CARD = 'CALLOUT_CARD'
-    CONNECTOR = 'CONNECTOR'
-    ICON_GROUP = 'ICON_GROUP'
-    NUMBER_MARKER = 'NUMBER_MARKER'
-    SLIDE_TITLE = 'SLIDE_TITLE'
-    STAGE_LABEL = 'STAGE_LABEL'
-    FIXED = 'FIXED'
+    """Element semantic roles (A-H taxonomy, Phase 21).
+
+    A: TITLE / SUBTITLE   — slide-level headings
+    B: UNIT                — primary repeating stage element
+    C: CALLOUT             — text near unit (label, card, description)
+    D: ICON                — small near-square pictogram, no text
+    E: IMAGE               — raster/linked media (pic element)
+    F: CONNECTOR           — line/arrow between units (cxnSp)
+    G: STRUCTURAL          — grouping frame, bracket, ring, spoke
+    H: DECORATOR           — visual-only, no semantic role
+    """
+    # Phase 21 A-H roles
+    TITLE = 'TITLE'              # A: slide title
+    SUBTITLE = 'SUBTITLE'        # A: slide subtitle
+    UNIT = 'UNIT'                # B: primary repeating element
+    CALLOUT = 'CALLOUT'          # C: text near unit
+    ICON = 'ICON'                # D: small near-square, no text
+    IMAGE = 'IMAGE'              # E: raster/linked media
+    CONNECTOR = 'CONNECTOR'      # F: line/arrow
+    STRUCTURAL = 'STRUCTURAL'    # G: grouping frame, bracket
+    DECORATOR = 'DECORATOR'      # H: visual-only
+
+    # Legacy aliases for backward compatibility
+    INFOGRAPHIC_CORE = UNIT
+    CALLOUT_CARD = CALLOUT
+    ICON_GROUP = ICON
+    NUMBER_MARKER = ICON  # number markers are icon sub-type
+    SLIDE_TITLE = TITLE
+    STAGE_LABEL = CALLOUT  # stage labels are callout sub-type
+    FIXED = DECORATOR
 
 
 @dataclass
@@ -412,67 +433,80 @@ def _walk_tree(parent, theme_colors, elements, depth, transform_stack=None):
         has_text = bool(text.strip())
         child_count = _count_content_children(el) if tag == 'grpSp' else 0
 
-        # --- Classification rules (priority order) ---
-        role = Role.FIXED  # default
+        # --- Classification rules (A-H taxonomy, Phase 21) ---
+        role = Role.DECORATOR  # default (H)
 
         if tag == 'cxnSp':
-            role = Role.CONNECTOR
+            role = Role.CONNECTOR  # F
 
         elif tag == 'pic':
-            role = Role.FIXED  # standalone pics are fixed; in groups handled separately
+            role = Role.IMAGE  # E: raster/linked media
 
         elif tag == 'grpSp':
-            # Name-based: icon groups (annotated templates)
-            if 'icon' in name.lower():
-                role = Role.ICON_GROUP
-            # Small group with pic child = icon group
-            elif cx < 1500000 and cy < 1500000 and _has_pic_child(el):
-                role = Role.ICON_GROUP
-            # Group with roundRect child + text = callout card
+            aspect = cx / cy if cy > 0 else 1.0
+            # --- Geometry-first classification (Layer B → A) ---
+            # D: Icon — small near-square group with pic child
+            if (cx < 1500000 and cy < 1500000
+                  and 0.6 < aspect < 1.67 and _has_pic_child(el)):
+                role = Role.ICON
+            # C: Callout — group with roundRect + text
             elif _group_has_roundrect(el) and _group_has_text(el):
-                role = Role.CALLOUT_CARD
-            # Name-based: "Stage N Callout" or "Stage N Callout Text" = callout
+                role = Role.CALLOUT
+            # B: Unit — large group with custGeom sub-groups
+            elif _group_has_custgeom_subgroups_deep(el):
+                role = Role.UNIT
+            elif _count_custgeom_sp(el) >= 3:
+                role = Role.UNIT
+            # G: Structural — group with connections or containing infographic shapes
+            elif child_count >= 2 and cx > SLIDE_W * 0.3:
+                role = Role.STRUCTURAL
+            # --- Name-based fallback (Layer C → A, last resort) ---
+            elif 'icon' in name.lower():
+                role = Role.ICON
             elif _is_callout_by_name(name) and _group_has_text(el):
-                role = Role.CALLOUT_CARD
-            # Name-based: "Stage N Decorative Connector" = connector group
+                role = Role.CALLOUT
             elif _is_connector_by_name(name):
                 role = Role.CONNECTOR
-            # Large group with custGeom sub-groups = potential infographic container
-            elif _group_has_custgeom_subgroups_deep(el):
-                role = Role.INFOGRAPHIC_CORE
-            # Large group with many custGeom sp = infographic container
-            elif _count_custgeom_sp(el) >= 3:
-                role = Role.INFOGRAPHIC_CORE
             else:
-                role = Role.FIXED
+                role = Role.DECORATOR
 
         elif tag == 'sp':
+            area = cx * cy
+            min_dim = min(cx, cy)
+            aspect = cx / cy if cy > 0 else 1.0
+
             if has_cg:
-                # Only classify as INFOGRAPHIC_CORE if shape is large enough
-                # to be a meaningful infographic element (not an icon/separator)
-                area = cx * cy
-                min_dim = min(cx, cy)
-                name_lower = name.lower()
-                if 'icon' in name_lower or 'label icon' in name_lower:
-                    # Annotated icon shapes — always classify as ICON_GROUP
-                    role = Role.ICON_GROUP
+                # --- Geometry-first classification (Layer B → A) ---
+                # D: Icon — small near-square custGeom with no text
+                if (cx < 600000 and cy < 600000
+                      and 0.6 < aspect < 1.67 and not has_text):
+                    role = Role.ICON
+                # B: Unit — large custGeom shape
                 elif area > 500000 * 500000 and min_dim > 200000:
-                    role = Role.INFOGRAPHIC_CORE  # tentative, refined in pass 2
+                    role = Role.UNIT  # tentative, refined in pass 2
                 elif cx < 400000 and cy < 400000:
-                    # Tiny custGeom = likely icon
-                    role = Role.ICON_GROUP if depth > 0 else Role.FIXED
+                    role = Role.ICON if depth > 0 else Role.DECORATOR
+                # --- Name-based fallback for ambiguous custGeom ---
+                elif 'icon' in name.lower():
+                    role = Role.ICON
                 else:
-                    role = Role.INFOGRAPHIC_CORE  # medium shapes still count
+                    role = Role.UNIT  # medium shapes still count
             elif preset in ('roundRect',) and has_text:
-                role = Role.CALLOUT_CARD
+                role = Role.CALLOUT  # C
             elif has_text and cx < 600000 and cy < 400000 and len(text.strip()) <= 3:
-                role = Role.NUMBER_MARKER
+                role = Role.ICON  # D: number markers are icon sub-type
             elif has_text and cx > SLIDE_W * 0.4 and y < SLIDE_H * 0.2:
-                role = Role.SLIDE_TITLE
+                role = Role.TITLE  # A
+            elif has_text and y < SLIDE_H * 0.2 and cx > SLIDE_W * 0.25:
+                role = Role.SUBTITLE  # A
             elif has_text:
-                role = Role.STAGE_LABEL
+                role = Role.CALLOUT  # C: text labels are callout sub-type
             else:
-                role = Role.FIXED
+                # G vs H: structural if it has connections or visual-frame-like preset
+                if preset in ('rect', 'roundRect', 'snip1Rect') and not has_text:
+                    role = Role.STRUCTURAL
+                else:
+                    role = Role.DECORATOR
 
         elements.append(ClassifiedElement(
             element=el, xml_tag=tag, name=name, role=role,

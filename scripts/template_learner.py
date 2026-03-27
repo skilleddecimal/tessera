@@ -14,6 +14,7 @@ Usage:
 
 import argparse
 import json
+import logging
 import math
 import re
 import sys
@@ -31,7 +32,8 @@ from db_schema_v2 import TemplateDB, Template, ShapeElement, get_db
 from name_parser import parse_shape_name
 from layout_descriptor import (
     LayoutDescriptor, learn as ld_learn, find_parent_group,
-    find_repeating_structure, detect_unit_tag, NS
+    find_repeating_structure, detect_unit_tag, NS,
+    compute_element_coverage,
 )
 from slide_analyzer import (
     classify_elements as sa_classify, compute_metadata as sa_metadata,
@@ -44,6 +46,8 @@ from enhanced_extraction import (
     TypographyInfo, BorderStyle,
 )
 from repeat_family_detector import detect_companion_families
+
+log = logging.getLogger(__name__)
 
 
 # =============================================================================
@@ -102,11 +106,41 @@ def _get_xfrm(el):
     return {'x': 0, 'y': 0, 'cx': 0, 'cy': 0}
 
 
+def _resolve_scheme_color(scheme_el):
+    """Resolve a schemeClr element to hex RGB using the current theme.
+
+    Falls back to standard Office defaults if theme is not available.
+    """
+    val = scheme_el.get('val', '')
+    _SCHEME_DEFAULTS = {
+        'accent1': '4472C4', 'accent2': 'ED7D31', 'accent3': 'A5A5A5',
+        'accent4': 'FFC000', 'accent5': '5B9BD5', 'accent6': '70AD47',
+        'dk1': '000000', 'dk2': '44546A', 'lt1': 'FFFFFF', 'lt2': 'E7E6E6',
+        'bg1': 'FFFFFF', 'bg2': 'E7E6E6', 'tx1': '000000', 'tx2': '44546A',
+        'hlink': '0563C1', 'folHlink': '954F72',
+    }
+    # Try enhanced_extraction's theme color resolver first
+    try:
+        from enhanced_extraction import get_theme_color
+        resolved = get_theme_color(val)
+        if resolved:
+            return resolved
+    except Exception:
+        pass
+    return _SCHEME_DEFAULTS.get(val, '')
+
+
 def _get_fill_info(el):
-    """Extract fill type and colors from shape."""
+    """Extract fill type and colors from shape.
+
+    C6 Fix: Handles both srgbClr (direct RGB) and schemeClr (theme colors).
+    """
     sp_pr = el.find('{%s}spPr' % NS['p'])
     if sp_pr is None:
         sp_pr = el.find('{%s}grpSpPr' % NS['p'])
+    if sp_pr is None:
+        # Also check a: namespace (for elements inside groups)
+        sp_pr = el.find('{%s}spPr' % NS['a'])
     if sp_pr is None:
         return 'none', []
 
@@ -115,6 +149,11 @@ def _get_fill_info(el):
         srgb = solid.find('{%s}srgbClr' % NS['a'])
         if srgb is not None:
             return 'solid', [srgb.get('val', '000000')]
+        scheme = solid.find('{%s}schemeClr' % NS['a'])
+        if scheme is not None:
+            resolved = _resolve_scheme_color(scheme)
+            if resolved:
+                return 'solid', [resolved]
         return 'solid', []
 
     grad = sp_pr.find('{%s}gradFill' % NS['a'])
@@ -124,13 +163,22 @@ def _get_fill_info(el):
             srgb = gs.find('{%s}srgbClr' % NS['a'])
             if srgb is not None:
                 colors.append(srgb.get('val', '000000'))
+            else:
+                scheme = gs.find('{%s}schemeClr' % NS['a'])
+                if scheme is not None:
+                    resolved = _resolve_scheme_color(scheme)
+                    if resolved:
+                        colors.append(resolved)
         return 'gradient', colors
 
     return 'none', []
 
 
 def _get_text_info(el):
-    """Extract text content from shape."""
+    """Extract text content from shape.
+
+    C6 Fix: Resolves both srgbClr and schemeClr for font colors.
+    """
     texts = []
     for t in el.findall('.//{%s}t' % NS['a']):
         if t.text:
@@ -147,9 +195,15 @@ def _get_text_info(el):
         sz = rpr.get('sz')
         if sz:
             font_size = int(sz) // 100  # hundredths of point -> pt
-        solid = rpr.find('{%s}solidFill/{%s}srgbClr' % (NS['a'], NS['a']))
-        if solid is not None:
-            font_color = solid.get('val', '')
+        solid_fill = rpr.find('{%s}solidFill' % NS['a'])
+        if solid_fill is not None:
+            srgb = solid_fill.find('{%s}srgbClr' % NS['a'])
+            if srgb is not None:
+                font_color = srgb.get('val', '')
+            else:
+                scheme = solid_fill.find('{%s}schemeClr' % NS['a'])
+                if scheme is not None:
+                    font_color = _resolve_scheme_color(scheme)
         break  # Use first run
 
     return text, font_name, font_size, font_color
@@ -404,6 +458,177 @@ def _detect_shape_type(el):
     if el.find('.//{%s}txBody' % NS['a']) is not None:
         return 'text_box'
     return 'auto_shape'
+
+
+def _extract_connector_topology(el):
+    """Phase 2A: Extract connector topology from a cxnSp element.
+
+    Reads stCxn/endCxn attributes to determine which shapes the connector
+    links and at which connection site index.
+
+    Returns:
+        dict with keys: start_id, end_id, start_site, end_site, connector_type
+        or empty dict if not a connector.
+    """
+    tag = el.tag.split('}')[-1] if '}' in el.tag else el.tag
+    if tag != 'cxnSp':
+        return {}
+
+    A = NS['a']
+    P = NS['p']
+    result = {}
+
+    # Read connection references from nvCxnSpPr/cNvCxnSpPr
+    nv = el.find('{%s}nvCxnSpPr/{%s}cNvCxnSpPr' % (P, P))
+    if nv is not None:
+        st_cxn = nv.find('{%s}stCxn' % A)
+        if st_cxn is not None:
+            result['start_id'] = st_cxn.get('id', '')
+            result['start_site'] = int(st_cxn.get('idx', 0))
+        end_cxn = nv.find('{%s}endCxn' % A)
+        if end_cxn is not None:
+            result['end_id'] = end_cxn.get('id', '')
+            result['end_site'] = int(end_cxn.get('idx', 0))
+
+    # Read connector preset type
+    sp_pr = el.find('{%s}spPr' % P)
+    if sp_pr is not None:
+        prst_geom = sp_pr.find('{%s}prstGeom' % A)
+        if prst_geom is not None:
+            result['connector_type'] = prst_geom.get('prst', '')
+
+    return result
+
+
+def _extract_text_scaling_rules(el, xf):
+    """Phase 3A: Extract text scaling rules from a shape element.
+
+    Computes font_to_area_ratio, source_font_size, and autofit_type.
+
+    Args:
+        el: The XML element (sp, grpSp, etc.)
+        xf: Dict with cx, cy keys (shape dimensions in EMU).
+
+    Returns:
+        (font_to_area_ratio, source_font_size, autofit_type) tuple.
+        Values are None when no text is present.
+    """
+    A = NS['a']
+    P = NS['p']
+
+    # Find all text runs and extract max font size
+    max_font_size = 0
+    for rpr in el.iter('{%s}rPr' % A):
+        sz = rpr.get('sz')
+        if sz:
+            try:
+                max_font_size = max(max_font_size, int(sz))
+            except (ValueError, TypeError):
+                pass
+
+    if max_font_size == 0:
+        return None, None, None
+
+    # Compute area and ratio
+    area = xf.get('cx', 0) * xf.get('cy', 0)
+    if area <= 0:
+        return None, max_font_size, None
+
+    import math as _math
+    font_to_area_ratio = max_font_size / _math.sqrt(area)
+
+    # Detect autofit type
+    autofit_type = "none"
+    for body_pr in el.iter('{%s}bodyPr' % A):
+        if body_pr.find('{%s}spAutoFit' % A) is not None:
+            autofit_type = "spAutoFit"
+        elif body_pr.find('{%s}normAutofit' % A) is not None:
+            autofit_type = "normAutofit"
+        break
+
+    return font_to_area_ratio, max_font_size, autofit_type
+
+
+def _extract_graphicframe_info(el):
+    """Phase 4A: Classify graphicFrame element by subtype.
+
+    Returns:
+        dict with keys: graphicframe_type, smartart_node_count
+        or empty dict if not a graphicFrame.
+    """
+    tag = el.tag.split('}')[-1] if '}' in el.tag else el.tag
+    if tag != 'graphicFrame':
+        return {}
+
+    A = NS['a']
+    P = NS['p']
+    result = {'graphicframe_type': 'other', 'smartart_node_count': 0}
+
+    # Check graphic child for URI-based classification
+    graphic = el.find('{%s}graphic' % A)
+    if graphic is not None:
+        graphic_data = graphic.find('{%s}graphicData' % A)
+        if graphic_data is not None:
+            uri = graphic_data.get('uri', '')
+            if 'diagram' in uri:
+                result['graphicframe_type'] = 'smartart'
+            elif 'chart' in uri:
+                result['graphicframe_type'] = 'chart'
+            elif 'table' in uri:
+                result['graphicframe_type'] = 'table'
+
+    # Check for a:tbl (table without URI hint)
+    if result['graphicframe_type'] == 'other':
+        if el.find('.//{%s}tbl' % A) is not None:
+            result['graphicframe_type'] = 'table'
+
+    return result
+
+
+def _extract_animations(slide_el):
+    """Phase 11A: Extract animation and transition data from a slide element.
+
+    Parses p:timing tree and p:transition, returning a serializable dict.
+
+    Args:
+        slide_el: The slide XML element (p:sld)
+
+    Returns:
+        dict with 'timing_xml' (raw XML string of p:timing),
+        'transition_xml' (raw XML string of p:transition),
+        'animation_targets' (list of {spid, effect_type} dicts),
+        or empty dict if no animations/transitions found.
+    """
+    P = NS['p']
+    result = {}
+
+    # Extract p:timing (animation tree)
+    timing = slide_el.find('{%s}timing' % P)
+    if timing is not None:
+        try:
+            timing_xml = etree.tostring(timing, encoding='unicode')
+            result['timing_xml'] = timing_xml
+
+            # Parse animation targets for remapping
+            targets = []
+            for sp_tgt in timing.iter('{%s}spTgt' % P):
+                spid = sp_tgt.get('spid', '')
+                if spid:
+                    # Try to determine animation type from parent context
+                    targets.append({'spid': spid})
+            result['animation_targets'] = targets
+        except Exception:
+            pass
+
+    # Extract p:transition
+    transition = slide_el.find('{%s}transition' % P)
+    if transition is not None:
+        try:
+            result['transition_xml'] = etree.tostring(transition, encoding='unicode')
+        except Exception:
+            pass
+
+    return result
 
 
 def _extract_enhanced(el, prs=None):
@@ -868,6 +1093,306 @@ def _classify_treatment(enhanced_meta, el):
     return 'unknown'
 
 
+# =============================================================================
+# Phase 17: Scope, Attachment, Confidence, Normalized Names
+# =============================================================================
+
+def _compute_element_scope(elem_xf, stage_positions, slide_w=12192000, slide_h=6858000):
+    """Returns ("slide"|"local"|"global", proximity_score).
+
+    Phase 17 Phase 2B: Determine spatial scope of an element relative to
+    the infographic hull.
+    """
+    if not stage_positions:
+        return "global", 0.0
+
+    # Infographic hull = AABB of all stage positions + 20% margin
+    hull_x_min = min(s['x'] for s in stage_positions)
+    hull_y_min = min(s['y'] for s in stage_positions)
+    hull_x_max = max(s['x'] + s['cx'] for s in stage_positions)
+    hull_y_max = max(s['y'] + s['cy'] for s in stage_positions)
+
+    hull_w = hull_x_max - hull_x_min
+    hull_h = hull_y_max - hull_y_min
+    margin_x = hull_w * 0.20
+    margin_y = hull_h * 0.20
+
+    hull_x_min -= margin_x
+    hull_y_min -= margin_y
+    hull_x_max += margin_x
+    hull_y_max += margin_y
+
+    # Element center
+    cx = elem_xf['x'] + elem_xf['cx'] / 2
+    cy = elem_xf['y'] + elem_xf['cy'] / 2
+
+    # Slide regions: top 15% or bottom 10%
+    if cy < slide_h * 0.15 or cy > slide_h * 0.90:
+        return "slide", 1.0
+
+    # Inside hull → local
+    if hull_x_min <= cx <= hull_x_max and hull_y_min <= cy <= hull_y_max:
+        # Proximity score: distance from hull center, normalized
+        hull_cx = (hull_x_min + hull_x_max) / 2
+        hull_cy = (hull_y_min + hull_y_max) / 2
+        dist = ((cx - hull_cx) ** 2 + (cy - hull_cy) ** 2) ** 0.5
+        max_dist = ((hull_w / 2 + margin_x) ** 2 + (hull_h / 2 + margin_y) ** 2) ** 0.5
+        score = 1.0 - (dist / max_dist if max_dist else 0)
+        return "local", score
+
+    return "global", 0.0
+
+
+def _compute_membership_score(elem_xf, stage_positions, stage_elements, desc,
+                               all_elements=None, elem_category=None):
+    """Phase 20: Compute infographic membership score (0.0-1.0).
+
+    5 components:
+    1. Group affinity — shares parent group with known units
+    2. Proximity to hull — distance to nearest unit or infographic hull
+    3. Alignment with family — on progression axis band
+    4. Repeatability — feature vector similarity to siblings
+    5. Style coherence — (simplified: non-decorative category bonus)
+    """
+    if not stage_positions:
+        return 0.0
+
+    # -- Component 1: Group affinity (simplified: stage_unit/companion = 1.0) --
+    group_affinity = 0.0
+    if elem_category in ('content', 'visual'):
+        group_affinity = 0.7
+    elif elem_category == 'structural':
+        group_affinity = 0.4
+
+    # -- Component 2: Proximity to hull --
+    hull_x_min = min(s['x'] for s in stage_positions)
+    hull_y_min = min(s['y'] for s in stage_positions)
+    hull_x_max = max(s['x'] + s['cx'] for s in stage_positions)
+    hull_y_max = max(s['y'] + s['cy'] for s in stage_positions)
+    hull_w = hull_x_max - hull_x_min
+    hull_h = hull_y_max - hull_y_min
+
+    cx = elem_xf['x'] + elem_xf['cx'] / 2
+    cy = elem_xf['y'] + elem_xf['cy'] / 2
+
+    # Clamp to hull edges to compute distance
+    nearest_x = max(hull_x_min, min(cx, hull_x_max))
+    nearest_y = max(hull_y_min, min(cy, hull_y_max))
+    dist_to_hull = ((cx - nearest_x) ** 2 + (cy - nearest_y) ** 2) ** 0.5
+    scale_factor = max(hull_w, hull_h, 1) * 0.5
+    proximity = 1.0 / (1.0 + dist_to_hull / scale_factor)
+
+    # -- Component 3: Alignment with family --
+    alignment = 0.0
+    axis = getattr(desc, 'axis', 'horizontal')
+    if axis == 'horizontal':
+        # Check if Y falls within the vertical band of stages
+        if hull_y_min <= cy <= hull_y_max:
+            alignment = 1.0
+        elif dist_to_hull < hull_h * 0.3:
+            alignment = 0.5
+    elif axis == 'vertical':
+        if hull_x_min <= cx <= hull_x_max:
+            alignment = 1.0
+        elif dist_to_hull < hull_w * 0.3:
+            alignment = 0.5
+    else:
+        # Radial/grid: check if within hull + margin
+        margin = max(hull_w, hull_h) * 0.2
+        if (hull_x_min - margin <= cx <= hull_x_max + margin and
+                hull_y_min - margin <= cy <= hull_y_max + margin):
+            alignment = 0.8
+
+    # -- Component 4: Repeatability --
+    repeatability = 0.0
+    if all_elements and len(all_elements) > 1:
+        elem_area = elem_xf['cx'] * elem_xf['cy']
+        similar = 0
+        for other in all_elements:
+            if other is elem_xf:
+                continue
+            other_area = other.get('cx', 0) * other.get('cy', 0)
+            if other_area > 0 and elem_area > 0:
+                ratio = min(elem_area, other_area) / max(elem_area, other_area)
+                if ratio > 0.7:  # within 30% size
+                    similar += 1
+        if similar > 0:
+            repeatability = min(1.0, similar / max(len(all_elements) - 1, 1))
+
+    # -- Component 5: Style coherence (simplified) --
+    style_coherence = 0.5  # default neutral
+    if elem_category == 'decorative':
+        style_coherence = 0.2
+    elif elem_category in ('content', 'visual'):
+        style_coherence = 0.7
+
+    # Combine with weights [0.15, 0.25, 0.25, 0.20, 0.15]
+    score = (0.15 * group_affinity + 0.25 * proximity + 0.25 * alignment
+             + 0.20 * repeatability + 0.15 * style_coherence)
+    return round(min(1.0, max(0.0, score)), 4)
+
+
+def _compute_attachment_target(elem_xf, stage_elements, desc):
+    """Returns (stage_element_id, confidence) or (None, 0.0).
+
+    Phase 22: Family-aware attachment — layout-specific distance metrics.
+    Linear: axis-projected distance (progression-axis band + cross proximity)
+    Radial: angular distance from visual_center + radial distance
+    Grid: nearest row/col assignment
+    Hierarchy: level match + parent span containment
+    """
+    if not stage_elements:
+        return None, 0.0
+
+    import math
+
+    elem_cx = elem_xf['x'] + elem_xf['cx'] / 2
+    elem_cy = elem_xf['y'] + elem_xf['cy'] / 2
+
+    best_id = None
+    best_dist = float('inf')
+
+    axis = getattr(desc, 'axis', 'vertical')
+
+    if axis == "radial":
+        # Phase 22: Angular + radial distance from visual center
+        cg = getattr(desc, 'canonical_geometry', None) or {}
+        vc_x = cg.get('visual_center_x', 0)
+        vc_y = cg.get('visual_center_y', 0)
+        if not vc_x and not vc_y:
+            # Fallback: centroid of all stages
+            vc_x = sum(se.x + se.width / 2 for se in stage_elements) / len(stage_elements)
+            vc_y = sum(se.y + se.height / 2 for se in stage_elements) / len(stage_elements)
+
+        elem_angle = math.atan2(elem_cy - vc_y, elem_cx - vc_x)
+        elem_r = math.sqrt((elem_cx - vc_x) ** 2 + (elem_cy - vc_y) ** 2)
+
+        for se in stage_elements:
+            s_cx = se.x + se.width / 2
+            s_cy = se.y + se.height / 2
+            s_angle = math.atan2(s_cy - vc_y, s_cx - vc_x)
+            s_r = math.sqrt((s_cx - vc_x) ** 2 + (s_cy - vc_y) ** 2)
+
+            # Angular distance (wrapped to [-pi, pi])
+            angle_diff = abs(elem_angle - s_angle)
+            if angle_diff > math.pi:
+                angle_diff = 2 * math.pi - angle_diff
+            # Normalize angular distance to [0, 1] (pi = max)
+            angular_dist = angle_diff / math.pi
+            # Radial distance normalized by mean radius
+            mean_r = max(s_r, 1)
+            radial_dist = abs(elem_r - s_r) / mean_r
+
+            # Combined: 0.7 * angular + 0.3 * radial
+            dist = 0.7 * angular_dist + 0.3 * radial_dist
+            if dist < best_dist:
+                best_dist = dist
+                best_id = se.id
+
+    elif axis == "grid":
+        # Phase 22: Nearest row/col assignment
+        # Build row/col centers from stage positions
+        row_ys = sorted(set(se.y + se.height / 2 for se in stage_elements))
+        col_xs = sorted(set(se.x + se.width / 2 for se in stage_elements))
+        # Cluster row/col centers with tolerance
+        row_centers = _bucket_values(row_ys, 300000)
+        col_centers = _bucket_values(col_xs, 300000)
+
+        # Find which row/col the element belongs to
+        elem_row = min(range(len(row_centers)), key=lambda i: abs(elem_cy - row_centers[i]))
+        elem_col = min(range(len(col_centers)), key=lambda i: abs(elem_cx - col_centers[i]))
+
+        for se in stage_elements:
+            s_cx = se.x + se.width / 2
+            s_cy = se.y + se.height / 2
+            s_row = min(range(len(row_centers)), key=lambda i: abs(s_cy - row_centers[i]))
+            s_col = min(range(len(col_centers)), key=lambda i: abs(s_cx - col_centers[i]))
+            # Manhattan distance in row/col space
+            dist = abs(elem_row - s_row) + abs(elem_col - s_col)
+            if dist < best_dist:
+                best_dist = dist
+                best_id = se.id
+
+    else:
+        # Linear (horizontal/vertical): axis-weighted distance
+        for se in stage_elements:
+            s_cx = se.x + se.width / 2
+            s_cy = se.y + se.height / 2
+
+            if axis == "vertical":
+                dist = ((elem_cy - s_cy) * 3) ** 2 + (elem_cx - s_cx) ** 2
+            else:  # horizontal
+                dist = ((elem_cx - s_cx) * 3) ** 2 + (elem_cy - s_cy) ** 2
+
+            if dist < best_dist:
+                best_dist = dist
+                best_id = se.id
+
+    # Confidence: inverse of distance, normalized to [0, 1]
+    half_diag = ((12192000 / 2) ** 2 + (6858000 / 2) ** 2) ** 0.5
+    if axis == "radial":
+        # best_dist is already 0-1 range
+        confidence = max(0.0, 1.0 - best_dist)
+    elif axis == "grid":
+        confidence = max(0.0, 1.0 - best_dist * 0.3)
+    else:
+        confidence = max(0.0, 1.0 - (best_dist ** 0.5) / half_diag)
+    return best_id, confidence
+
+
+def _bucket_values(values, tolerance):
+    """Cluster sorted values within tolerance, return cluster centers."""
+    if not values:
+        return []
+    clusters = [[values[0]]]
+    for v in values[1:]:
+        if abs(v - clusters[-1][-1]) < tolerance:
+            clusters[-1].append(v)
+        else:
+            clusters.append([v])
+    return [sum(c) / len(c) for c in clusters]
+
+
+def _ensure_semantic_pattern(pattern, elem_category, zone_type, shape_type):
+    """Phase 17 Phase 2D: Ensure semantic_pattern is never empty."""
+    if pattern:
+        return pattern
+    parts = [elem_category or "unknown", zone_type or "element", shape_type or "shape"]
+    return "_".join(p for p in parts if p)
+
+
+def _derive_normalized_name(elem, desc=None):
+    """Derive normalized name from canonical fields.
+
+    Phase 22 format: [family].[subtype].[role].[scope].[stage].[index].[variant]
+
+    Examples:
+      primary.chevron.stage_unit.local.3.body.0
+      companion_1.chevron.stage_companion.local.2.callout.0
+      fixed.chevron.fixed.slide.none.title.0
+    """
+    if elem.companion_family_id is not None:
+        family = f"companion_{elem.companion_family_id}"
+    elif elem.element_role in ('stage_unit', 'stage_internal'):
+        family = "primary"
+    else:
+        family = "fixed"
+    # subtype from descriptor fine_type
+    subtype = ""
+    if desc:
+        ft = getattr(desc, 'fine_type', None) or getattr(desc, 'template_type', None)
+        if ft:
+            subtype = str(ft)
+    if not subtype:
+        subtype = "generic"
+    role = elem.element_role or "unknown"
+    scope = elem.scope or "local"
+    stage = str(elem.stage_index) if elem.stage_index is not None else "none"
+    index = elem.zone_type or "element"
+    variant = str(getattr(elem, 'variant_index', 0) or 0)
+    return ".".join([family, subtype, role, scope, stage, index, variant])
+
+
 def _make_semantic_pattern(parsed_name):
     """Convert parsed name to semantic pattern like 'Stage {N} Shape'."""
     if parsed_name.get('is_repeating') and parsed_name.get('item_keyword'):
@@ -1117,15 +1642,17 @@ def _spatial_classify_element(elem_x, elem_y, elem_w, elem_h,
 # =============================================================================
 
 # Map slide_analyzer Role → (element_category, zone_type)
+# Phase 21: A-H taxonomy mapping
 _ROLE_TO_CATEGORY = {
-    Role.INFOGRAPHIC_CORE: ('structural', 'infographic'),
-    Role.CALLOUT_CARD:     ('contextual', 'callout'),
-    Role.CONNECTOR:        ('contextual', 'connector'),
-    Role.ICON_GROUP:       ('contextual', 'icon'),
-    Role.NUMBER_MARKER:    ('contextual', 'number'),
-    Role.SLIDE_TITLE:      ('content', 'title'),
-    Role.STAGE_LABEL:      ('content', 'label'),
-    Role.FIXED:            ('decorative', ''),
+    Role.UNIT:        ('structural', 'infographic'),  # B
+    Role.CALLOUT:     ('contextual', 'callout'),       # C
+    Role.CONNECTOR:   ('contextual', 'connector'),     # F
+    Role.ICON:        ('contextual', 'icon'),           # D
+    Role.IMAGE:       ('visual', 'image'),              # E
+    Role.TITLE:       ('content', 'title'),             # A
+    Role.SUBTITLE:    ('content', 'subtitle'),          # A
+    Role.STRUCTURAL:  ('structural', 'frame'),          # G
+    Role.DECORATOR:   ('decorative', ''),               # H
 }
 
 
@@ -1214,7 +1741,7 @@ def _spatial_auto_classify(sp_tree, parent_grp, desc, stage_positions,
         if el is parent_grp:
             continue
         tag = el.tag.split('}')[-1] if '}' in el.tag else el.tag
-        if tag not in ('sp', 'grpSp', 'cxnSp', 'pic'):
+        if tag not in ('sp', 'grpSp', 'cxnSp', 'pic', 'graphicFrame'):
             continue
         xf = _get_xfrm(el)
         top_elements.append((el, xf))
@@ -1382,7 +1909,7 @@ def _infer_content_roles_batch(sp_tree, parent_grp, desc, stage_positions,
         if el is parent_grp:
             continue
         tag = el.tag.split('}')[-1] if '}' in el.tag else el.tag
-        if tag not in ('sp', 'grpSp', 'cxnSp', 'pic'):
+        if tag not in ('sp', 'grpSp', 'cxnSp', 'pic', 'graphicFrame'):
             continue
 
         name = _get_shape_name(el)
@@ -1450,7 +1977,7 @@ def _infer_stage_child_roles(stage_el, spatial_stage_idx, desc, stage_positions,
 
     for child in stage_el:
         tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
-        if tag not in ('sp', 'grpSp', 'cxnSp', 'pic'):
+        if tag not in ('sp', 'grpSp', 'cxnSp', 'pic', 'graphicFrame'):
             continue
         children.append(child)
 
@@ -1557,7 +2084,7 @@ def _store_grpsp_children(grp_el, grp_xf, grp_elem_id, template_id,
 
     for child in grp_el:
         ctag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
-        if ctag not in ('sp', 'grpSp', 'cxnSp', 'pic'):
+        if ctag not in ('sp', 'grpSp', 'cxnSp', 'pic', 'graphicFrame'):
             continue
 
         child_name = _get_shape_name(child)
@@ -1584,15 +2111,19 @@ def _store_grpsp_children(grp_el, grp_xf, grp_elem_id, template_id,
         if not child_zone and sa_child.get('zone_type'):
             child_zone = sa_child['zone_type']
 
-        # Final fallback: infer from name and shape type
+        # Final fallback: infer from name and shape type (Phase 17: log when name fires)
         if child_category == 'other':
             name_lower = child_name.lower()
+            _name_inferred = False
             if 'decorat' in name_lower or 'background' in name_lower:
                 child_category = 'decorative'
+                _name_inferred = True
             elif 'icon' in name_lower or 'image' in name_lower:
                 child_category = 'visual'
+                _name_inferred = True
             elif 'connector' in name_lower:
                 child_category = 'structural'
+                _name_inferred = True
             elif child_text:
                 child_category = 'content'
             elif child_type in ('picture',):
@@ -1601,6 +2132,8 @@ def _store_grpsp_children(grp_el, grp_xf, grp_elem_id, template_id,
                 child_category = 'structural'
             else:
                 child_category = 'decorative'
+            if _name_inferred:
+                log.debug("NAME_CATEGORY grpsp_child: '%s' -> %s", child_name, child_category)
 
         # Compute offset relative to the parent group
         parent_offset = _compute_parent_offset(child_xf, grp_xf)
@@ -1611,7 +2144,7 @@ def _store_grpsp_children(grp_el, grp_xf, grp_elem_id, template_id,
         if ctag == 'grpSp':
             sub_children = [c for c in child
                             if (c.tag.split('}')[-1] if '}' in c.tag else c.tag)
-                            in ('sp', 'grpSp', 'cxnSp', 'pic')]
+                            in ('sp', 'grpSp', 'cxnSp', 'pic', 'graphicFrame')]
             try:
                 pd = json.loads(child_path_data) if child_path_data else {}
             except (json.JSONDecodeError, TypeError):
@@ -1627,7 +2160,8 @@ def _store_grpsp_children(grp_el, grp_xf, grp_elem_id, template_id,
             id=str(uuid.uuid4()),
             template_id=template_id,
             semantic_name=child_name,
-            semantic_pattern=_make_semantic_pattern(child_parsed),
+            semantic_pattern=_ensure_semantic_pattern(
+                _make_semantic_pattern(child_parsed), child_category, child_zone, child_type),
             element_category=child_category,
             zone_type=child_zone,
             is_repeatable=stage_index is not None,
@@ -1669,6 +2203,9 @@ def _store_grpsp_children(grp_el, grp_xf, grp_elem_id, template_id,
             parent_id=grp_elem_id,
             z_order=z_order,
             element_role='stage_internal',
+            scope='local',
+            source_name=child_name,
+            membership_score=1.0,  # Stage internals inherit stage membership
         )
         db.save_element(child_elem)
         element_count += 1
@@ -2045,9 +2582,264 @@ def _detect_and_store_companion_families(template_id, desc, parent_grp,
             print(f"  Phase 14d: Stored {len(protected_regions)} protected regions in genome")
 
 
+def _compute_and_store_design_language(template_id, desc, stage_groups,
+                                        stage_positions, db, verbose=False):
+    """DLM: Compute design language model and persist to DB + canonical_geometry.
+
+    Runs after all elements are stored and companion families detected.
+    Populates:
+      1. canonical_geometry["design_language"] — size classes, scale contract
+      2. shape_elements DLM columns — size_class_id, geometry_identity, etc.
+      3. element_relationships — size_class_peer, interleave, spacing rules
+    """
+    from type_geometry import (
+        compute_design_language, _extract_anchor_points,
+    )
+    from db_schema_v2 import ElementRelationship
+
+    # Gather units and elements for DLM
+    units = desc.units if hasattr(desc, 'units') else []
+    unit_elements = list(stage_groups) if stage_groups else []
+    axis = getattr(desc, 'axis', 'vertical') or 'vertical'
+
+    if not units or not unit_elements:
+        if verbose:
+            print("  DLM: No units/elements, skipping design language")
+        return
+
+    # Get visual center and stage angles for radial
+    cg = getattr(desc, 'canonical_geometry', None) or {}
+    center = cg.get('visual_center')
+    stage_angles = None
+    if axis == 'radial' and center:
+        import math as _math
+        vc_x = center.get('x', 0)
+        vc_y = center.get('y', 0)
+        stage_angles = []
+        for u in units:
+            cx = u.x + u.cx // 2
+            cy = u.y + u.cy // 2
+            angle = _math.degrees(_math.atan2(cy - vc_y, cx - vc_x)) % 360
+            stage_angles.append(round(angle, 2))
+
+    # Compute full design language
+    dl = compute_design_language(
+        units, unit_elements, axis,
+        center=center, stage_angles=stage_angles)
+
+    # Remove transient data before serialization
+    raw_size_classes = dl.pop("_raw_size_classes", [])
+
+    # Store in canonical_geometry
+    if not hasattr(desc, 'canonical_geometry') or desc.canonical_geometry is None:
+        desc.canonical_geometry = {}
+    desc.canonical_geometry["design_language"] = dl
+
+    # Re-serialize and update the template's layout_descriptor_json
+    updated_desc_json = json.dumps(desc.to_dict(), indent=2)
+    db.update_template_descriptor(template_id, updated_desc_json)
+
+    # Update DLM columns on stage elements in DB
+    all_elements = db.get_elements(template_id)
+    stage_elements = [e for e in all_elements if e.element_role == 'stage_unit']
+
+    for sc in raw_size_classes:
+        for idx in sc["indices"]:
+            if idx < len(stage_elements):
+                elem = stage_elements[idx]
+                db.update_element_field(elem.id, 'size_class_id', sc["class_id"])
+                db.update_element_field(elem.id, 'size_class_label', sc["label"])
+                db.update_element_field(elem.id, 'geometry_identity', sc["geometry_identity"])
+                db.update_element_field(elem.id, 'geometry_hash', sc["geometry_hash"])
+                db.update_element_field(elem.id, 'area_ratio', sc["area_ratio"])
+
+    # Compute and store anchor points for each stage element
+    for idx, el in enumerate(unit_elements):
+        if idx < len(stage_elements):
+            anchors = _extract_anchor_points(el)
+            db.update_element_field(
+                stage_elements[idx].id, 'anchor_points_json',
+                json.dumps(anchors))
+
+    # --- Populate element_relationships ---
+    db.clear_relationships(template_id)
+    rels = []
+
+    # 1. size_class_peer: link accent elements to nearest body element
+    if len(raw_size_classes) >= 2:
+        primary = raw_size_classes[0]
+        for sc in raw_size_classes[1:]:
+            for accent_idx in sc["indices"]:
+                if accent_idx >= len(units):
+                    continue
+                accent_u = units[accent_idx]
+                accent_cx = accent_u.x + accent_u.cx // 2
+                accent_cy = accent_u.y + accent_u.cy // 2
+                # Find nearest primary element
+                best_body_idx = None
+                best_dist = float('inf')
+                for body_idx in primary["indices"]:
+                    if body_idx >= len(units):
+                        continue
+                    body_u = units[body_idx]
+                    body_cx = body_u.x + body_u.cx // 2
+                    body_cy = body_u.y + body_u.cy // 2
+                    d = ((accent_cx - body_cx) ** 2 + (accent_cy - body_cy) ** 2) ** 0.5
+                    if d < best_dist:
+                        best_dist = d
+                        best_body_idx = body_idx
+
+                if best_body_idx is not None and accent_idx < len(stage_elements) and best_body_idx < len(stage_elements):
+                    meta = {"distance": round(best_dist, 0)}
+                    if axis == 'radial' and stage_angles:
+                        meta["angular_offset"] = round(
+                            abs(stage_angles[accent_idx] - stage_angles[best_body_idx]) % 360, 2)
+                    elif axis in ('vertical', 'horizontal'):
+                        if axis == 'vertical':
+                            meta["axis_offset"] = accent_u.x - units[best_body_idx].x
+                        else:
+                            meta["axis_offset"] = accent_u.y - units[best_body_idx].y
+                    rels.append(ElementRelationship(
+                        id=str(uuid.uuid4()),
+                        template_id=template_id,
+                        source_element_id=stage_elements[accent_idx].id,
+                        target_element_id=stage_elements[best_body_idx].id,
+                        relationship_type="size_class_peer",
+                        metadata=meta,
+                    ))
+
+    # 2. interleave_pattern: template-level relationship
+    interleave = dl.get("interleave_pattern", "none")
+    if interleave != "none" and stage_elements:
+        rels.append(ElementRelationship(
+            id=str(uuid.uuid4()),
+            template_id=template_id,
+            source_element_id=stage_elements[0].id,
+            target_element_id=stage_elements[0].id,
+            relationship_type="interleave_pattern",
+            metadata={"pattern": interleave},
+        ))
+
+    # 3. size_invariant: area ratios between classes
+    sc_data = dl.get("scale_contract", {}).get("invariants", {})
+    area_ratios = sc_data.get("class_area_ratios", {})
+    for key, ratio in area_ratios.items():
+        parts = key.split(":")
+        if len(parts) == 2 and stage_elements:
+            rels.append(ElementRelationship(
+                id=str(uuid.uuid4()),
+                template_id=template_id,
+                source_element_id=stage_elements[0].id,
+                target_element_id=stage_elements[0].id,
+                relationship_type="size_invariant",
+                metadata={"class_pair": key, "area_ratio": ratio},
+            ))
+
+    # 4. spacing_rule: inter-stage gaps (linear/taper only)
+    if axis in ('vertical', 'horizontal') and len(units) >= 2:
+        for i in range(len(units) - 1):
+            if i + 1 >= len(stage_elements):
+                break
+            if axis == 'vertical':
+                gap = units[i + 1].y - (units[i].y + units[i].cy)
+            else:
+                gap = units[i + 1].x - (units[i].x + units[i].cx)
+            rels.append(ElementRelationship(
+                id=str(uuid.uuid4()),
+                template_id=template_id,
+                source_element_id=stage_elements[i].id,
+                target_element_id=stage_elements[i + 1].id,
+                relationship_type="spacing_rule",
+                metadata={"gap_emu": round(gap, 0), "axis": axis},
+            ))
+
+    # 5. anchor_attachment: companions to stages
+    companion_elements = [e for e in all_elements
+                          if e.element_role in ('stage_companion', 'external_companion')]
+    for comp in companion_elements:
+        if comp.attachment_target_id:
+            comp_cx = comp.x + comp.width // 2
+            comp_cy = comp.y + comp.height // 2
+            target = next((e for e in stage_elements if e.id == comp.attachment_target_id), None)
+            if target:
+                # Compute offset ratio
+                t_cx = target.x + target.width // 2
+                t_cy = target.y + target.height // 2
+                dx_ratio = (comp_cx - t_cx) / target.width if target.width > 0 else 0
+                dy_ratio = (comp_cy - t_cy) / target.height if target.height > 0 else 0
+                rels.append(ElementRelationship(
+                    id=str(uuid.uuid4()),
+                    template_id=template_id,
+                    source_element_id=comp.id,
+                    target_element_id=target.id,
+                    relationship_type="anchor_attachment",
+                    metadata={
+                        "offset_ratio": [round(dx_ratio, 4), round(dy_ratio, 4)],
+                    },
+                ))
+
+    # Batch save all relationships
+    if rels:
+        db.save_relationships_batch(rels)
+
+    if verbose:
+        print(f"  DLM: {len(raw_size_classes)} size classes, "
+              f"interleave={interleave}, {len(rels)} relationships stored")
+
+    # ML feature collection (opt-in via environment variable)
+    import os
+    if os.environ.get("INFOGRAPHAI_COLLECT_FEATURES") == "1":
+        _collect_ml_features(template_id, desc, dl, units, db, verbose=verbose)
+
+
+def _collect_ml_features(template_id, desc, design_language, units, db,
+                          verbose=False):
+    """Collect ML training features and append to CSV.
+
+    Only runs when INFOGRAPHAI_COLLECT_FEATURES=1.
+    """
+    from type_geometry import extract_dl_features
+    import csv
+    import os
+
+    dl_features = extract_dl_features(design_language, units)
+
+    # Get template metadata
+    template = db.get_template(template_id)
+    if not template:
+        return
+
+    # Build row
+    row = {
+        "template_name": template.name,
+        "template_type": template.template_type,
+        "axis": getattr(desc, 'axis', ''),
+        "fine_type": getattr(desc, 'fine_type', ''),
+        "stage_count": template.stage_count,
+    }
+    row.update(dl_features)
+
+    # Append to CSV
+    output_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)),
+                              "data", "training")
+    os.makedirs(output_dir, exist_ok=True)
+    csv_path = os.path.join(output_dir, "feature_vectors.csv")
+
+    file_exists = os.path.exists(csv_path)
+    with open(csv_path, 'a', newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=sorted(row.keys()))
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(row)
+
+    if verbose:
+        print(f"  DLM-ML: Logged {len(dl_features)} features to {csv_path}")
+
+
 def learn_template(pptx_path: str, template_name: str = None,
                    template_type: str = 'funnel',
-                   verbose: bool = False) -> str:
+                   verbose: bool = False,
+                   slide_index: int = 0) -> str:
     """
     Learn a template from an annotated PPTX file.
 
@@ -2055,6 +2847,13 @@ def learn_template(pptx_path: str, template_name: str = None,
     2. Runs layout_descriptor.learn() to get the descriptor
     3. Parses all shape names
     4. Stores everything in the database
+
+    Args:
+        pptx_path: Path to source PPTX file.
+        template_name: Name for the template (default: stem of filename).
+        template_type: Type hint (may be overridden by detection).
+        verbose: Print debug info.
+        slide_index: Which slide to learn from (default: 0).
 
     Returns the template ID.
     """
@@ -2073,7 +2872,7 @@ def learn_template(pptx_path: str, template_name: str = None,
 
     # Open PPTX
     prs = Presentation(str(pptx_path))
-    slide = prs.slides[0]
+    slide = prs.slides[slide_index]
     sp_tree = slide._element.find('{%s}cSld/{%s}spTree' % (NS['p'], NS['p']))
 
     # Find parent group (the main infographic group)
@@ -2081,18 +2880,38 @@ def learn_template(pptx_path: str, template_name: str = None,
     #   Strategy 1: Real wrapper group with nested sub-groups
     #   Strategy 2: Virtual wrapper for top-level sibling stages
     #   Strategy 3: Cluster by structural similarity + size matching
-    parent_grp, is_virtual, original_elements = find_repeating_structure(sp_tree)
+    slide_w = prs.slide_width
+    slide_h = prs.slide_height
+    parent_grp, is_virtual, original_elements = find_repeating_structure(
+        sp_tree, slide_w=slide_w, slide_h=slide_h)
+
+    # Phase 1B: Detect identity passthrough (Strategy 5 fired)
+    identity_passthrough = False
     if parent_grp is None:
         raise ValueError("No repeating structure found in slide. "
                          "Could not identify stage groups.")
 
+    # Check if Strategy 5 was used: virtual wrapper with mixed element types
+    if is_virtual and original_elements:
+        tags = set()
+        for el in original_elements:
+            tag = el.tag.split('}')[-1] if '}' in el.tag else el.tag
+            tags.add(tag)
+        # Strategy 5 wraps everything including mixed types (sp + grpSp + cxnSp etc.)
+        if len(tags) > 2 or len(original_elements) < 2:
+            identity_passthrough = True
+
     parent_name = _get_shape_name(parent_grp)
     virt_tag = " (virtual wrapper)" if is_virtual else ""
-    print(f"  Found parent group: '{parent_name}'{virt_tag}")
+    ident_tag = " [IDENTITY PASSTHROUGH]" if identity_passthrough else ""
+    print(f"  Found parent group: '{parent_name}'{virt_tag}{ident_tag}")
 
     # Learn the layout descriptor
     desc = ld_learn(parent_grp, source_template=str(pptx_path),
-                    source_slide=0, verbose=verbose)
+                    source_slide=0, verbose=verbose,
+                    sp_tree=sp_tree if is_virtual else None,
+                    slide_w=slide_w, slide_h=slide_h,
+                    identity_passthrough=identity_passthrough)
     desc_json = json.dumps(desc.to_dict(), indent=2)
 
     if verbose:
@@ -2245,6 +3064,75 @@ def learn_template(pptx_path: str, template_name: str = None,
     if verbose:
         print(f"  Treatment classification: {dominant_treatment} (area weights: {treatment_area_weights})")
 
+    # Extract feature vector for genome matching
+    feature_vector_json = ""
+    try:
+        from feature_extractor import extract_slide_features
+        from element_classifier import get_stage_elements
+        stages_ec, all_elems_ec = get_stage_elements(sp_tree, prs.slide_width, prs.slide_height)
+        stage_els_raw = [s.element for s in stages_ec]
+        all_els_raw = [e.element for e in all_elems_ec]
+        fv = extract_slide_features(sp_tree, prs.slide_width, prs.slide_height,
+                                    stage_els_raw, all_els_raw)
+        feature_vector_json = json.dumps(fv)
+    except Exception:
+        pass
+
+    # Extract theme blob for scheme color fidelity
+    theme_blob = b""
+    try:
+        master_part = slide.slide_layout.slide_master.part
+        theme_part = master_part.part_related_by(
+            'http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme')
+        if theme_part:
+            theme_blob = theme_part.blob
+    except Exception:
+        pass
+
+    # Phase 1A: Compute element coverage
+    _unit_tag_cov = detect_unit_tag(parent_grp)
+    if _unit_tag_cov == 'grpSp':
+        _source_units_cov = parent_grp.findall('{%s}grpSp' % NS['p'])
+    else:
+        _source_units_cov = parent_grp.findall('{%s}sp' % NS['p'])
+    coverage = compute_element_coverage(sp_tree, parent_grp, _source_units_cov)
+    coverage_json = json.dumps(coverage)
+    if coverage['dropped'] > 0:
+        import logging as _logging
+        _logging.getLogger(__name__).warning(
+            f"Element coverage: {coverage['dropped']} elements dropped "
+            f"(total={coverage['total']}, processed={coverage['processed']}, "
+            f"fixed={coverage['fixed']})")
+    if verbose:
+        print(f"  Element coverage: total={coverage['total']}, "
+              f"processed={coverage['processed']}, fixed={coverage['fixed']}, "
+              f"dropped={coverage['dropped']}")
+
+    # Phase 11A: Extract animations and transitions from slide
+    _animations_json = ""
+    try:
+        _anim_data = _extract_animations(slide._element)
+        if _anim_data:
+            _animations_json = json.dumps(_anim_data)
+    except Exception:
+        pass
+
+    # Phase 9: Extract color progression from DLM for template-level storage
+    _cp_type = ""
+    _cp_params_json = ""
+    _cp_seq_json = ""
+    try:
+        _dl = desc.canonical_geometry.get("design_language", {}) if desc.canonical_geometry else {}
+        _cp = _dl.get("color_progression", {})
+        if _cp:
+            _cp_type = _cp.get("type", "")
+            _cp_params = _cp.get("params", {})
+            _cp_seq = _cp.get("color_sequence", [])
+            _cp_params_json = json.dumps(_cp_params) if _cp_params else ""
+            _cp_seq_json = json.dumps(_cp_seq) if _cp_seq else ""
+    except Exception:
+        pass
+
     # Create template record
     template = Template(
         id=template_id,
@@ -2268,6 +3156,13 @@ def learn_template(pptx_path: str, template_name: str = None,
         body_size=body_size,
         layout_descriptor_json=desc_json,
         parent_group_xml=parent_xml,
+        feature_vector=feature_vector_json,
+        theme_blob=theme_blob,
+        element_coverage=coverage_json,
+        color_progression_type=_cp_type,
+        color_progression_params=_cp_params_json,
+        color_sequence=_cp_seq_json,
+        animations_json=_animations_json,
     )
 
     # Save to DB
@@ -2283,22 +3178,25 @@ def learn_template(pptx_path: str, template_name: str = None,
     # stage loop + non-stage loop below). Skip them in the top-level loop
     # to avoid duplicates. For virtual wrappers, original_elements are the
     # actual sp_tree children that were wrapped.
-    parent_grp_child_ids = set()
-    parent_grp_child_ids.add(id(parent_grp))
+    # C13 Fix: Use `el is other_el` identity instead of id() which is unstable for lxml
+    _parent_grp_children = [parent_grp]
     for child in parent_grp:
         ctag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
-        if ctag in ('sp', 'grpSp', 'cxnSp', 'pic'):
-            parent_grp_child_ids.add(id(child))
+        if ctag in ('sp', 'grpSp', 'cxnSp', 'pic', 'graphicFrame'):
+            _parent_grp_children.append(child)
     # For virtual wrappers, the original sp_tree elements are tracked
     for orig_el in original_elements:
-        parent_grp_child_ids.add(id(orig_el))
+        _parent_grp_children.append(orig_el)
+
+    def _is_parent_child(el):
+        return any(el is pc for pc in _parent_grp_children)
 
     # First: store all top-level shapes in the slide (outside the parent group)
     for top_el in sp_tree:
         tag = top_el.tag.split('}')[-1] if '}' in top_el.tag else top_el.tag
-        if id(top_el) in parent_grp_child_ids:
+        if _is_parent_child(top_el):
             continue  # Skip: handled by stage/non-stage loops below
-        if tag not in ('sp', 'grpSp', 'cxnSp', 'pic'):
+        if tag not in ('sp', 'grpSp', 'cxnSp', 'pic', 'graphicFrame'):
             continue
 
         name = _get_shape_name(top_el)
@@ -2364,11 +3262,26 @@ def learn_template(pptx_path: str, template_name: str = None,
             pd['stage_anchor'] = anchor_ratios
             enh['path_data_json'] = json.dumps(pd)
 
+        # Phase 17: Compute scope and semantic_pattern guarantee
+        _el_scope, _el_prox = _compute_element_scope(xf, stage_positions,
+                                                      prs.slide_width, prs.slide_height)
+        _el_sem_pat = _ensure_semantic_pattern(
+            _make_semantic_pattern(parsed), elem_category, elem_zone, shape_type)
+        _el_role = 'external_companion' if elem_repeatable else 'fixed'
+        # Phase 20: Membership score (stage_elements not yet available at this point)
+        _el_membership = _compute_membership_score(
+            xf, stage_positions, [], desc,
+            elem_category=elem_category)
+
+        # Phase 2A: Connector topology + Phase 3A: Text scaling rules
+        _cxn_topo = _extract_connector_topology(top_el)
+        _font_area_ratio, _src_font_sz, _autofit = _extract_text_scaling_rules(top_el, xf)
+
         elem = ShapeElement(
             id=str(uuid.uuid4()),
             template_id=template_id,
             semantic_name=name,
-            semantic_pattern=_make_semantic_pattern(parsed),
+            semantic_pattern=_el_sem_pat,
             element_category=elem_category,
             zone_type=elem_zone,
             is_repeatable=elem_repeatable,
@@ -2408,7 +3321,18 @@ def learn_template(pptx_path: str, template_name: str = None,
             content_hint=content_hint,
             parent_id=None,
             z_order=z_order,
-            element_role='external_companion' if elem_repeatable else 'fixed',
+            element_role=_el_role,
+            scope=_el_scope,
+            source_name=name,
+            membership_score=_el_membership,
+            connector_start_ref=_cxn_topo.get('start_id'),
+            connector_end_ref=_cxn_topo.get('end_id'),
+            connector_start_site=_cxn_topo.get('start_site'),
+            connector_end_site=_cxn_topo.get('end_site'),
+            connector_type=_cxn_topo.get('connector_type'),
+            font_to_area_ratio=_font_area_ratio,
+            source_font_size=_src_font_sz,
+            autofit_type=_autofit,
         )
         db.save_element(elem)
         element_count += 1
@@ -2520,6 +3444,10 @@ def learn_template(pptx_path: str, template_name: str = None,
             parent_id=None,
             z_order=z_order,
             element_role='stage_unit',
+            scope='local',
+            stage_confidence=1.0,
+            source_name=stage_name,
+            membership_score=1.0,  # Stage units are definitionally infographic members
         )
         db.save_element(stage_elem)
         element_count += 1
@@ -2539,7 +3467,7 @@ def learn_template(pptx_path: str, template_name: str = None,
             stage_children = []
             for child in stage_el:
                 ctag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
-                if ctag in ('sp', 'grpSp', 'cxnSp', 'pic'):
+                if ctag in ('sp', 'grpSp', 'cxnSp', 'pic', 'graphicFrame'):
                     stage_children.append(child)
             for child in stage_children:
                 child_name = _get_shape_name(child)
@@ -2569,15 +3497,19 @@ def learn_template(pptx_path: str, template_name: str = None,
                 if not child_zone and sa_child.get('zone_type'):
                     child_zone = sa_child['zone_type']
 
-                # Final fallback: infer from name and shape type
+                # Final fallback: infer from name and shape type (Phase 17: log name usage)
                 if child_category == 'other':
                     name_lower = child_name.lower()
+                    _name_inferred = False
                     if 'decorat' in name_lower or 'background' in name_lower:
                         child_category = 'decorative'
+                        _name_inferred = True
                     elif 'icon' in name_lower or 'image' in name_lower:
                         child_category = 'visual'
+                        _name_inferred = True
                     elif 'connector' in name_lower:
                         child_category = 'structural'
+                        _name_inferred = True
                     elif child_text:
                         child_category = 'content'
                     elif child_type in ('picture',):
@@ -2586,6 +3518,8 @@ def learn_template(pptx_path: str, template_name: str = None,
                         child_category = 'structural'
                     else:
                         child_category = 'decorative'
+                    if _name_inferred:
+                        log.debug("NAME_CATEGORY stage_child: '%s' -> %s", child_name, child_category)
 
                 # Compute sub-shape offset relative to parent stage group
                 parent_offset = _compute_parent_offset(child_xf, xf)
@@ -2597,7 +3531,7 @@ def learn_template(pptx_path: str, template_name: str = None,
                 if child_tag == 'grpSp':
                     sub_children = [c for c in child
                                     if (c.tag.split('}')[-1] if '}' in c.tag else c.tag)
-                                    in ('sp', 'grpSp', 'cxnSp', 'pic')]
+                                    in ('sp', 'grpSp', 'cxnSp', 'pic', 'graphicFrame')]
                     try:
                         pd = json.loads(child_path_data) if child_path_data else {}
                     except (json.JSONDecodeError, TypeError):
@@ -2613,7 +3547,8 @@ def learn_template(pptx_path: str, template_name: str = None,
                     id=str(uuid.uuid4()),
                     template_id=template_id,
                     semantic_name=child_name,
-                    semantic_pattern=_make_semantic_pattern(child_parsed),
+                    semantic_pattern=_ensure_semantic_pattern(
+                        _make_semantic_pattern(child_parsed), child_category, child_zone, child_type),
                     element_category=child_category,
                     zone_type=child_zone,
                     is_repeatable=True,
@@ -2655,6 +3590,9 @@ def learn_template(pptx_path: str, template_name: str = None,
                     parent_id=stage_elem.id,
                     z_order=z_order,
                     element_role='stage_internal',
+                    scope='local',
+                    source_name=child_name,
+                    membership_score=1.0,
                 )
                 db.save_element(child_elem)
                 element_count += 1
@@ -2685,7 +3623,7 @@ def learn_template(pptx_path: str, template_name: str = None,
         if id(child) in stage_group_set:
             continue
         ctag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
-        if ctag not in ('sp', 'grpSp', 'cxnSp', 'pic'):
+        if ctag not in ('sp', 'grpSp', 'cxnSp', 'pic', 'graphicFrame'):
             continue
         non_stage_children.append(child)
 
@@ -2757,7 +3695,7 @@ def learn_template(pptx_path: str, template_name: str = None,
         if nsc_tag_str == 'grpSp':
             sub_children = [c for c in nsc
                             if (c.tag.split('}')[-1] if '}' in c.tag else c.tag)
-                            in ('sp', 'grpSp', 'cxnSp', 'pic')]
+                            in ('sp', 'grpSp', 'cxnSp', 'pic', 'graphicFrame')]
             try:
                 pd = json.loads(nsc_path_data) if nsc_path_data else {}
             except (json.JSONDecodeError, TypeError):
@@ -2774,11 +3712,22 @@ def learn_template(pptx_path: str, template_name: str = None,
         nsc_max_chars = _estimate_max_chars(nsc_xf['cx'], nsc_xf['cy'], nsc_fs, nsc_rich['line_spacing'])
         nsc_content_hint = _infer_content_hint(nsc_zone, nsc_fs, nsc_text, nsc_xf['cx'], nsc_xf['cy'], anchor_stage)
 
+        # Phase 17: Compute scope for non-stage children
+        _nsc_scope, _ = _compute_element_scope(nsc_xf, stage_positions,
+                                                prs.slide_width, prs.slide_height)
+        _nsc_role = ('stage_companion' if anchor_stage is not None
+                     else 'structural_decoration')
+        # Phase 20: Membership score (stage_elements not yet available at this point)
+        _nsc_membership = _compute_membership_score(
+            nsc_xf, stage_positions, [], desc,
+            elem_category=nsc_category)
+
         nsc_elem = ShapeElement(
             id=str(uuid.uuid4()),
             template_id=template_id,
             semantic_name=nsc_name,
-            semantic_pattern=_make_semantic_pattern(nsc_parsed),
+            semantic_pattern=_ensure_semantic_pattern(
+                _make_semantic_pattern(nsc_parsed), nsc_category, nsc_zone, nsc_type),
             element_category=nsc_category,
             zone_type=nsc_zone,
             is_repeatable=anchor_stage is not None,
@@ -2818,8 +3767,10 @@ def learn_template(pptx_path: str, template_name: str = None,
             content_hint=nsc_content_hint,
             parent_id=None,
             z_order=z_order,
-            element_role=('stage_companion' if anchor_stage is not None
-                          else 'structural_decoration'),
+            element_role=_nsc_role,
+            scope=_nsc_scope,
+            source_name=nsc_name,
+            membership_score=_nsc_membership,
         )
         db.save_element(nsc_elem)
         element_count += 1
@@ -2842,6 +3793,39 @@ def learn_template(pptx_path: str, template_name: str = None,
     # Phase 13b: Detect companion families and store in genome
     _detect_and_store_companion_families(
         template_id, desc, parent_grp, stage_positions, db, verbose=verbose)
+
+    # DLM: Compute design language model and store in canonical_geometry
+    _compute_and_store_design_language(
+        template_id, desc, stage_groups, stage_positions, db, verbose=verbose)
+
+    # Phase 17: Post-storage enrichment (attachment targets + normalized names)
+    # Run after companion family detection so companion_family_id is available.
+    all_elements = db.get_elements(template_id)
+    stage_elements = [e for e in all_elements if e.element_role == 'stage_unit']
+    companion_elements = [e for e in all_elements
+                          if e.element_role in ('stage_companion', 'external_companion')]
+
+    # Phase 2C: Compute attachment targets for companions
+    for elem in companion_elements:
+        target_id, confidence = _compute_attachment_target(
+            {'x': elem.x, 'y': elem.y, 'cx': elem.width, 'cy': elem.height},
+            stage_elements, desc)
+        if target_id:
+            db.update_element_field(elem.id, 'attachment_target_id', target_id)
+            db.update_element_field(elem.id, 'stage_confidence', confidence)
+
+    # Phase 4: Derive normalized names for all elements
+    # Re-read to pick up attachment updates
+    all_elements = db.get_elements(template_id)
+    p17_count = 0
+    for elem in all_elements:
+        norm_name = _derive_normalized_name(elem, desc)
+        db.update_element_field(elem.id, 'normalized_name', norm_name)
+        p17_count += 1
+
+    if verbose:
+        print(f"  Phase 17: Enriched {p17_count} elements "
+              f"({len(companion_elements)} attachment targets, {p17_count} normalized names)")
 
     print(f"  Database: {db.db_path}")
     return template_id

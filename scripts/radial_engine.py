@@ -1235,6 +1235,13 @@ def _set_xfrm_no_rot(el, x: int, y: int, cx: int, cy: int):
     if 'rot' in xfrm.attrib:
         del xfrm.attrib['rot']
 
+    # C10 Fix: Clear flipH/flipV — flips are baked into vertex coordinates
+    # after polar transform; leaving the XML attributes causes double-flip
+    if 'flipH' in xfrm.attrib:
+        del xfrm.attrib['flipH']
+    if 'flipV' in xfrm.attrib:
+        del xfrm.attrib['flipV']
+
 
 def _generate_group_rotation(layout: RadialLayout, target_count: int,
                               verbose: bool = False) -> List:
@@ -1365,64 +1372,25 @@ def _rotate_child_position(el, cent_x: int, cent_y: int, delta_deg: float):
 
 
 def _recompute_step_group_bounds(grp):
-    """Recompute a step group's off/ext and chOff/chExt from its children."""
+    """Recompute a step group's off/ext and chOff/chExt from its children.
+
+    Delegates to layout_descriptor._update_group_bounds for ratio-preserving
+    bounds computation. Also removes any rotation attribute (geometry is
+    transformed directly in radial paths).
+    """
     A = NS['a']
     P = NS['p']
 
-    min_x, min_y = float('inf'), float('inf')
-    max_x, max_y = float('-inf'), float('-inf')
-
-    for child in grp:
-        child_tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
-        if child_tag in ('nvGrpSpPr', 'grpSpPr'):
-            continue
-
-        xf = _get_xfrm(child)
-        if xf is None:
-            continue
-        x, y, cx, cy, _rot = xf
-        min_x = min(min_x, x)
-        min_y = min(min_y, y)
-        max_x = max(max_x, x + cx)
-        max_y = max(max_y, y + cy)
-
-    if min_x == float('inf'):
-        return
-
-    new_x = round(min_x)
-    new_y = round(min_y)
-    new_cx = round(max_x - min_x)
-    new_cy = round(max_y - min_y)
-
-    grp_sp_pr = grp.find('{%s}grpSpPr' % P)
-    if grp_sp_pr is None:
-        return
-    xfrm = grp_sp_pr.find('{%s}xfrm' % A)
-    if xfrm is None:
-        return
-
     # Remove any rotation (geometry is transformed directly)
-    if 'rot' in xfrm.attrib:
-        del xfrm.attrib['rot']
+    grp_sp_pr = grp.find('{%s}grpSpPr' % P)
+    if grp_sp_pr is not None:
+        xfrm = grp_sp_pr.find('{%s}xfrm' % A)
+        if xfrm is not None and 'rot' in xfrm.attrib:
+            del xfrm.attrib['rot']
 
-    off = xfrm.find('{%s}off' % A)
-    ext = xfrm.find('{%s}ext' % A)
-    ch_off = xfrm.find('{%s}chOff' % A)
-    ch_ext = xfrm.find('{%s}chExt' % A)
-
-    if off is not None:
-        off.set('x', str(new_x))
-        off.set('y', str(new_y))
-    if ext is not None:
-        ext.set('cx', str(new_cx))
-        ext.set('cy', str(new_cy))
-    # Keep chOff/chExt = off/ext (1:1 mapping)
-    if ch_off is not None:
-        ch_off.set('x', str(new_x))
-        ch_off.set('y', str(new_y))
-    if ch_ext is not None:
-        ch_ext.set('cx', str(new_cx))
-        ch_ext.set('cy', str(new_cy))
+    # Delegate to the single canonical bounds updater
+    from layout_descriptor import _update_group_bounds
+    _update_group_bounds(grp, mode="keep_center")
 
 
 def _recolor_step_group(grp, color: str):

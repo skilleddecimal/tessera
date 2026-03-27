@@ -26,11 +26,17 @@ from lxml import etree
 # Add parent to path
 sys.path.insert(0, str(Path(__file__).parent))
 
+import logging
+
 from db_schema_v2 import get_db, ShapeElement
-from layout_descriptor import (
-    LayoutDescriptor, generate as ld_generate,
-    compute_target_geometry, NS
-)
+from layout_descriptor import LayoutDescriptor, NS
+from geometry_engine import (generate as ld_generate, compute_target_geometry,
+                             DependencyGraph)
+
+log = logging.getLogger(__name__)
+
+# Phase 17: Name-fallback visibility counters (reset per generate_from_db call)
+_NAME_FALLBACK_COUNTS = {"prune_stage": 0, "callout_stage": 0, "callout_pattern": 0}
 
 
 # =============================================================================
@@ -70,10 +76,22 @@ def _get_stage_slide_positions(new_parent, desc, targets=None):
     psy = pcy / pchcy if pchcy else 1
 
     results = []
-    stage_groups = new_parent.findall('{%s}grpSp' % NS['p'])
+    # Look for grpSp stage children first; fall back to sp children
+    # (e.g. circular3 where stages are top-level freeforms, not groups)
+    stage_children = new_parent.findall('{%s}grpSp' % NS['p'])
+    child_is_group = True
+    if not stage_children:
+        stage_children = new_parent.findall('{%s}sp' % NS['p'])
+        child_is_group = False
 
-    for i, sg in enumerate(stage_groups):
-        xfrm = sg.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
+    for i, sg in enumerate(stage_children):
+        if child_is_group:
+            xfrm = sg.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
+        else:
+            # sp elements use spPr/xfrm (try both p: and a: namespaces)
+            xfrm = sg.find('{%s}spPr/{%s}xfrm' % (NS['p'], NS['a']))
+            if xfrm is None:
+                xfrm = sg.find('{%s}spPr/{%s}xfrm' % (NS['a'], NS['a']))
         if xfrm is None:
             continue
         off = xfrm.find('{%s}off' % NS['a'])
@@ -101,23 +119,40 @@ def _get_stage_slide_positions(new_parent, desc, targets=None):
             'bottom_y': slide_y + slide_cy,
         }
 
-        # Carry through angle_deg from constraint engine targets for radial
-        if targets and i < len(targets) and 'angle_deg' in targets[i]:
-            stage_info['angle_deg'] = targets[i]['angle_deg']
+        # Carry through angle_deg and frame from constraint engine targets
+        if targets and i < len(targets):
+            if 'angle_deg' in targets[i]:
+                stage_info['angle_deg'] = targets[i]['angle_deg']
+            if 'frame' in targets[i]:
+                stage_info['frame'] = targets[i]['frame']
 
         results.append(stage_info)
 
     return results
 
 
-def _prune_group_to_stages(group_el, target_stages, stage_positions=None, axis="vertical"):
+def _prune_group_to_stages(group_el, target_stages, stage_positions=None,
+                           axis="vertical", db_elements=None):
     """Remove children from an auxiliary group that reference stages beyond target count.
+
+    Phase 17 Phase 3A: Three-tier stage assignment:
+      Tier 1: DB stage_index (from learned elements, matched by z-order + geometry)
+      Tier 2: Spatial proximity (geometry-based)
+      Tier 3: Name-based extraction (legacy fallback, logged)
 
     Uses spatial proximity to determine which stage each child belongs to.
     Falls back to name-based extraction when spatial positions aren't available.
     """
     NS_P = 'http://schemas.openxmlformats.org/presentationml/2006/main'
     NS_A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+
+    # Phase 17 Tier 1: Build lookup from DB elements by approximate geometry
+    _db_stage_map = {}
+    if db_elements and any(e.stage_index is not None for e in db_elements):
+        for e in db_elements:
+            if e.stage_index is not None:
+                # Key by (x, y, width, height) with tolerance
+                _db_stage_map[(e.x, e.y, e.width, e.height)] = e.stage_index
 
     def _get_name(el):
         """Get the name of a shape/group element."""
@@ -153,7 +188,23 @@ def _prune_group_to_stages(group_el, target_stages, stage_positions=None, axis="
 
     def _determine_stage(child):
         """Determine which stage index (1-based) this child belongs to, or None."""
-        # Try spatial first
+        # Tier 1: DB lookup by geometry
+        if _db_stage_map:
+            pos = _get_position(child)
+            if pos:
+                # Exact match
+                if pos in _db_stage_map:
+                    return _db_stage_map[pos]
+                # Approximate match (within 5% tolerance)
+                x, y, w, h = pos
+                for (dx, dy, dw, dh), si in _db_stage_map.items():
+                    if (abs(x - dx) < max(w, 1) * 0.05 and
+                        abs(y - dy) < max(h, 1) * 0.05 and
+                        abs(w - dw) < max(w, 1) * 0.05 and
+                        abs(h - dh) < max(h, 1) * 0.05):
+                        return si
+
+        # Tier 2: Spatial proximity
         if stage_positions:
             pos = _get_position(child)
             if pos:
@@ -161,9 +212,13 @@ def _prune_group_to_stages(group_el, target_stages, stage_positions=None, axis="
                 idx = _spatial_stage_index(x, y, w, h, stage_positions, axis)
                 if idx is not None:
                     return idx
-        # Fallback to name-based
+        # Tier 3: Name-based fallback
         name = _get_name(child)
-        return _extract_stage_index(name)
+        idx = _extract_stage_index(name)
+        if idx is not None:
+            _NAME_FALLBACK_COUNTS["prune_stage"] += 1
+            log.debug("NAME_FALLBACK prune: '%s' -> stage %d", name, idx)
+        return idx
 
     def _prune_recursive(parent):
         to_remove = []
@@ -210,11 +265,17 @@ def _spatial_stage_index(elem_x, elem_y, elem_w, elem_h,
                          visual_center=None):
     """Assign element to nearest stage by spatial proximity.
 
-    For linear (vertical/horizontal): uses progression-axis distance.
+    Strategy (in priority order):
+      1. Containment — element center falls inside a stage bbox → instant match
+      2. Progression-axis band — element overlaps a stage's band on the progression axis
+      3. Weighted 2D distance — progression-axis weighted 3× vs cross-axis
+      4. Ambiguity guard — if top two candidates are within 10% of each other, return None
+         so the name-based fallback can handle it
+
     For radial: uses angular distance from visual center.
     For grid: uses Euclidean distance.
 
-    Returns 1-based stage index, or None if no stages available.
+    Returns 1-based stage index, or None if no stages or ambiguous.
     """
     if not stage_positions:
         return None
@@ -230,25 +291,70 @@ def _spatial_stage_index(elem_x, elem_y, elem_w, elem_h,
         distances = []
         for s in stage_positions:
             if 'angle_deg' in s:
-                # Use stored angle directly
                 s_angle = s['angle_deg']
             else:
                 s_angle = math.degrees(math.atan2(
                     s['center_y'] - vc_y, s['center_x'] - vc_x))
-            # Circular distance
             d = abs(elem_angle - s_angle)
             if d > 180:
                 d = 360 - d
             distances.append(d)
-    elif axis == "grid":
-        # Euclidean distance for grid
+        return distances.index(min(distances)) + 1  # 1-based
+
+    if axis == "grid":
         distances = [math.hypot(elem_cx - s['center_x'], elem_cy - s['center_y'])
                      for s in stage_positions]
+        return distances.index(min(distances)) + 1  # 1-based
+
+    # --- Linear (vertical / horizontal) ---
+    p_pos, p_size, c_pos, c_size, p_center, c_center = _axis_keys(axis)
+
+    # Pass 1: Containment — element center inside a stage bbox
+    for i, s in enumerate(stage_positions):
+        if (s[p_pos] <= elem_cx <= s[p_pos] + s[p_size] if axis == "horizontal"
+                else s[p_pos] <= elem_cy <= s[p_pos] + s[p_size]):
+            if (s[c_pos] <= elem_cy <= s[c_pos] + s[c_size] if axis == "horizontal"
+                    else s[c_pos] <= elem_cx <= s[c_pos] + s[c_size]):
+                return i + 1
+
+    # Pass 2: Progression-axis band overlap — element's progression range
+    # intersects a stage's progression range
+    if axis == "horizontal":
+        elem_p_start, elem_p_end = elem_x, elem_x + elem_w
     else:
-        # Linear: progression-axis distance
-        _, _, _, _, p_center, _ = _axis_keys(axis)
-        elem_pos = {'center_x': elem_cx, 'center_y': elem_cy}
-        distances = [abs(elem_pos[p_center] - s[p_center]) for s in stage_positions]
+        elem_p_start, elem_p_end = elem_y, elem_y + elem_h
+
+    band_matches = []
+    for i, s in enumerate(stage_positions):
+        s_p_start = s[p_pos]
+        s_p_end = s[p_pos] + s[p_size]
+        # Check overlap on progression axis
+        overlap = min(elem_p_end, s_p_end) - max(elem_p_start, s_p_start)
+        if overlap > 0:
+            band_matches.append((i, overlap))
+
+    if len(band_matches) == 1:
+        return band_matches[0][0] + 1
+    elif len(band_matches) > 1:
+        # Multiple band overlaps: pick the one with most overlap
+        band_matches.sort(key=lambda x: x[1], reverse=True)
+        if band_matches[0][1] > band_matches[1][1] * 1.5:
+            return band_matches[0][0] + 1
+        # Close overlap — fall through to weighted distance
+
+    # Pass 3: Weighted 2D distance (progression-axis 3×, cross-axis 1×)
+    elem_pos = {'center_x': elem_cx, 'center_y': elem_cy}
+    distances = []
+    for s in stage_positions:
+        dp = abs(elem_pos[p_center] - s[p_center])
+        dc = abs(elem_pos[c_center] - s[c_center])
+        distances.append(dp * 3.0 + dc)
+
+    # Ambiguity guard: if top two are within 10%, defer to name-based fallback
+    if len(distances) >= 2:
+        sorted_d = sorted(distances)
+        if sorted_d[0] > 0 and (sorted_d[1] - sorted_d[0]) / sorted_d[0] < 0.10:
+            return None  # ambiguous — let name fallback handle it
 
     return distances.index(min(distances)) + 1  # 1-based
 
@@ -290,12 +396,22 @@ def _learn_callout_patterns(elements, source_stage_positions, axis="vertical",
             if not elem.is_repeatable:
                 continue
 
-        # Spatial assignment: find nearest stage
-        stage_idx = _spatial_stage_index(
-            elem.x, elem.y, elem.width, elem.height,
-            source_stage_positions, axis, visual_center=visual_center)
+        # Phase 17 Tier 0: Use DB stage_index when available
+        stage_idx = None
+        if elem.stage_index is not None and elem.stage_index >= 1:
+            stage_idx = elem.stage_index
+        # Tier 1: Spatial assignment
+        if stage_idx is None:
+            stage_idx = _spatial_stage_index(
+                elem.x, elem.y, elem.width, elem.height,
+                source_stage_positions, axis, visual_center=visual_center)
+        # Tier 2: Name fallback
         if stage_idx is None:
             stage_idx = _extract_stage_index(elem.semantic_name)
+            if stage_idx is not None:
+                _NAME_FALLBACK_COUNTS["callout_stage"] += 1
+                log.debug("NAME_FALLBACK callout_stage: '%s' -> stage %d",
+                          elem.semantic_name, stage_idx)
         if stage_idx is None or stage_idx < 1:
             continue
         if stage_idx > len(source_stage_positions):
@@ -313,8 +429,15 @@ def _learn_callout_patterns(elements, source_stage_positions, axis="vertical",
         dx_ratio = dx / avg_stage_cx if avg_stage_cx > 0 else 0
         dy_ratio = dy / avg_stage_cy if avg_stage_cy > 0 else 0
 
-        # Group by semantic pattern
-        pattern = elem.semantic_pattern or elem.semantic_name
+        # Group by semantic pattern (Phase 17: prefer companion_family_id over names)
+        if elem.companion_family_id is not None:
+            pattern = f"family_{elem.companion_family_id}"
+        else:
+            pattern = elem.semantic_pattern or elem.semantic_name
+            if pattern == elem.semantic_name:
+                _NAME_FALLBACK_COUNTS["callout_pattern"] += 1
+                log.debug("NAME_FALLBACK callout_pattern: '%s' used as grouping key",
+                          elem.semantic_name)
         clean_pattern = re.sub(r'^(?:Stage|Event|Step|Phase|Item)\s+\{N\}\s+', '', pattern)
         if (clean_pattern in pattern_data and
                 abs(elem.width - pattern_data[clean_pattern]['width']) > elem.width * 0.3):
@@ -547,7 +670,17 @@ def _reposition_callout_elements(elements, source_stage_positions,
 
 
 def _update_group_position(el, new_x, new_y):
-    """Update position of a group or shape element, translating all children."""
+    """Update position of a group or shape element.
+
+    For groups with non-identity transforms (off != chOff), only update
+    off — the chOff/children define the group's internal geometry in
+    child-space and must not be translated.  Translating both off AND
+    chOff/children produced negative child coordinates for companion
+    groups whose chOff differed from off.
+
+    For identity-transform groups (off == chOff), translate everything
+    so the children stay in their expected slide-space positions.
+    """
     # Try group transform first
     xfrm = el.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], NS['a']))
     if xfrm is not None:
@@ -560,7 +693,22 @@ def _update_group_position(el, new_x, new_y):
             dy = new_y - old_y
             off.set('x', str(new_x))
             off.set('y', str(new_y))
-            # Translate child origin by same delta
+
+            # Detect non-identity transform: off != chOff means children
+            # live in a separate child-space that must not be touched.
+            is_identity = True
+            if ch_off is not None:
+                co_x = int(ch_off.get('x', 0))
+                co_y = int(ch_off.get('y', 0))
+                if co_x != old_x or co_y != old_y:
+                    is_identity = False
+
+            if not is_identity:
+                # Non-identity: only off moves.  chOff and all children
+                # stay in their original child-space coordinates.
+                return
+
+            # Identity transform: children ARE in slide-space, translate all.
             if ch_off is not None:
                 ch_off.set('x', str(int(ch_off.get('x', 0)) + dx))
                 ch_off.set('y', str(int(ch_off.get('y', 0)) + dy))
@@ -664,6 +812,188 @@ def _clamp_to_safe_region(x, y, width, height, protected_regions=None):
     x = max(0, min(x, SLIDE_W - width))
     y = max(0, min(y, SLIDE_H - height))
     return x, y
+
+
+def _reposition_connector_to_port(el_xml, elem, target_stage,
+                                  source_stage_positions, src_member_idx,
+                                  members):
+    """Phase 3: Reposition a cxnSp connector using port-based re-solving.
+
+    Instead of generic center+offset, align the connector to the target stage's
+    port (top/bottom center). Preserves the connector's length and direction.
+    """
+    A = NS['a']
+    P = NS['p']
+
+    xfrm = el_xml.find('{%s}spPr/{%s}xfrm' % (P, A))
+    if xfrm is None:
+        return
+
+    off = xfrm.find('{%s}off' % A)
+    ext = xfrm.find('{%s}ext' % A)
+    if off is None or ext is None:
+        return
+
+    old_x = int(off.get('x', 0))
+    old_y = int(off.get('y', 0))
+    cxn_cx = int(ext.get('cx', 0))
+    cxn_cy = int(ext.get('cy', 0))
+
+    # Determine which port this connector uses by its position relative
+    # to its source stage
+    member = members[src_member_idx] if src_member_idx < len(members) else None
+    src_stage_idx = (member.get('stage_index', 1) - 1) if member else 0
+    if src_stage_idx < len(source_stage_positions):
+        src_stage = source_stage_positions[src_stage_idx]
+        src_cx = src_stage['center_x']
+        src_cy = src_stage['center_y']
+        src_top = src_cy - src_stage['cy'] / 2
+        src_bot = src_cy + src_stage['cy'] / 2
+    else:
+        # Fallback: use element's original position
+        src_cx = old_x + cxn_cx / 2
+        src_cy = old_y + cxn_cy / 2
+        src_top = src_cy - 500000
+        src_bot = src_cy + 500000
+
+    # Determine port direction from connector position relative to source stage
+    tgt_cx = target_stage['center_x']
+    tgt_cy = target_stage['center_y']
+    tgt_half_h = target_stage['cy'] / 2
+    tgt_half_w = target_stage['cx'] / 2
+
+    is_vertical = (cxn_cx < cxn_cy) if cxn_cy > 0 else True
+    connector_midpoint_y = old_y + cxn_cy / 2
+    connector_midpoint_x = old_x + cxn_cx / 2
+
+    # Determine which port (normalized 0-1) this connector attaches to
+    if is_vertical:
+        port_nx, port_ny = (0.5, 0.0) if connector_midpoint_y < src_cy else (0.5, 1.0)
+    else:
+        port_nx, port_ny = (0.0, 0.5) if connector_midpoint_x < src_cx else (1.0, 0.5)
+
+    # Solution2: Use frame.transform_port() if available, else manual rotation
+    frame = target_stage.get('frame')
+    if frame is not None:
+        # Frame-based port transform (universal formula)
+        port_world = frame.transform_port(port_nx, port_ny)
+        # Offset connector endpoint beyond the port by half connector extent
+        if is_vertical:
+            if port_ny < 0.5:  # top port
+                new_x = round(port_world[0] - cxn_cx / 2)
+                new_y = round(port_world[1] - cxn_cy)
+            else:  # bottom port
+                new_x = round(port_world[0] - cxn_cx / 2)
+                new_y = round(port_world[1])
+        else:
+            if port_nx < 0.5:  # left port
+                new_x = round(port_world[0] - cxn_cx)
+                new_y = round(port_world[1] - cxn_cy / 2)
+            else:  # right port
+                new_x = round(port_world[0])
+                new_y = round(port_world[1] - cxn_cy / 2)
+    else:
+        # Fallback: manual rotation for stages without frames
+        if is_vertical:
+            if connector_midpoint_y < src_cy:
+                port_offset_x, port_offset_y = 0, -tgt_half_h - cxn_cy / 2
+            else:
+                port_offset_x, port_offset_y = 0, tgt_half_h + cxn_cy / 2
+        else:
+            if connector_midpoint_x < src_cx:
+                port_offset_x, port_offset_y = -tgt_half_w - cxn_cx / 2, 0
+            else:
+                port_offset_x, port_offset_y = tgt_half_w + cxn_cx / 2, 0
+
+        target_angle = target_stage.get('angle_deg')
+        if target_angle is not None:
+            angle_rad = math.radians(target_angle)
+            cos_a = math.cos(angle_rad)
+            sin_a = math.sin(angle_rad)
+            rot_ox = port_offset_x * cos_a - port_offset_y * sin_a
+            rot_oy = port_offset_x * sin_a + port_offset_y * cos_a
+            port_offset_x, port_offset_y = rot_ox, rot_oy
+        new_x = round(tgt_cx + port_offset_x - cxn_cx / 2)
+        new_y = round(tgt_cy + port_offset_y - cxn_cy / 2)
+
+    off.set('x', str(max(0, new_x)))
+    off.set('y', str(max(0, new_y)))
+
+    # Solution2 §connector-routing: Rotate curved connector tangent handles
+    # For curved connectors (custGeom with cubicBezTo), rotate control points
+    # through the frame's rotation so arcs stay correctly oriented.
+    # Formula: world_handle = R(θ) · local_handle
+    _rotate_connector_path(el_xml, frame, target_stage.get('angle_deg'))
+
+
+def _rotate_connector_path(el_xml, frame, angle_deg):
+    """Rotate custGeom path vertices in a connector through frame rotation.
+
+    Solution2: "For curved connectors, use rotated tangent directions as control
+    handles. If local handle direction is d_local, then world handle is R(θ)·d_local."
+
+    This ensures curved arrows and bezier connectors maintain their curvature
+    direction after the parent stage rotates.
+    """
+    A = NS['a']
+    P = NS['p']
+
+    # Determine rotation angle from frame or explicit angle
+    rot_deg = 0.0
+    if frame is not None and abs(frame.rotation_deg) > 0.1:
+        rot_deg = frame.rotation_deg
+    elif angle_deg is not None and abs(angle_deg) > 0.1:
+        rot_deg = angle_deg
+
+    if abs(rot_deg) < 0.1:
+        return  # No rotation needed
+
+    sp_pr = el_xml.find('{%s}spPr' % P)
+    if sp_pr is None:
+        return
+
+    cust_geom = sp_pr.find('{%s}custGeom' % A)
+    if cust_geom is None:
+        return
+
+    cos_a = math.cos(math.radians(rot_deg))
+    sin_a = math.sin(math.radians(rot_deg))
+
+    for path_el in cust_geom.findall('.//{%s}path' % A):
+        pw = int(path_el.get('w', 0))
+        ph = int(path_el.get('h', 0))
+        if pw <= 0 or ph <= 0:
+            continue
+
+        # Rotate all path control points around path center
+        cx_p, cy_p = pw / 2.0, ph / 2.0
+
+        for cmd in path_el:
+            for pt in cmd.findall('{%s}pt' % A):
+                ox = int(pt.get('x', 0))
+                oy = int(pt.get('y', 0))
+                dx = ox - cx_p
+                dy = oy - cy_p
+                nx = cos_a * dx - sin_a * dy + cx_p
+                ny = sin_a * dx + cos_a * dy + cy_p
+                pt.set('x', str(round(max(0, min(pw, nx)))))
+                pt.set('y', str(round(max(0, min(ph, ny)))))
+
+    # Also handle preset geometry adjustment guides that control curvature
+    # (e.g., curvedConnector3, curvedConnector5 with adj guides)
+    prst_geom = sp_pr.find('{%s}prstGeom' % A)
+    if prst_geom is not None:
+        prst = prst_geom.get('prst', '')
+        if 'curved' in prst.lower() or 'arc' in prst.lower():
+            # Curved preset connectors use adj guides for handle positions.
+            # The connector's xfrm already handles spatial rotation,
+            # but if flipH/flipV are needed for direction, set them.
+            xfrm = sp_pr.find('{%s}xfrm' % A)
+            if xfrm is not None:
+                # Propagate rotation to OOXML xfrm/@rot (in 60000ths of degree)
+                existing_rot = int(xfrm.get('rot', '0'))
+                new_rot = existing_rot + round(rot_deg * 60000)
+                xfrm.set('rot', str(new_rot))
 
 
 def _generate_companion_families(companion_families, source_stage_positions,
@@ -771,18 +1101,50 @@ def _generate_companion_families(companion_families, source_stage_positions,
                         best_pos = min(positions, key=lambda p:
                             math.hypot(p['abs_x'] - tgt_cx, p['abs_y'] - tgt_cy))
                     else:
-                        # More targets than source positions: interpolate
-                        # between source positions in stage order.
-                        # Map target_idx proportionally into source position list.
-                        t = target_idx / max(1, target_count - 1)
-                        src_t = t * (len(positions) - 1)
-                        lo = int(src_t)
-                        hi = min(lo + 1, len(positions) - 1)
-                        frac = src_t - lo
-                        best_pos = {
-                            'abs_x': positions[lo]['abs_x'] * (1 - frac) + positions[hi]['abs_x'] * frac,
-                            'abs_y': positions[lo]['abs_y'] * (1 - frac) + positions[hi]['abs_y'] * frac,
-                        }
+                        # Perimeter interpolation: works for ALL topologies.
+                        # Sort source positions by angle around a reference
+                        # point, then interpolate along the perimeter arc to
+                        # find the position matching the target stage's angle.
+                        # This follows the actual geometry of source positions
+                        # (rectangular, circular, L-shaped, etc.) instead of
+                        # assuming a linear ordering.
+                        if visual_center:
+                            ref_x = visual_center.get('x', 0)
+                            ref_y = visual_center.get('y', 0)
+                        else:
+                            # Fallback: centroid of source positions
+                            ref_x = sum(p['abs_x'] for p in positions) / len(positions)
+                            ref_y = sum(p['abs_y'] for p in positions) / len(positions)
+
+                        sp_with_angle = []
+                        for sp in positions:
+                            a = math.atan2(sp['abs_y'] - ref_y, sp['abs_x'] - ref_x)
+                            sp_with_angle.append((a, sp))
+                        sp_with_angle.sort(key=lambda x: x[0])
+                        n_src = len(sp_with_angle)
+
+                        tgt_angle = math.atan2(tgt_cy - ref_y, tgt_cx - ref_x)
+
+                        best_pos = None
+                        for k in range(n_src):
+                            a1, p1 = sp_with_angle[k]
+                            a2, p2 = sp_with_angle[(k + 1) % n_src]
+                            if k == n_src - 1:
+                                a2 = a2 + 2 * math.pi
+                            ta = tgt_angle
+                            if ta < a1:
+                                ta += 2 * math.pi
+                            if a1 <= ta <= a2:
+                                span = a2 - a1
+                                t = (ta - a1) / span if span > 1e-6 else 0.5
+                                best_pos = {
+                                    'abs_x': p1['abs_x'] + t * (p2['abs_x'] - p1['abs_x']),
+                                    'abs_y': p1['abs_y'] + t * (p2['abs_y'] - p1['abs_y']),
+                                }
+                                break
+                        if best_pos is None:
+                            best_pos = min(positions, key=lambda p:
+                                math.hypot(p['abs_x'] - tgt_cx, p['abs_y'] - tgt_cy))
 
                     # Use absolute position directly (not stage-relative)
                     new_x = round(best_pos['abs_x'] - elem.width / 2)
@@ -884,7 +1246,20 @@ def _generate_companion_families(companion_families, source_stage_positions,
 
             try:
                 el_xml = etree.fromstring(elem.xml_blob)
-                _update_group_position(el_xml, new_x, new_y)
+
+                # Phase 3: Port-aware connector re-solving
+                # For cxnSp (connector shapes), align to stage port instead of
+                # generic center+offset. Preserves connector length and direction.
+                is_cxn = elem.shape_type == 'connector' or (
+                    el_xml.tag.endswith('}cxnSp') if '}' in el_xml.tag
+                    else el_xml.tag == 'cxnSp')
+                if is_cxn:
+                    _reposition_connector_to_port(
+                        el_xml, elem, target_stage, source_stage_positions,
+                        src_member_idx, members)
+
+                else:
+                    _update_group_position(el_xml, new_x, new_y)
                 _update_shape_name_stage(el_xml, target_idx + 1)
                 output_elements.append(el_xml)
 
@@ -925,6 +1300,277 @@ def _mirror_group_horizontal(el, slide_center_x):
 
 
 # =============================================================================
+# Phase 11: Animation & Transition Preservation
+# =============================================================================
+
+def _inject_animations_and_transitions(slide, template, new_parent, parent_grp,
+                                       desc, target_stages, verbose=False):
+    """Phase 11: Inject animations and transitions into the generated slide.
+
+    - Transitions are per-slide (no shape references) → deepcopy directly
+    - Animations reference shape IDs that may have changed → remap spTgt/@spid
+    """
+    P = NS['p']
+
+    if not template.animations_json:
+        return
+
+    try:
+        anim_data = json.loads(template.animations_json)
+    except (json.JSONDecodeError, TypeError):
+        return
+
+    # Phase 11C: Transition preservation (simple deepcopy, no ID remapping)
+    transition_xml = anim_data.get('transition_xml')
+    if transition_xml:
+        try:
+            trans_el = etree.fromstring(transition_xml)
+            slide._element.append(trans_el)
+            if verbose:
+                print("  Added slide transition")
+        except Exception:
+            pass
+
+    # Phase 11B: Animation timing with shape ID remapping
+    timing_xml = anim_data.get('timing_xml')
+    if not timing_xml:
+        return
+
+    try:
+        timing_el = etree.fromstring(timing_xml)
+    except Exception:
+        return
+
+    # Build shape ID map: walk old parent and new parent in parallel
+    from geometry_engine import _build_shape_id_map
+    shape_id_map = _build_shape_id_map(parent_grp, new_parent, desc.unit_tag)
+
+    if shape_id_map:
+        # Remap all spTgt references
+        for sp_tgt in timing_el.iter('{%s}spTgt' % P):
+            old_spid = sp_tgt.get('spid', '')
+            if old_spid in shape_id_map:
+                sp_tgt.set('spid', shape_id_map[old_spid])
+            elif old_spid:
+                # Shape was removed (downscaling) — mark for removal
+                sp_tgt.set('_remove', '1')
+
+        # Remove animation nodes targeting deleted shapes
+        _remove_orphaned_animations(timing_el, P)
+
+    slide._element.append(timing_el)
+    if verbose:
+        remapped = len(shape_id_map) if shape_id_map else 0
+        print(f"  Added animations (remapped {remapped} shape IDs)")
+
+
+def _remove_orphaned_animations(timing_el, P):
+    """Remove animation nodes whose spTgt references deleted shapes."""
+    # Walk bottom-up: find par/seq nodes containing orphaned spTgt and remove them
+    to_remove = []
+    for sp_tgt in timing_el.iter('{%s}spTgt' % P):
+        if sp_tgt.get('_remove') == '1':
+            # Walk up to find the nearest par (animation group) to remove
+            parent = sp_tgt.getparent()
+            while parent is not None and parent is not timing_el:
+                tag = parent.tag.split('}')[-1] if '}' in parent.tag else parent.tag
+                if tag == 'par':
+                    to_remove.append((parent.getparent(), parent))
+                    break
+                parent = parent.getparent()
+
+    for container, child in to_remove:
+        if container is not None and child in container:
+            container.remove(child)
+
+
+# =============================================================================
+# Flatten-on-Output: Unwrap VirtualWrapper / CompositeBand at emit time
+# =============================================================================
+
+def _is_virtual_wrapper(el):
+    """Check if an element is a _VirtualWrapper synthetic group."""
+    cnv = el.find('{%s}nvGrpSpPr/{%s}cNvPr' % (NS['p'], NS['p']))
+    return cnv is not None and cnv.get('name') == '_VirtualWrapper'
+
+
+def _is_composite_band(el):
+    """Check if an element is a _CompositeBand synthetic group."""
+    cnv = el.find('{%s}nvGrpSpPr/{%s}cNvPr' % (NS['p'], NS['p']))
+    return cnv is not None and cnv.get('name') == '_CompositeBand'
+
+
+def _apply_group_transform_to_child(child, grp_off_x, grp_off_y,
+                                     grp_ext_cx, grp_ext_cy,
+                                     grp_ch_off_x, grp_ch_off_y,
+                                     grp_ch_ext_cx, grp_ch_ext_cy):
+    """Apply a parent group's transform to a child element's position.
+
+    For identity transforms (off==chOff, ext==chExt), this is a no-op.
+    For non-identity, scales and translates the child's position from
+    child-space into the parent's slide-space.
+    """
+    # Compute scale factors
+    sx = grp_ext_cx / grp_ch_ext_cx if grp_ch_ext_cx else 1.0
+    sy = grp_ext_cy / grp_ch_ext_cy if grp_ch_ext_cy else 1.0
+
+    # Identity transform — no adjustment needed
+    if (abs(sx - 1.0) < 1e-6 and abs(sy - 1.0) < 1e-6
+            and grp_off_x == grp_ch_off_x and grp_off_y == grp_ch_off_y):
+        return
+
+    # Determine child tag to find xfrm
+    A = NS['a']
+    tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+    if tag == 'grpSp':
+        xfrm = child.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], A))
+    elif tag in ('sp', 'pic', 'cxnSp'):
+        xfrm = child.find('{%s}spPr/{%s}xfrm' % (NS['p'], A))
+        if xfrm is None:
+            xfrm = child.find('{%s}spPr/{%s}xfrm' % (A, A))
+    else:
+        return
+
+    if xfrm is None:
+        return
+
+    off = xfrm.find('{%s}off' % A)
+    ext = xfrm.find('{%s}ext' % A)
+    if off is None or ext is None:
+        return
+
+    # Transform: slide_pos = grp_off + (child_pos - grp_ch_off) * scale
+    cx = int(off.get('x', 0))
+    cy_val = int(off.get('y', 0))
+    new_x = int(grp_off_x + (cx - grp_ch_off_x) * sx)
+    new_y = int(grp_off_y + (cy_val - grp_ch_off_y) * sy)
+    off.set('x', str(new_x))
+    off.set('y', str(new_y))
+
+    ecx = int(ext.get('cx', 0))
+    ecy = int(ext.get('cy', 0))
+    ext.set('cx', str(int(ecx * sx)))
+    ext.set('cy', str(int(ecy * sy)))
+
+
+def _read_group_xfrm(grp_el):
+    """Read off, ext, chOff, chExt from a grpSp element. Returns dict or None."""
+    A = NS['a']
+    xfrm = grp_el.find('{%s}grpSpPr/{%s}xfrm' % (NS['p'], A))
+    if xfrm is None:
+        return None
+    off = xfrm.find('{%s}off' % A)
+    ext = xfrm.find('{%s}ext' % A)
+    ch_off = xfrm.find('{%s}chOff' % A)
+    ch_ext = xfrm.find('{%s}chExt' % A)
+    if off is None or ext is None:
+        return None
+    return {
+        'off_x': int(off.get('x', 0)), 'off_y': int(off.get('y', 0)),
+        'ext_cx': int(ext.get('cx', 0)), 'ext_cy': int(ext.get('cy', 0)),
+        'ch_off_x': int(ch_off.get('x', 0)) if ch_off is not None else int(off.get('x', 0)),
+        'ch_off_y': int(ch_off.get('y', 0)) if ch_off is not None else int(off.get('y', 0)),
+        'ch_ext_cx': int(ch_ext.get('cx', 0)) if ch_ext is not None else int(ext.get('cx', 0)),
+        'ch_ext_cy': int(ch_ext.get('cy', 0)) if ch_ext is not None else int(ext.get('cy', 0)),
+    }
+
+
+def _flatten_to_sptree(sp_tree, new_parent, verbose=False):
+    """Emit generated elements into sp_tree, flattening virtual wrappers.
+
+    If new_parent is a _VirtualWrapper, its children are emitted directly
+    into sp_tree (unwrapped). If any child is a _CompositeBand, its
+    grandchildren (the actual shapes) are emitted directly.
+
+    For non-virtual parents, new_parent is appended as-is (existing behavior).
+
+    Z-order restoration: CompositeBand children may carry ``_origIdx``
+    attributes recording their original position in the source spTree.
+    After collecting all flattened elements, we sort by _origIdx (when
+    present) so cross-band interleaving (e.g. 3D pyramid layering) is
+    preserved.  The _origIdx attribute is stripped before emitting to
+    keep the output OOXML clean.
+
+    This ensures the output PPTX matches the original structural topology:
+    templates that had flat sp siblings remain flat, not wrapped in synthetic groups.
+    """
+    if not _is_virtual_wrapper(new_parent):
+        # Normal case: parent is a real group, append as-is
+        sp_tree.append(new_parent)
+        return
+
+    # VirtualWrapper: collect all children, then sort by original z-order
+    wrapper_xf = _read_group_xfrm(new_parent)
+    collected = []  # list of (orig_idx, element)
+
+    for child in list(new_parent):
+        child_tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+
+        # Skip nvGrpSpPr and grpSpPr (wrapper metadata, not content)
+        if child_tag in ('nvGrpSpPr', 'grpSpPr'):
+            continue
+
+        if child_tag == 'grpSp' and _is_composite_band(child):
+            # CompositeBand: extract grandchildren (the actual shapes)
+            band_xf = _read_group_xfrm(child)
+            for grandchild in list(child):
+                gc_tag = grandchild.tag.split('}')[-1] if '}' in grandchild.tag else grandchild.tag
+                if gc_tag in ('nvGrpSpPr', 'grpSpPr'):
+                    continue
+                gc = deepcopy(grandchild)
+                # Apply CompositeBand transform if non-identity
+                if band_xf:
+                    _apply_group_transform_to_child(
+                        gc, band_xf['off_x'], band_xf['off_y'],
+                        band_xf['ext_cx'], band_xf['ext_cy'],
+                        band_xf['ch_off_x'], band_xf['ch_off_y'],
+                        band_xf['ch_ext_cx'], band_xf['ch_ext_cy'])
+                # Apply VirtualWrapper transform if non-identity
+                if wrapper_xf:
+                    _apply_group_transform_to_child(
+                        gc, wrapper_xf['off_x'], wrapper_xf['off_y'],
+                        wrapper_xf['ext_cx'], wrapper_xf['ext_cy'],
+                        wrapper_xf['ch_off_x'], wrapper_xf['ch_off_y'],
+                        wrapper_xf['ch_ext_cx'], wrapper_xf['ch_ext_cy'])
+                # Read original XML index if tagged
+                orig_idx = gc.get('_origIdx')
+                idx_val = int(orig_idx) if orig_idx is not None else None
+                collected.append((idx_val, gc))
+        else:
+            # Regular child (sp, cxnSp, pic, real grpSp): emit directly
+            el = deepcopy(child)
+            # Apply VirtualWrapper transform if non-identity
+            if wrapper_xf:
+                _apply_group_transform_to_child(
+                    el, wrapper_xf['off_x'], wrapper_xf['off_y'],
+                    wrapper_xf['ext_cx'], wrapper_xf['ext_cy'],
+                    wrapper_xf['ch_off_x'], wrapper_xf['ch_off_y'],
+                    wrapper_xf['ch_ext_cx'], wrapper_xf['ch_ext_cy'])
+            orig_idx = el.get('_origIdx')
+            idx_val = int(orig_idx) if orig_idx is not None else None
+            collected.append((idx_val, el))
+
+    # Sort by original XML index to restore cross-band interleaving.
+    # Elements without _origIdx keep their relative order (stable sort,
+    # assigned a large index so they appear after indexed elements).
+    has_indices = any(idx is not None for idx, _ in collected)
+    if has_indices:
+        fallback = max((idx for idx, _ in collected if idx is not None),
+                       default=0) + 1
+        collected.sort(key=lambda pair: pair[0] if pair[0] is not None else fallback)
+
+    # Emit to sp_tree, stripping the temporary _origIdx attribute
+    for _, el in collected:
+        if el.get('_origIdx') is not None:
+            del el.attrib['_origIdx']
+        sp_tree.append(el)
+
+    if verbose:
+        sorted_tag = " (z-order restored)" if has_indices else ""
+        print(f"  Flattened VirtualWrapper: {len(collected)} elements emitted directly to spTree{sorted_tag}")
+
+
+# =============================================================================
 # Core Generation
 # =============================================================================
 
@@ -936,6 +1582,10 @@ def generate_from_db(template_name: str, target_stages: int,
     No source PPTX file is needed.
     Returns: output file path
     """
+    # Reset Phase 17 name-fallback counters for this generation run
+    global _NAME_FALLBACK_COUNTS
+    _NAME_FALLBACK_COUNTS = {"prune_stage": 0, "callout_stage": 0, "callout_pattern": 0}
+
     db = get_db()
 
     # Find template
@@ -969,12 +1619,78 @@ def generate_from_db(template_name: str, target_stages: int,
     else:
         source_units = parent_grp.findall('{%s}sp' % NS['p'])
 
+    # If descriptor has fewer units than sp children, some sp are non-stage
+    # structural elements (spines, bars). Filter source_units to match desc.units.
+    if desc.unit_tag == "sp" and len(source_units) > desc.source_unit_count:
+        _unit_positions = set()
+        for u in desc.units:
+            _unit_positions.add((u.x, u.y, u.cx, u.cy))
+        _filtered = []
+        for su in source_units:
+            _xfrm = su.find('{%s}spPr/{%s}xfrm' % (NS['p'], NS['a']))
+            if _xfrm is None:
+                _xfrm = su.find('{%s}spPr/{%s}xfrm' % (NS['a'], NS['a']))
+            if _xfrm is not None:
+                _off = _xfrm.find('{%s}off' % NS['a'])
+                _ext = _xfrm.find('{%s}ext' % NS['a'])
+                if _off is not None and _ext is not None:
+                    _pos = (int(_off.get('x')), int(_off.get('y')),
+                            int(_ext.get('cx')), int(_ext.get('cy')))
+                    if _pos in _unit_positions:
+                        _filtered.append(su)
+        if len(_filtered) == desc.source_unit_count:
+            source_units = _filtered
+
     if verbose:
         print(f"  Source units from XML: {len(source_units)}")
 
-    # Generate scaled funnel group
-    new_parent = ld_generate(desc, target_stages, source_units, parent_grp,
-                             verbose=verbose)
+    # Phase 1C: Progressive degradation — never crash, always produce output
+    degradation_level = 0
+    degradation_reason = ""
+    new_parent = None
+
+    # Level 0: Full solve (canonical + DLM + companions + text scaling + connectors)
+    try:
+        new_parent = ld_generate(desc, target_stages, source_units, parent_grp,
+                                 verbose=verbose)
+    except Exception as e:
+        degradation_reason = f"Full solve failed: {e}"
+        log.warning(degradation_reason)
+
+    # Level 1: Legacy solve (progression functions only, no DLM)
+    if new_parent is None:
+        degradation_level = 1
+        try:
+            fallback_desc = deepcopy(desc)
+            fallback_desc.canonical_geometry = {}  # strip DLM
+            new_parent = ld_generate(fallback_desc, target_stages, source_units,
+                                     parent_grp, verbose=verbose)
+            log.warning(f"Degraded to level 1 (legacy solve): {degradation_reason}")
+        except Exception as e:
+            degradation_reason += f"; Legacy solve failed: {e}"
+            log.warning(degradation_reason)
+
+    # Level 2: Identity pass-through (deepcopy source at original positions)
+    if new_parent is None:
+        degradation_level = 2
+        try:
+            from copy import deepcopy as dc2
+            identity_parent = dc2(parent_grp)
+            new_parent = identity_parent
+            log.warning(f"Degraded to level 2 (identity pass-through): {degradation_reason}")
+        except Exception as e:
+            degradation_reason += f"; Identity failed: {e}"
+            log.warning(degradation_reason)
+
+    # Level 3: Return source slide unchanged with error report
+    if new_parent is None:
+        degradation_level = 3
+        new_parent = deepcopy(parent_grp)
+        log.error(f"Degraded to level 3 (raw copy): {degradation_reason}")
+
+    if degradation_level > 0 and verbose:
+        print(f"  *** DEGRADATION LEVEL {degradation_level} ***")
+        print(f"  Reason: {degradation_reason}")
 
     # Build PPTX
     if not output_path:
@@ -986,13 +1702,57 @@ def generate_from_db(template_name: str, target_stages: int,
     prs.slide_width = template.slide_width
     prs.slide_height = template.slide_height
 
-    blank_layout = prs.slide_layouts[6]
+    # C1 Fix: Copy theme blob so scheme colors resolve correctly
+    if template.theme_blob:
+        try:
+            dst_theme = None
+            for rel in prs.slide_masters[0].part.rels.values():
+                if 'theme' in rel.reltype:
+                    dst_theme = rel.target_part
+                    break
+            if dst_theme is not None:
+                dst_theme._blob = template.theme_blob
+        except Exception as _te:
+            log.warning(f"Could not copy theme: {_te}")
+
+    # Use blank layout (index 6 is conventional, fall back to last layout)
+    try:
+        blank_layout = prs.slide_layouts[6]
+    except IndexError:
+        blank_layout = prs.slide_layouts[-1]
     slide = prs.slides.add_slide(blank_layout)
     sp_tree = slide._element.find('{%s}cSld/{%s}spTree' % (NS['p'], NS['p']))
 
     # Load all elements from DB
     elements = db.get_elements(template.id)
     is_roundtrip = (target_stages == template.stage_count)
+
+    # --- Phase 23: Build dependency graph for ordering + closure pruning ---
+    dep_graph = DependencyGraph()
+    dep_graph.build_from_db_elements(elements)
+
+    # Dependency closure pruning: when reducing stages, remove elements
+    # owned by pruned stages (stage_index > target_stages)
+    if not is_roundtrip:
+        pruned_ids = set()
+        for elem in elements:
+            si = elem.stage_index
+            if si is not None and si > target_stages:
+                pruned_ids.add(elem.id)
+        # Also prune dependents of pruned elements (closure)
+        changed = True
+        while changed:
+            changed = False
+            for nid, node in dep_graph.nodes.items():
+                if nid not in pruned_ids:
+                    for dep in node.depends_on:
+                        if dep in pruned_ids:
+                            pruned_ids.add(nid)
+                            changed = True
+        if pruned_ids and verbose:
+            print(f"  Dependency closure: pruned {len(pruned_ids)} elements "
+                  f"from stages > {target_stages}")
+        elements = [e for e in elements if e.id not in pruned_ids]
 
     # --- Z-ORDER AWARE ASSEMBLY ---
     # Separate elements into: before-parent (low z), and after-parent (high z).
@@ -1040,7 +1800,7 @@ def generate_from_db(template_name: str, target_stages: int,
             if not is_roundtrip and elem.shape_type == 'group':
                 _prune_group_to_stages(el_xml, target_stages,
                                        stage_positions=source_stage_positions,
-                                       axis=desc.axis)
+                                       axis=desc.axis, db_elements=elements)
                 if verbose:
                     print(f"  Added auxiliary group: {elem.semantic_name}")
             else:
@@ -1051,7 +1811,10 @@ def generate_from_db(template_name: str, target_stages: int,
             print(f"  Warning: Could not add {elem.semantic_name}: {e}")
 
     # 2. Add the generated parent group (Full Infographic) at correct z-position
-    sp_tree.append(new_parent)
+    # Flatten-on-output: if new_parent is a VirtualWrapper (synthetic container
+    # for templates with flat sp siblings), unwrap children directly into spTree
+    # so the output matches the original structural topology.
+    _flatten_to_sptree(sp_tree, new_parent, verbose=verbose)
 
     # 3. Add post-parent elements (callouts, icons, descriptions)
     if is_roundtrip:
@@ -1098,8 +1861,18 @@ def generate_from_db(template_name: str, target_stages: int,
             if verbose and callout_elements:
                 print(f"  Added {len(callout_elements)} repositioned callout/connector elements")
 
+    # Phase 11: Animation & Transition Preservation
+    _inject_animations_and_transitions(
+        slide, template, new_parent, parent_grp, desc,
+        target_stages, verbose)
+
     prs.save(str(output_path))
     print(f"  Output: {output_path}")
+
+    # Phase 17: Report name-fallback usage
+    if verbose and any(_NAME_FALLBACK_COUNTS.values()):
+        print(f"  Name fallbacks: {_NAME_FALLBACK_COUNTS}")
+
     return str(output_path)
 
 
