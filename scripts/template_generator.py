@@ -1272,6 +1272,87 @@ def _generate_companion_families(companion_families, source_stage_positions,
     return output_elements
 
 
+def _generate_orphaned_companions(after_parent, companion_families,
+                                  source_stage_positions, target_stage_positions,
+                                  target_count, verbose=False):
+    """Emit external_companion elements that are not in any companion family.
+
+    These are elements (connectors, icons, decoratives) stored with
+    element_role='external_companion' and companion_family_id=None.
+    They are repositioned using their stage_index and the offset between
+    their source position and the source stage center.
+
+    This is a universal fallback: any element with a stage_index gets
+    proportionally mapped to the corresponding target stage.
+    """
+    # Collect element IDs already covered by companion families
+    covered_ids = set()
+    for fam in (companion_families or []):
+        for member in fam.get('members', []):
+            covered_ids.add(member.get('element_id'))
+
+    source_count = len(source_stage_positions)
+    output_elements = []
+
+    for elem in after_parent:
+        if elem.id in covered_ids:
+            continue
+        if elem.element_role not in ('external_companion', 'stage_companion'):
+            continue
+        if not elem.xml_blob:
+            continue
+
+        # Determine which target stages this element maps to
+        src_stage_idx = (elem.stage_index or 1) - 1  # 0-based
+        if src_stage_idx >= source_count:
+            src_stage_idx = source_count - 1
+
+        src_stage = source_stage_positions[src_stage_idx]
+
+        # Compute offset from source stage center
+        dx = elem.x - (src_stage['center_x'] - src_stage['cx'] // 2)
+        dy = elem.y - (src_stage['center_y'] - src_stage['cy'] // 2)
+        # Normalize by source stage size for scale-invariant repositioning
+        dx_ratio = dx / max(1, src_stage['cx']) if src_stage['cx'] else 0
+        dy_ratio = dy / max(1, src_stage['cy']) if src_stage['cy'] else 0
+
+        for target_idx in range(target_count):
+            if target_idx >= len(target_stage_positions):
+                break
+
+            # Proportional clone source mapping
+            if source_count <= 1:
+                mapped_src = 0
+            else:
+                mapped_src = round(target_idx * (source_count - 1) /
+                                   max(1, target_count - 1))
+            # Only emit if this target maps to our source stage
+            if mapped_src != src_stage_idx:
+                continue
+
+            tgt_stage = target_stage_positions[target_idx]
+
+            # Reposition using offset ratios
+            new_x = round(tgt_stage['center_x'] - tgt_stage['cx'] // 2
+                          + dx_ratio * tgt_stage['cx'])
+            new_y = round(tgt_stage['center_y'] - tgt_stage['cy'] // 2
+                          + dy_ratio * tgt_stage['cy'])
+
+            try:
+                el_xml = etree.fromstring(elem.xml_blob)
+                _update_group_position(el_xml, new_x, new_y)
+                _update_shape_name_stage(el_xml, target_idx + 1)
+                output_elements.append(el_xml)
+                if verbose:
+                    print(f"    Orphan companion {elem.semantic_name} → "
+                          f"stage {target_idx + 1}: ({new_x:,}, {new_y:,})")
+            except Exception as e:
+                if verbose:
+                    print(f"    Orphan companion {elem.semantic_name}: ERROR {e}")
+
+    return output_elements
+
+
 def _mirror_group_horizontal(el, slide_center_x):
     """Mirror a group element horizontally around the slide center.
 
@@ -1732,19 +1813,30 @@ def generate_from_db(template_name: str, target_stages: int,
     dep_graph.build_from_db_elements(elements)
 
     # Dependency closure pruning: when reducing stages, remove elements
-    # owned by pruned stages (stage_index > target_stages)
+    # owned by pruned stages (stage_index > target_stages).
+    # Companion family members are excluded from pruning — they serve as
+    # clone sources for proportional mapping to target stages.
     if not is_roundtrip:
+        cg = json.loads(template.layout_descriptor_json).get(
+            'canonical_geometry', {}) if template.layout_descriptor_json else {}
+        companion_member_ids = set()
+        for fam in cg.get('companion_families', []):
+            for m in fam.get('members', []):
+                companion_member_ids.add(m.get('element_id'))
+
         pruned_ids = set()
         for elem in elements:
             si = elem.stage_index
             if si is not None and si > target_stages:
-                pruned_ids.add(elem.id)
-        # Also prune dependents of pruned elements (closure)
+                if elem.id not in companion_member_ids:
+                    pruned_ids.add(elem.id)
+        # Also prune dependents of pruned elements (closure).
+        # Companion members are protected from closure pruning too.
         changed = True
         while changed:
             changed = False
             for nid, node in dep_graph.nodes.items():
-                if nid not in pruned_ids:
+                if nid not in pruned_ids and nid not in companion_member_ids:
                     for dep in node.depends_on:
                         if dep in pruned_ids:
                             pruned_ids.add(nid)
@@ -1860,6 +1952,16 @@ def generate_from_db(template_name: str, target_stages: int,
                 sp_tree.append(el_xml)
             if verbose and callout_elements:
                 print(f"  Added {len(callout_elements)} repositioned callout/connector elements")
+
+            # Emit orphaned companions (external_companion with no family)
+            orphan_elements = _generate_orphaned_companions(
+                after_parent, companion_families,
+                source_stage_positions, target_stage_positions,
+                target_stages, verbose=verbose)
+            for el_xml in orphan_elements:
+                sp_tree.append(el_xml)
+            if verbose and orphan_elements:
+                print(f"  Added {len(orphan_elements)} orphaned companion elements")
 
     # Phase 11: Animation & Transition Preservation
     _inject_animations_and_transitions(

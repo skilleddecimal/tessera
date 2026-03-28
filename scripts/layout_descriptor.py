@@ -224,6 +224,7 @@ class LayoutDescriptor:
 
     # Overlap
     overlap_ratio: float = 0.0
+    overlap_ratios: list = field(default_factory=list)  # per-pair overlap fractions
 
     # Bounding region
     region_top: int = 0
@@ -297,6 +298,7 @@ class LayoutDescriptor:
             "x_fn": self.x_fn.to_dict(),
             "y_fn": self.y_fn.to_dict(),
             "overlap_ratio": self.overlap_ratio,
+            "overlap_ratios": self.overlap_ratios,
             "region_top": self.region_top,
             "region_bottom": self.region_bottom,
             "envelope_bottom_width": self.envelope_bottom_width,
@@ -339,6 +341,7 @@ class LayoutDescriptor:
             x_fn=ProgressionFunction.from_dict(d.get("x_fn", {"kind": "constant", "params": {"value": 0}})),
             y_fn=ProgressionFunction.from_dict(d.get("y_fn", {"kind": "constant", "params": {"value": 0}})),
             overlap_ratio=d.get("overlap_ratio", 0.0),
+            overlap_ratios=d.get("overlap_ratios", []),
             region_top=d.get("region_top", 0),
             region_bottom=d.get("region_bottom", 0),
             envelope_bottom_width=d.get("envelope_bottom_width", 0),
@@ -645,15 +648,15 @@ def _are_similar_groups(groups) -> bool:
 #  Composite Stage Detection — universal multi-shape stage grouping
 # ---------------------------------------------------------------------------
 
-def _create_composite_grpSp(elements, orig_idx_map=None):
+def _create_composite_grpSp(elements):
     """Create a virtual grpSp wrapping a band of sp elements into one stage.
 
     The group gets identity transform (chOff=off, chExt=ext) so children
     are in slide space.  Generation rescales via ext:chExt ratio.
 
-    If orig_idx_map is provided ({id(el) → int}), each child gets a
-    ``_origIdx`` attribute recording its original spTree position.  This
-    lets the flatten-on-output step restore the original z-order.
+    Elements are expected to already carry ``_origIdx`` attributes (tagged
+    by find_repeating_structure on the live spTree before detection runs).
+    deepcopy preserves these so flatten-on-output can restore z-order.
     """
     P, A = NS['p'], NS['a']
     xfs = [_read_xfrm(el, "sp") for el in elements]
@@ -689,15 +692,11 @@ def _create_composite_grpSp(elements, orig_idx_map=None):
     ch_ext.set('cx', str(cx)); ch_ext.set('cy', str(cy))
 
     for el in elements:
-        child = deepcopy(el)
-        if orig_idx_map and id(el) in orig_idx_map:
-            child.set('_origIdx', str(orig_idx_map[id(el)]))
-        grp.append(child)
+        grp.append(deepcopy(el))
     return grp
 
 
-def _try_composite_detection(sp_elements, slide_w=0, slide_h=0, verbose=False,
-                             orig_idx_map=None):
+def _try_composite_detection(sp_elements, slide_w=0, slide_h=0, verbose=False):
     """Universal composite stage detection for bare sp elements.
 
     When many ungrouped shapes form visual 'stages' (e.g., pyramid tiers,
@@ -710,9 +709,8 @@ def _try_composite_detection(sp_elements, slide_w=0, slide_h=0, verbose=False,
       B) Spatial band clustering — cluster body shapes into bands along the
          primary axis using gap analysis.
 
-    orig_idx_map: optional {id(el) → int} mapping each element to its
-        original XML position in spTree.  Passed through to
-        _create_composite_grpSp so the z-order can be restored at output.
+    Elements are expected to already carry ``_origIdx`` attributes (tagged
+    by find_repeating_structure).  These survive deepcopy into CompositeBands.
 
     Returns (virtual_groups, originals) or (None, None).
     """
@@ -798,18 +796,23 @@ def _try_composite_detection(sp_elements, slide_w=0, slide_h=0, verbose=False,
             non_empty = sum(1 for b in bands if b)
             if non_empty >= max(2, n_stages * 0.7):
                 vgroups = []
+                consumed_ids = set()
                 for band_els in bands:
                     if not band_els:
                         continue
-                    vg = _create_composite_grpSp(band_els, orig_idx_map)
+                    vg = _create_composite_grpSp(band_els)
                     if vg is not None:
                         vgroups.append(vg)
+                        for el in band_els:
+                            consumed_ids.add(id(el))
                 if len(vgroups) >= 2:
                     if verbose:
                         print(f"  Composite detection (markers): {n_stages} stages "
                               f"from {len(valid)} shapes, "
                               f"{len(marker_idx)} markers on {axis}-axis")
-                    return vgroups, sp_elements
+                    consumed = [el for el in sp_elements
+                                if id(el) in consumed_ids]
+                    return vgroups, consumed
 
     # ── Strategy B: Spatial Band Clustering (fallback) ──
     # Try both axes; for each, find the K that best separates bands.
@@ -869,14 +872,22 @@ def _try_composite_detection(sp_elements, slide_w=0, slide_h=0, verbose=False,
             band_els = [valid[i] for i in band_indices]
             if not band_els:
                 continue
-            vg = _create_composite_grpSp(band_els, orig_idx_map)
+            vg = _create_composite_grpSp(band_els)
             if vg is not None:
                 vgroups.append(vg)
         if len(vgroups) >= 2:
             if verbose:
                 print(f"  Composite detection (bands): {len(vgroups)} stages "
                       f"from {len(valid)} shapes on {axis}-axis")
-            return vgroups, sp_elements
+            # Return only elements that ended up in bands (all valid in
+            # Strategy B), not elements filtered by size/area.
+            consumed_ids = set()
+            for band_indices in bands:
+                for i in band_indices:
+                    consumed_ids.add(id(valid[i]))
+            consumed = [el for el in sp_elements
+                        if id(el) in consumed_ids]
+            return vgroups, consumed
 
     return None, None
 
@@ -1641,20 +1652,18 @@ def find_repeating_structure(sp_tree, slide_w=0, slide_h=0):
             ec_originals = [s.element for s in _ec_stages]
             # Composite detection: many bare sp may be composite stages
             if not _sp_is_radial and len(ec_originals) >= 8:
-                comp, _ = _try_composite_detection(ec_originals, slide_w, slide_h,
-                                                       orig_idx_map=_orig_idx_map)
+                comp, consumed = _try_composite_detection(ec_originals, slide_w, slide_h)
                 if comp is not None:
                     wrapper = _make_virtual_wrapper(comp)
-                    return wrapper, True, ec_originals
+                    return wrapper, True, consumed
             wrapper = _make_virtual_wrapper(ec_originals)
             return wrapper, True, ec_originals
         # Composite detection: many bare sp may be composite stages
         if not _sp_is_radial and len(best_sp_originals) >= 8:
-            comp, _ = _try_composite_detection(best_sp_originals, slide_w, slide_h,
-                                                       orig_idx_map=_orig_idx_map)
+            comp, consumed = _try_composite_detection(best_sp_originals, slide_w, slide_h)
             if comp is not None:
                 wrapper = _make_virtual_wrapper(comp)
-                return wrapper, True, best_sp_originals
+                return wrapper, True, consumed
         # Wrap sp elements as virtual wrapper (unit_tag will be "sp")
         wrapper = _make_virtual_wrapper(best_sp_originals)
         return wrapper, True, best_sp_originals
@@ -1713,11 +1722,10 @@ def find_repeating_structure(sp_tree, slide_w=0, slide_h=0):
         ec_originals = [s.element for s in _ec_stages]
         # Composite detection: many bare sp may be composite stages
         if len(ec_originals) >= 8:
-            comp, _ = _try_composite_detection(ec_originals, slide_w, slide_h,
-                                                       orig_idx_map=_orig_idx_map)
+            comp, consumed = _try_composite_detection(ec_originals, slide_w, slide_h)
             if comp is not None:
                 wrapper = _make_virtual_wrapper(comp)
-                return wrapper, True, ec_originals
+                return wrapper, True, consumed
         wrapper = _make_virtual_wrapper(ec_originals)
         return wrapper, True, ec_originals
 
@@ -2273,6 +2281,8 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
     # ── Early radial check (before grid detection) ──
     # Radial layouts can appear grid-like (e.g., 4 cards in 2×2).
     # Check radial signal first to prevent false grid detection.
+    # BUT: validate with circle-fit quality — 3D perspective funnels/pyramids
+    # have alternating offsets that fool the ML classifier into saying "radial".
     _early_radial = False
     try:
         from type_geometry import infer_fine_type_early, _TYPE_AXIS_MAP
@@ -2282,10 +2292,54 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
         if _early_type and _early_type.confidence >= 0.7:
             _mapped = _TYPE_AXIS_MAP.get(_early_type.fine_type)
             if _mapped == "radial":
-                _early_radial = True
-                if verbose:
-                    print(f"  Early radial detected: {_early_type.fine_type} "
-                          f"(conf={_early_type.confidence:.2f}), skipping grid check")
+                # Validate: stages must actually lie on a circle
+                _fitted_early = _circle_fit_center(desc.units)
+                _radial_valid = False
+                if _fitted_early and len(desc.units) >= 3:
+                    import numpy as _np_early
+                    _radii_early = [math.hypot(u.x + u.cx // 2 - _fitted_early[0],
+                                               u.y + u.cy // 2 - _fitted_early[1])
+                                    for u in desc.units]
+                    _r_cv_early = (_np_early.std(_radii_early) /
+                                   _np_early.mean(_radii_early)
+                                   if _np_early.mean(_radii_early) > 0 else 999)
+                    _radial_valid = (_r_cv_early < 0.15)
+
+                    # Additional check: if stages taper (widths or heights
+                    # monotonically change along one spatial axis), this is
+                    # a linear layout with perspective, not truly radial.
+                    # Funnels/pyramids trigger this — their 3D offsets can
+                    # accidentally fit a circle.
+                    if _radial_valid:
+                        _by_y = sorted(desc.units, key=lambda u: u.y)
+                        _by_x = sorted(desc.units, key=lambda u: u.x)
+                        _cxs_by_y = [u.cx for u in _by_y]
+                        _cys_by_x = [u.cy for u in _by_x]
+                        _cx_mono = _is_monotonic(_cxs_by_y)
+                        _cy_mono = _is_monotonic(_cys_by_x)
+                        _cx_var = (max(_cxs_by_y) - min(_cxs_by_y)) / max(1, sum(_cxs_by_y) / len(_cxs_by_y))
+                        _cy_var = (max(_cys_by_x) - min(_cys_by_x)) / max(1, sum(_cys_by_x) / len(_cys_by_x))
+                        # Taper = monotonic + >5% variation
+                        if (_cx_mono and _cx_var > 0.05) or (_cy_mono and _cy_var > 0.05):
+                            _radial_valid = False
+                            if verbose:
+                                _taper_axis = "Y" if (_cx_mono and _cx_var > 0.05) else "X"
+                                print(f"  Radial rejected (taper along {_taper_axis}): "
+                                      f"cx_mono={_cx_mono} cx_var={_cx_var:.3f}, "
+                                      f"cy_mono={_cy_mono} cy_var={_cy_var:.3f}")
+                elif _fitted_early:
+                    _radial_valid = (_early_type.confidence >= 0.95)
+
+                if _radial_valid:
+                    _early_radial = True
+                    if verbose:
+                        print(f"  Early radial detected: {_early_type.fine_type} "
+                              f"(conf={_early_type.confidence:.2f}), skipping grid check")
+                elif verbose:
+                    _cv_str = f"{_r_cv_early:.3f}" if '_r_cv_early' in dir() else "N/A"
+                    print(f"  Early radial rejected: {_early_type.fine_type} "
+                          f"(conf={_early_type.confidence:.2f}), radius CV={_cv_str} "
+                          f"> 0.15 — not a true radial")
     except ImportError:
         pass
 
@@ -2503,6 +2557,12 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
             body_p_avg = _p_size(desc.units[0])
         desc.overlap_ratio = (sum(overlaps) / len(overlaps)) / body_p_avg if body_p_avg > 0 else 0.0
 
+        # Per-pair overlap ratios: overlap_i / cy_i (fraction of current stage height)
+        desc.overlap_ratios = []
+        for i, ovlp in enumerate(overlaps):
+            cy_i = _p_size(desc.units[i])
+            desc.overlap_ratios.append(ovlp / cy_i if cy_i > 0 else 0.0)
+
     # Cap transition ratio: only learn if cross-axis has taper (not pattern)
     if not _is_cross_pattern:
         _learn_cap_transition_ratio(desc, parent_grp)
@@ -2542,21 +2602,60 @@ def learn(parent_grp, source_template: str = "", source_slide: int = 0,
         if type_inf and type_inf.confidence >= 0.7:
             desc.fine_type = type_inf.fine_type
             desc.type_confidence = type_inf.confidence
-            # Set axis to radial if type inference says so
+            # Set axis to radial if type inference says so, but validate
+            # with circle-fit quality first.  ML classifiers can misidentify
+            # 3D perspective funnels/pyramids as radial because the
+            # alternating offsets look like circular placement.
             from type_geometry import _TYPE_AXIS_MAP
             mapped_axis = _TYPE_AXIS_MAP.get(type_inf.fine_type)
             if mapped_axis == "radial":
-                desc.axis = "radial"
-                # Fix 1: Circle-fit center for radial templates.
-                # The linear median formula is wrong for radial — use
-                # least-squares circle fit through stage bbox centers.
                 fitted = _circle_fit_center(desc.units)
-                if fitted:
-                    desc.canonical_geometry["visual_center"] = {
-                        "x": fitted[0], "y": fitted[1]}
-                    if verbose:
-                        print(f"  Circle-fit center: ({fitted[0]}, {fitted[1]}) "
-                              f"R={fitted[2]:.0f}")
+                # Validate: compute radius CV (coefficient of variation).
+                # True radial layouts have CV < 0.10.  Funnels/pyramids
+                # with alternating offsets have CV >> 0.10.
+                _accept_radial = False
+                if fitted and len(desc.units) >= 3:
+                    _cx, _cy, _R = fitted
+                    import numpy as _np
+                    _radii = [math.hypot(u.x + u.cx // 2 - _cx,
+                                         u.y + u.cy // 2 - _cy)
+                              for u in desc.units]
+                    _r_cv = (_np.std(_radii) / _np.mean(_radii)
+                             if _np.mean(_radii) > 0 else 999)
+                    if _r_cv < 0.15:
+                        _accept_radial = True
+                        # Taper check: monotonic size change along one axis
+                        # indicates a linear layout with perspective, not radial
+                        _by_y2 = sorted(desc.units, key=lambda u: u.y)
+                        _by_x2 = sorted(desc.units, key=lambda u: u.x)
+                        _cxs2 = [u.cx for u in _by_y2]
+                        _cys2 = [u.cy for u in _by_x2]
+                        _cx_m2 = _is_monotonic(_cxs2)
+                        _cy_m2 = _is_monotonic(_cys2)
+                        _cx_v2 = (max(_cxs2) - min(_cxs2)) / max(1, sum(_cxs2) / len(_cxs2))
+                        _cy_v2 = (max(_cys2) - min(_cys2)) / max(1, sum(_cys2) / len(_cys2))
+                        if (_cx_m2 and _cx_v2 > 0.05) or (_cy_m2 and _cy_v2 > 0.05):
+                            _accept_radial = False
+                            if verbose:
+                                print(f"  Radial override rejected (taper): "
+                                      f"cx_mono={_cx_m2} cx_var={_cx_v2:.3f}, "
+                                      f"cy_mono={_cy_m2} cy_var={_cy_v2:.3f}")
+                    elif verbose:
+                        print(f"  Radial override rejected: radius CV={_r_cv:.3f} "
+                              f"> 0.15 (ML said {type_inf.fine_type}, "
+                              f"keeping axis={desc.axis})")
+                elif fitted:
+                    # < 3 units: accept if ML confidence is very high
+                    _accept_radial = (type_inf.confidence >= 0.95)
+
+                if _accept_radial:
+                    desc.axis = "radial"
+                    if fitted:
+                        desc.canonical_geometry["visual_center"] = {
+                            "x": fitted[0], "y": fitted[1]}
+                        if verbose:
+                            print(f"  Circle-fit center: ({fitted[0]}, {fitted[1]}) "
+                                  f"R={fitted[2]:.0f}")
             # Extract type-specific geometry (cycle_*, arc_* fields for radials)
             # For radial: runs AFTER circle-fit so angles/radii use correct center.
             type_data = detect_type_geometry(
@@ -2911,6 +3010,7 @@ def _compute_canonical_geometry(desc, _p_pos, _p_size, _c_pos, _c_size,
         "spacing_mode": spacing_mode,
         "spacing_ratios": spacing_ratios,
         "overlap_ratio": desc.overlap_ratio,
+        "overlap_ratios": desc.overlap_ratios,
         "envelope": envelope,
         "z_order_rule": z_order_rule,
         "raw_positions": raw_positions,

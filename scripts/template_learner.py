@@ -2885,6 +2885,14 @@ def learn_template(pptx_path: str, template_name: str = None,
     parent_grp, is_virtual, original_elements = find_repeating_structure(
         sp_tree, slide_w=slide_w, slide_h=slide_h)
 
+    # Clean up temporary _origIdx tags from the live spTree.
+    # find_repeating_structure tags every child for z-order preservation;
+    # the tags survive deepcopy into VirtualWrapper/CompositeBand children,
+    # so the originals on the live slide are no longer needed.
+    for _el in sp_tree:
+        if _el.get('_origIdx') is not None:
+            del _el.attrib['_origIdx']
+
     # Phase 1B: Detect identity passthrough (Strategy 5 fired)
     identity_passthrough = False
     if parent_grp is None:
