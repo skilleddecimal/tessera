@@ -36,6 +36,9 @@ from repeat_family_detector import (
     detect_families, compute_family_target_count, scale_companion_family,
     extract_stage_positions
 )
+from template_generator import (
+    _is_composite_band, _read_group_xfrm, _apply_group_transform_to_child,
+)
 # radial_engine is retained for detection/analysis but no longer used in generation.
 # Generation is fully handled by the governance-tactical path in layout_descriptor.
 
@@ -791,13 +794,71 @@ class AutoScaler:
                 ext_el.set('cy', str(new_ext_cy))
 
         if is_virtual:
-            # Virtual wrapper: extract generated units and insert them
-            # directly into sp_tree, replacing the original stage groups.
+            # Virtual wrapper: extract generated units, flatten CompositeBands
+            # back to individual shapes, and restore source z-order.
             generated_units = [
                 u for u in new_parent
                 if (u.tag.split('}')[-1] if '}' in u.tag else u.tag)
                 not in ('nvGrpSpPr', 'grpSpPr')
             ]
+
+            # Flatten CompositeBands → individual shapes with _origIdx
+            wrapper_xf = _read_group_xfrm(new_parent)
+            flattened_stage_els = []
+            for gu in generated_units:
+                gu_tag = gu.tag.split('}')[-1] if '}' in gu.tag else gu.tag
+                if gu_tag == 'grpSp' and _is_composite_band(gu):
+                    band_xf = _read_group_xfrm(gu)
+                    for grandchild in list(gu):
+                        gc_tag = grandchild.tag.split('}')[-1] if '}' in grandchild.tag else grandchild.tag
+                        if gc_tag in ('nvGrpSpPr', 'grpSpPr'):
+                            continue
+                        gc = deepcopy(grandchild)
+                        # Apply CompositeBand transform if non-identity
+                        if band_xf:
+                            _apply_group_transform_to_child(
+                                gc, band_xf['off_x'], band_xf['off_y'],
+                                band_xf['ext_cx'], band_xf['ext_cy'],
+                                band_xf['ch_off_x'], band_xf['ch_off_y'],
+                                band_xf['ch_ext_cx'], band_xf['ch_ext_cy'])
+                        # Apply VirtualWrapper transform if non-identity
+                        if wrapper_xf:
+                            _apply_group_transform_to_child(
+                                gc, wrapper_xf['off_x'], wrapper_xf['off_y'],
+                                wrapper_xf['ext_cx'], wrapper_xf['ext_cy'],
+                                wrapper_xf['ch_off_x'], wrapper_xf['ch_off_y'],
+                                wrapper_xf['ch_ext_cx'], wrapper_xf['ch_ext_cy'])
+                        flattened_stage_els.append(gc)
+                else:
+                    # Regular child (sp, cxnSp, etc.): keep as-is
+                    el = deepcopy(gu)
+                    if wrapper_xf:
+                        _apply_group_transform_to_child(
+                            el, wrapper_xf['off_x'], wrapper_xf['off_y'],
+                            wrapper_xf['ext_cx'], wrapper_xf['ext_cy'],
+                            wrapper_xf['ch_off_x'], wrapper_xf['ch_off_y'],
+                            wrapper_xf['ch_ext_cx'], wrapper_xf['ch_ext_cy'])
+                    flattened_stage_els.append(el)
+
+            # Sort by _origIdx to restore source z-order (back-to-front
+            # interleaving for 3D templates like pyramids).
+            has_indices = any(el.get('_origIdx') is not None
+                             for el in flattened_stage_els)
+            if has_indices:
+                max_idx = max((int(el.get('_origIdx'))
+                               for el in flattened_stage_els
+                               if el.get('_origIdx') is not None),
+                              default=0) + 1
+                flattened_stage_els.sort(
+                    key=lambda el: (int(el.get('_origIdx'))
+                                    if el.get('_origIdx') is not None
+                                    else max_idx))
+
+            # Strip _origIdx attributes from output
+            for el in flattened_stage_els:
+                if el.get('_origIdx') is not None:
+                    del el.attrib['_origIdx']
+
             inserted = False
 
             for top_el in sp_tree:
@@ -823,8 +884,8 @@ class AutoScaler:
                 if is_stage:
                     if not inserted:
                         inserted = True
-                        for gu in generated_units:
-                            out_sp_tree.append(gu)
+                        for el in flattened_stage_els:
+                            out_sp_tree.append(el)
                     continue
                 else:
                     out_sp_tree.append(deepcopy(top_el))
