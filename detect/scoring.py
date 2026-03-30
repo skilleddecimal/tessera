@@ -12,6 +12,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from collections import Counter
+
 from .types import BBox, CandidateGrouping, ElementRecord
 
 
@@ -145,8 +147,10 @@ def _fit_radial(centers: List[Tuple[float, float]]) -> Dict[str, Any]:
         return {'r2': 0.0, 'axis': 'radial', 'params': {}}
 
     # Radius regularity: coefficient of variation
+    # CV naturally ranges 0 (perfect circle) to 1+ (scattered).
+    # No arbitrary multiplier — CV is self-normalizing.
     r_cv = float(np.std(radii) / mean_r) if mean_r > 0 else 1.0
-    radius_score = 1.0 / (1.0 + r_cv * 5)  # Penalize radius variation
+    radius_score = 1.0 / (1.0 + r_cv)
 
     # Angular regularity: are angles evenly spaced?
     angles = np.arctan2(ys - cy_mean, xs - cx_mean)
@@ -159,7 +163,7 @@ def _fit_radial(centers: List[Tuple[float, float]]) -> Dict[str, Any]:
     mean_gap = float(np.mean(all_gaps))
     if mean_gap > 0:
         gap_cv = float(np.std(all_gaps) / mean_gap)
-        angular_score = 1.0 / (1.0 + gap_cv * 3)
+        angular_score = 1.0 / (1.0 + gap_cv)
     else:
         angular_score = 0.0
 
@@ -181,6 +185,7 @@ def _fit_grid(centers: List[Tuple[float, float]]) -> Dict[str, Any]:
     """Fit a grid pattern: stages arranged in rows and columns.
 
     Detects natural row/column structure by clustering X and Y coordinates.
+    Requires >=2 rows AND >=2 columns (mathematical minimum for a grid).
     """
     if len(centers) < 4:
         return {'r2': 0.0, 'axis': 'grid', 'params': {}}
@@ -211,8 +216,10 @@ def _fit_grid(centers: List[Tuple[float, float]]) -> Dict[str, Any]:
     avg_gap = (avg_col_gap + avg_row_gap) / 2.0
 
     if avg_gap > 0:
+        # mean_snap_dist is already normalized by avg_gap (0 = on grid,
+        # 1 = one full cell off). No arbitrary multiplier needed.
         mean_snap_dist = total_dist / len(centers) / avg_gap
-        snap_score = 1.0 / (1.0 + mean_snap_dist * 5)
+        snap_score = 1.0 / (1.0 + mean_snap_dist)
     else:
         snap_score = 0.0
 
@@ -238,7 +245,12 @@ def _fit_grid(centers: List[Tuple[float, float]]) -> Dict[str, Any]:
 def _find_grid_lines(values: np.ndarray) -> List[float]:
     """Find grid line positions by clustering 1D values.
 
-    Uses the same data-derived gap approach: median gap × 2 as boundary.
+    Uses gap analysis to distinguish "same-line" positions (near-zero gap)
+    from "different-line" positions (significant gap). The boundary between
+    these two populations is data-derived using the gap-of-gaps method.
+
+    Special case: when all gaps are similar (uniform spacing), each unique
+    position is its own grid line — this IS what a regular grid looks like.
     """
     sorted_vals = np.sort(values)
     if len(sorted_vals) < 2:
@@ -248,17 +260,45 @@ def _find_grid_lines(values: np.ndarray) -> List[float]:
     if len(gaps) == 0 or np.max(gaps) == 0:
         return [float(np.mean(sorted_vals))]
 
-    median_gap = float(np.median(gaps))
-    if median_gap == 0:
-        non_zero = gaps[gaps > 0]
-        median_gap = float(np.mean(non_zero)) if len(non_zero) > 0 else 1.0
+    # Check for uniform spacing: if the coefficient of variation of gaps
+    # is low, all gaps are similar — each value is a separate grid line.
+    # CV is self-normalizing: CV < 0.5 means std is less than half the mean.
+    non_zero_gaps = gaps[gaps > 0]
+    if len(non_zero_gaps) >= 2:
+        gap_mean = float(np.mean(non_zero_gaps))
+        gap_std = float(np.std(non_zero_gaps))
+        gap_cv = gap_std / gap_mean if gap_mean > 0 else 0.0
+        if gap_cv < 0.5:
+            # Uniform spacing — each position cluster is a grid line.
+            # Still cluster near-identical values (e.g., floating point jitter)
+            # using a tight boundary: the minimum non-zero gap / 2
+            tight_boundary = float(np.min(non_zero_gaps)) / 2.0
+            clusters: List[List[float]] = [[float(sorted_vals[0])]]
+            for i in range(len(gaps)):
+                if gaps[i] > tight_boundary:
+                    clusters.append([])
+                clusters[-1].append(float(sorted_vals[i + 1]))
+            return [sum(c) / len(c) for c in clusters]
 
-    boundary = median_gap * 2.0
+    # Non-uniform gaps: use gap-of-gaps to find the boundary between
+    # "within-line" gaps and "between-line" gaps.
+    sorted_gaps = np.sort(gaps)
+    best_jump = 0.0
+    best_boundary = None
+    for k in range(len(sorted_gaps) - 1):
+        jump = sorted_gaps[k + 1] - sorted_gaps[k]
+        if jump > best_jump:
+            best_jump = jump
+            best_boundary = (sorted_gaps[k] + sorted_gaps[k + 1]) / 2.0
 
-    # Cluster values
-    clusters: List[List[float]] = [[float(sorted_vals[0])]]
+    if best_boundary is None:
+        # No gap structure found — treat each value as its own line
+        return [float(v) for v in sorted_vals]
+
+    # Cluster values: gaps above boundary start new clusters
+    clusters = [[float(sorted_vals[0])]]
     for i in range(len(gaps)):
-        if gaps[i] > boundary:
+        if gaps[i] > best_boundary:
             clusters.append([])
         clusters[-1].append(float(sorted_vals[i + 1]))
 
@@ -266,21 +306,137 @@ def _find_grid_lines(values: np.ndarray) -> List[float]:
     return [sum(c) / len(c) for c in clusters]
 
 
+def _size_progression_score(bboxes: List[BBox]) -> float:
+    """Score intentional size variation across stages.
+
+    Detects three patterns (Rule 5):
+    - Monotonic progression (tapering/expanding)
+    - Repeating cycle (alternating large/small)
+    - Constant size (all same)
+
+    Returns 0.0-1.0: 1.0 = perfectly consistent size pattern.
+    """
+    areas = [b.area for b in bboxes if b.area > 0]
+    if len(areas) < 3:
+        return 0.0
+
+    # Pattern 1: All same size (CV near zero)
+    mean_area = sum(areas) / len(areas)
+    if mean_area > 0:
+        area_cv = math.sqrt(sum((a - mean_area)**2 for a in areas) / len(areas)) / mean_area
+    else:
+        area_cv = 0.0
+    if area_cv < 0.1:
+        return 0.3  # constant size — weak but valid signal
+
+    # Pattern 2: Monotonic increase or decrease
+    diffs = [areas[i + 1] - areas[i] for i in range(len(areas) - 1)]
+    increasing = all(d >= 0 for d in diffs)
+    decreasing = all(d <= 0 for d in diffs)
+
+    if increasing or decreasing:
+        abs_diffs = [abs(d) for d in diffs if d != 0]
+        if not abs_diffs:
+            return 0.3  # all same size
+        # Check: is this "mostly constant with one outlier"?
+        # If most diffs are zero and only 1-2 are non-zero, it's not
+        # a true progression — it's constant + noise.
+        n_nonzero = len(abs_diffs)
+        n_total = len(diffs)
+        active_ratio = n_nonzero / n_total
+        if active_ratio < 0.5:
+            # Fewer than half the steps have actual change = not a progression
+            return 0.3
+        md = sum(abs_diffs) / len(abs_diffs)
+        variance = sum((d - md) ** 2 for d in abs_diffs) / len(abs_diffs)
+        cv = math.sqrt(variance) / md if md > 0 else 0.0
+        return 1.0 / (1.0 + cv)
+
+    # Pattern 3: Repeating cycle (e.g., large/small/large/small)
+    # Try cycle periods from 2 to len/2
+    best_cycle_score = 0.0
+    for period in range(2, len(areas) // 2 + 1):
+        if len(areas) % period != 0 and len(areas) % period > period // 2:
+            # Allow incomplete last cycle only if > half filled
+            pass
+        # Extract one cycle and check if it repeats
+        cycle = areas[:period]
+        residuals = []
+        for i, a in enumerate(areas):
+            expected = cycle[i % period]
+            if expected > 0:
+                residuals.append(abs(a - expected) / expected)
+        if residuals:
+            mean_residual = sum(residuals) / len(residuals)
+            cycle_score = 1.0 / (1.0 + mean_residual)
+            if cycle_score > best_cycle_score:
+                best_cycle_score = cycle_score
+
+    if best_cycle_score > 0.5:
+        return best_cycle_score * 0.8  # repeating cycle slightly below monotonic
+
+    # Pattern 4: Check width/height separately (tapering in one dimension)
+    widths = [b.cx for b in bboxes if b.cx > 0]
+    heights = [b.cy for b in bboxes if b.cy > 0]
+    for vals in [widths, heights]:
+        if len(vals) >= 3:
+            vdiffs = [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
+            if all(d >= 0 for d in vdiffs) or all(d <= 0 for d in vdiffs):
+                return 0.5  # partial progression
+
+    return 0.0
+
+
 def _fit_freeform(centers: List[Tuple[float, float]]) -> Dict[str, Any]:
     """Freeform fallback: no specific pattern, just use raw positions.
 
-    Always returns a low but non-zero score as the ultimate fallback.
-    Score is based on the coverage and non-overlap of the elements.
+    Score is derived from the data: measures how well-distributed the
+    elements are (non-overlapping, good spread). Higher spread relative
+    to element count = more intentional layout.
     """
     if len(centers) < 2:
         return {'r2': 0.0, 'axis': 'freeform', 'params': {}}
 
-    # Freeform gets a base score that's lower than any good pattern fit
-    # but non-zero so it can win if nothing else fits
+    # Data-derived score: compute the average nearest-neighbor distance
+    # normalized by the bounding box diagonal. Well-distributed elements
+    # have high normalized NND; clustered elements have low NND.
+    xs = np.array([c[0] for c in centers])
+    ys = np.array([c[1] for c in centers])
+    bbox_diag = math.sqrt(float(np.ptp(xs))**2 + float(np.ptp(ys))**2)
+
+    if bbox_diag == 0:
+        return {'r2': 0.0, 'axis': 'freeform', 'params': {}}
+
+    nn_dists = []
+    for i in range(len(centers)):
+        min_d = float('inf')
+        for j in range(len(centers)):
+            if i != j:
+                d = math.sqrt((centers[i][0] - centers[j][0])**2 +
+                              (centers[i][1] - centers[j][1])**2)
+                min_d = min(min_d, d)
+        nn_dists.append(min_d)
+
+    avg_nnd = sum(nn_dists) / len(nn_dists)
+    # Normalize: expected NND for random uniform distribution in a square
+    # of side L with N points is approximately L / (2 * sqrt(N)).
+    # Using bbox diagonal as L proxy.
+    expected_nnd = bbox_diag / (2.0 * math.sqrt(len(centers)))
+    # Ratio of actual to expected: >1 = regular, <1 = clustered
+    nnd_ratio = avg_nnd / expected_nnd if expected_nnd > 0 else 0.0
+
+    # Convert to 0-1 score. Freeform should always score below a good
+    # structured pattern. Cap at the reciprocal of pattern count (1/4 = 0.25)
+    # since we have 4 pattern models and freeform is the weakest signal.
+    # Cap freeform score: a well-distributed freeform layout should
+    # still score below any structured pattern. Use 0.25 as ceiling
+    # (1/4 — mathematical: one of 4 pattern types is the least structured).
+    r2 = min(nnd_ratio / (1.0 + nnd_ratio), 0.25)
+
     return {
-        'r2': 0.1,
+        'r2': r2,
         'axis': 'freeform',
-        'params': {'positions': centers}
+        'params': {'positions': centers, 'nnd_ratio': nnd_ratio}
     }
 
 
@@ -318,9 +474,59 @@ def score_and_select(candidates: List[CandidateGrouping],
         (best_candidate, top_alternatives) — best has pattern_type/score filled in.
         Returns (None, []) if no viable candidate found.
     """
-    scored: List[CandidateGrouping] = []
+    # PASS 1: Compute all component values for every candidate.
+    # We need to see the full distribution before we can derive weights.
+    component_data: List[Dict[str, Any]] = []
+    el_map = {el.index: el for el in elements}
 
+    # Generate refinement candidates: for each candidate with >=4 stages,
+    # try removing the single element whose removal most improves the
+    # pattern fit. This handles cases like a center element in a radial
+    # ring or a title mixed in with content stages.
+    refined: List[CandidateGrouping] = []
     for cand in candidates:
+        if len(cand.stage_indices) < 4:
+            continue
+        centers = _stage_centers(cand, elements)
+        if len(centers) < 4:
+            continue
+        # Score the full candidate
+        base_r2 = 0.0
+        for _, fit_fn in _PATTERN_MODELS:
+            r = fit_fn(centers)
+            base_r2 = max(base_r2, r['r2'])
+        # Try removing each stage and see if pattern improves
+        best_improvement = 0.0
+        best_drop_idx = -1
+        for drop in range(len(cand.stage_indices)):
+            sub_stages = [s for i, s in enumerate(cand.stage_indices) if i != drop]
+            sub_centers = _stage_centers(
+                CandidateGrouping(stage_indices=sub_stages, similarity_type='', similarity_score=0.0),
+                elements)
+            if len(sub_centers) < 2:
+                continue
+            sub_r2 = 0.0
+            for _, fit_fn in _PATTERN_MODELS:
+                r = fit_fn(sub_centers)
+                sub_r2 = max(sub_r2, r['r2'])
+            improvement = sub_r2 - base_r2
+            if improvement > best_improvement:
+                best_improvement = improvement
+                best_drop_idx = drop
+        # Only create refinement if dropping one stage meaningfully improves fit
+        # "Meaningfully" = improvement exceeds the per-stage contribution
+        # (1/N of the base score). This is data-derived from the candidate itself.
+        if best_drop_idx >= 0 and best_improvement > base_r2 / len(cand.stage_indices):
+            sub_stages = [s for i, s in enumerate(cand.stage_indices) if i != best_drop_idx]
+            refined.append(CandidateGrouping(
+                stage_indices=sub_stages,
+                similarity_type=cand.similarity_type + '_refined',
+                similarity_score=cand.similarity_score,
+            ))
+
+    all_candidates = list(candidates) + refined
+
+    for cand in all_candidates:
         centers = _stage_centers(cand, elements)
         if len(centers) < 2:
             continue
@@ -335,33 +541,104 @@ def score_and_select(candidates: List[CandidateGrouping],
                 best_pattern = result
                 best_pattern_name = pattern_name
 
-        # Combined score = similarity × pattern quality × stage count bonus
-        # Stage count bonus: more stages = stronger signal (logarithmic)
         n_stages = len(cand.stage_indices)
-        count_bonus = math.log2(n_stages) / math.log2(20)  # normalize: 20 stages → 1.0
-        count_bonus = min(count_bonus, 1.0)
+        # Log-scale bonus: >=2 stages required (mathematical identity).
+        # log2(n)/log2(n+1) ranges from 0.63 (n=2) to ~1.0 (large n).
+        count_bonus = math.log2(n_stages) / math.log2(n_stages + 1)
 
-        # Coverage: what fraction of the slide do the stages cover?
         bboxes = _stage_bboxes(cand, elements)
         total_stage_area = sum(b.area for b in bboxes)
         slide_area = float(slide_w) * float(slide_h)
-        coverage = total_stage_area / slide_area if slide_area > 0 else 0.0
-        coverage = min(coverage, 1.0)
+        coverage = min(total_stage_area / slide_area if slide_area > 0 else 0.0, 1.0)
 
-        combined = (cand.similarity_score * 0.3
-                    + best_pattern['r2'] * 0.4
-                    + count_bonus * 0.15
-                    + coverage * 0.15)
+        # Size progression bonus (Layer 1): monotonic size change is a
+        # POSITIVE signal for linear patterns (tapering/expanding designs).
+        size_prog_bonus = _size_progression_score(bboxes)
 
-        cand.pattern_type = best_pattern_name
-        cand.pattern_score = best_pattern['r2']
-        cand.pattern_params = best_pattern['params']
+        # Stage homogeneity: what fraction of stage elements share the
+        # dominant structural fingerprint? A candidate where all stages
+        # have the same structure is more likely correct than one mixing
+        # different element types. Data-derived from the candidate itself.
+        from .candidates import _structural_fingerprint
+        stage_fps = []
+        for stage in cand.stage_indices:
+            for idx in stage:
+                if idx in el_map:
+                    stage_fps.append(_structural_fingerprint(el_map[idx]))
+                    break  # one representative per stage
+        if stage_fps:
+            dominant_count = Counter(stage_fps).most_common(1)[0][1]
+            homogeneity = dominant_count / len(stage_fps)
+        else:
+            homogeneity = 0.0
+
+        component_data.append({
+            'cand': cand,
+            'pattern_name': best_pattern_name,
+            'pattern': best_pattern,
+            'components': [
+                cand.similarity_score,   # 0: similarity
+                best_pattern['r2'],      # 1: pattern quality
+                count_bonus,             # 2: stage count
+                coverage,                # 3: coverage
+                size_prog_bonus,         # 4: size progression
+                homogeneity,             # 5: stage homogeneity
+            ],
+        })
+
+    if not component_data:
+        return None, []
+
+    # PASS 2: Derive weights from the data — signals that discriminate
+    # between candidates get higher weight. Signals that are uniform across
+    # all candidates don't help pick a winner, so they get low weight.
+    # This is variance-based weighting (Rule 12: from the slide's own data).
+    #
+    # Entropy regularization: blend variance-derived weights with uniform
+    # weights to prevent any single signal from dominating. The blend
+    # ratio is data-derived: more candidates → more reliable variance
+    # estimates → less regularization needed.
+    n_components = 6
+    uniform_weight = 1.0 / n_components
+
+    variances = []
+    for i in range(n_components):
+        vals = [d['components'][i] for d in component_data]
+        mean_v = sum(vals) / len(vals) if vals else 0.0
+        var_v = sum((v - mean_v) ** 2 for v in vals) / len(vals) if vals else 0.0
+        variances.append(var_v)
+
+    total_var = sum(variances)
+    if total_var > 0:
+        raw_weights = [v / total_var for v in variances]
+        # Regularization strength: 1/sqrt(N_candidates). More candidates
+        # = more reliable variance = less regularization. This is the
+        # standard shrinkage estimator from statistics.
+        n_cands = len(component_data)
+        reg_strength = 1.0 / math.sqrt(max(n_cands, 1))
+        weights = [
+            (1.0 - reg_strength) * rw + reg_strength * uniform_weight
+            for rw in raw_weights
+        ]
+        # Renormalize
+        w_sum = sum(weights)
+        weights = [w / w_sum for w in weights]
+    else:
+        # All candidates identical on all signals — equal weight
+        weights = [uniform_weight] * n_components
+
+    # PASS 3: Compute combined scores with data-derived weights.
+    scored: List[CandidateGrouping] = []
+    for d in component_data:
+        cand = d['cand']
+        combined = sum(w * c for w, c in zip(weights, d['components']))
+
+        cand.pattern_type = d['pattern_name']
+        cand.pattern_score = d['pattern']['r2']
+        cand.pattern_params = d['pattern'].get('params', {})
         cand.combined_score = combined
 
         scored.append(cand)
-
-    if not scored:
-        return None, []
 
     # Sort by combined score descending
     scored.sort(key=lambda c: c.combined_score, reverse=True)

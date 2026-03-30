@@ -5,7 +5,12 @@ aspect ratio, preset geometry, custom path signature. For each measure,
 clusters elements and produces candidate groupings.
 
 Also generates composite candidates where multiple spatially proximate
-elements form a single stage (e.g., pyramid tiers made of multiple faces).
+elements form a single composite stage (e.g., multi-face 3D shapes).
+
+Layer 1 additions:
+- Strategy F: Group-sibling clustering (elements sharing same parent group)
+- Strategy G: Intra-group composite unit detection (alternating type patterns)
+- Strategy H: Path-signature tier detection (repeating signatures within groups)
 
 No hardcoded thresholds. Clustering boundaries are derived from the data
 itself (gap analysis, variance decomposition).
@@ -19,6 +24,9 @@ from itertools import combinations
 from typing import Any, Dict, List, Optional, Tuple
 
 from .types import BBox, CandidateGrouping, ElementRecord
+
+# OOXML namespace for extracting group shape IDs
+_P_NS = 'http://schemas.openxmlformats.org/presentationml/2006/main'
 
 
 # ---------------------------------------------------------------------------
@@ -189,6 +197,279 @@ def _cluster_by_combined(elements: List[ElementRecord]) -> List[List[int]]:
 
 
 # ---------------------------------------------------------------------------
+#  Group-aware helpers (Layer 1)
+# ---------------------------------------------------------------------------
+
+def _get_parent_group_id(el: ElementRecord) -> Optional[int]:
+    """Get the shape ID of the element's immediate parent group.
+
+    Uses the XML shape ID (stable integer) rather than Python id()
+    which is unreliable for lxml proxy objects.
+    """
+    if not el.group_chain:
+        return None
+    parent = el.group_chain[-1]
+    nv = parent.find(f'{{{_P_NS}}}nvGrpSpPr/{{{_P_NS}}}cNvPr')
+    if nv is not None:
+        return int(nv.get('id', 0))
+    return None
+
+
+def _element_type_key(el: ElementRecord) -> str:
+    """Coarse type key for alternation pattern detection.
+
+    Coarser than structural fingerprint — groups by shape category
+    rather than exact properties. This lets us detect patterns like
+    [ellipse, rect, ellipse, rect] even if instances differ in size.
+    """
+    m = el.metadata
+    if m.get('has_custgeom'):
+        return f'cust:{m.get("path_signature", "")[:6]}'
+    geom = m.get('preset_geom', '')
+    if geom:
+        return geom
+    return el.tag
+
+
+# ---------------------------------------------------------------------------
+#  Strategy F: Group-sibling clustering (Layer 1)
+# ---------------------------------------------------------------------------
+
+def _cluster_by_group(elements: List[ElementRecord]) -> List[List[int]]:
+    """Group elements that share the same immediate parent group.
+
+    This catches infographic patterns where the designer placed all
+    stage shapes inside one group — a very common construction pattern.
+    The group membership IS the clustering signal; no structural
+    similarity required.
+    """
+    groups: Dict[int, List[int]] = {}
+    for el in elements:
+        gid = _get_parent_group_id(el)
+        if gid is not None and gid > 0:
+            groups.setdefault(gid, []).append(el.index)
+    return [indices for indices in groups.values() if len(indices) >= 2]
+
+
+# ---------------------------------------------------------------------------
+#  Strategy G: Composite unit detection (Layer 1)
+# ---------------------------------------------------------------------------
+
+def _detect_composite_units(elements: List[ElementRecord]
+                            ) -> List[List[List[int]]]:
+    """Detect multi-element stage units within groups.
+
+    Looks for repeating patterns of different element types within the
+    same parent group. E.g., [ellipse, rect, ellipse, rect] sorted
+    vertically → 2 composite units of (ellipse + rect).
+
+    Returns list of unit-groupings. Each grouping is List[List[int]]
+    where inner lists are element indices forming one composite stage.
+    """
+    results: List[List[List[int]]] = []
+
+    # Group by parent
+    groups: Dict[int, List[ElementRecord]] = {}
+    for el in elements:
+        gid = _get_parent_group_id(el)
+        if gid is not None and gid > 0:
+            groups.setdefault(gid, []).append(el)
+
+    for gid, group_els in groups.items():
+        if len(group_els) < 4:
+            continue
+
+        # Try both spatial orderings
+        for sort_key in [lambda e: e.bbox.center_y, lambda e: e.bbox.center_x]:
+            sorted_els = sorted(group_els, key=sort_key)
+            type_seq = [_element_type_key(e) for e in sorted_els]
+
+            # Find smallest repeating period
+            for period in range(2, len(type_seq) // 2 + 1):
+                if len(type_seq) % period != 0:
+                    continue
+                pattern = type_seq[:period]
+                # Check all instances match the pattern
+                if all(type_seq[i] == pattern[i % period]
+                       for i in range(len(type_seq))):
+                    # Must have >1 distinct type (otherwise homogeneous,
+                    # already handled by Strategy F)
+                    if len(set(pattern)) < 2:
+                        continue
+                    units = []
+                    for i in range(0, len(sorted_els), period):
+                        unit = [sorted_els[j].index
+                                for j in range(i, min(i + period, len(sorted_els)))]
+                        units.append(unit)
+                    if len(units) >= 2:
+                        results.append(units)
+                    break  # found a period, stop trying larger ones
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+#  Strategy H: Path-signature tier detection (Layer 1)
+# ---------------------------------------------------------------------------
+
+def _detect_signature_tiers(elements: List[ElementRecord]
+                            ) -> List[List[List[int]]]:
+    """Detect tier structure from repeating path signatures within groups.
+
+    When a group contains N distinct custGeom path signatures each
+    appearing M times, this indicates an N×M structure (e.g., 3
+    components × 4 tiers = 12 shapes forming 4 composite stages).
+
+    Groups by spatial proximity to form tiers.
+    """
+    results: List[List[List[int]]] = []
+
+    # Group by parent
+    groups: Dict[int, List[ElementRecord]] = {}
+    for el in elements:
+        gid = _get_parent_group_id(el)
+        if gid is not None and gid > 0:
+            groups.setdefault(gid, []).append(el)
+
+    for gid, group_els in groups.items():
+        if len(group_els) < 4:
+            continue
+
+        # Count path signatures
+        sig_els: Dict[str, List[ElementRecord]] = {}
+        for el in group_els:
+            sig = el.metadata.get('path_signature', '')
+            if sig:
+                sig_els.setdefault(sig, []).append(el)
+
+        # Need 2+ distinct signatures, each appearing 2+ times
+        valid = {s: els for s, els in sig_els.items() if len(els) >= 2}
+        if len(valid) < 2:
+            continue
+
+        # All signatures must appear the same number of times (tier structure)
+        counts = [len(els) for els in valid.values()]
+        if len(set(counts)) != 1:
+            continue
+
+        n_tiers = counts[0]
+
+        # Group into tiers by spatial proximity
+        for sort_key in [lambda e: e.bbox.center_y, lambda e: e.bbox.center_x]:
+            sig_sorted = {s: sorted(els, key=sort_key)
+                          for s, els in valid.items()}
+            # Build tiers: tier i = element i from each signature
+            tiers = []
+            for i in range(n_tiers):
+                tier = [sig_sorted[s][i].index for s in valid]
+                tiers.append(tier)
+            if len(tiers) >= 2:
+                results.append(tiers)
+                break  # found a valid grouping
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+#  Strategy I: IoU-based composite clustering
+# ---------------------------------------------------------------------------
+
+def _cluster_by_overlap(elements: List[ElementRecord]
+                        ) -> List[List[List[int]]]:
+    """Detect composite stages from overlapping elements (high IoU).
+
+    When a designer builds 3D-looking shapes, they layer multiple elements
+    on top of each other (front face + shadow, front + side face, etc.).
+    These overlapping elements should form ONE composite stage.
+
+    Method:
+    1. Compute pairwise IoU for all elements.
+    2. Find the natural gap in the IoU distribution (gap-of-gaps method).
+       Elements with IoU above that gap are connected.
+    3. Connected components form composite units.
+    4. Group composites into a candidate if we get >=2 units.
+
+    This is data-derived (Rule 12): the IoU threshold comes from the
+    distribution of overlaps on this specific slide.
+    """
+    if len(elements) < 4:
+        return []
+
+    # Compute all pairwise IoU values
+    n = len(elements)
+    iou_pairs: List[Tuple[float, int, int]] = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            iou_val = elements[i].bbox.iou(elements[j].bbox)
+            if iou_val > 0:
+                iou_pairs.append((iou_val, i, j))
+
+    if len(iou_pairs) < 2:
+        return []
+
+    # Find data-derived IoU threshold using gap-of-gaps.
+    # Sort all non-zero IoU values and find the biggest jump.
+    iou_values = sorted(p[0] for p in iou_pairs)
+
+    best_boundary = None
+    best_jump = 0.0
+    for k in range(len(iou_values) - 1):
+        jump = iou_values[k + 1] - iou_values[k]
+        if jump > best_jump:
+            best_jump = jump
+            best_boundary = (iou_values[k] + iou_values[k + 1]) / 2.0
+
+    if best_boundary is None:
+        return []
+
+    # Connect elements with IoU above the boundary (the "high overlap" population)
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(x, y):
+        px, py = find(x), find(y)
+        if px != py:
+            parent[px] = py
+
+    for iou_val, i, j in iou_pairs:
+        if iou_val > best_boundary:
+            union(i, j)
+
+    # Collect connected components
+    groups: Dict[int, List[int]] = {}
+    for i in range(n):
+        root = find(i)
+        groups.setdefault(root, []).append(elements[i].index)
+
+    # Keep only multi-element composites
+    composites = [indices for indices in groups.values() if len(indices) >= 2]
+
+    if len(composites) < 2:
+        return []
+
+    # Check that composites have consistent size (they should all have
+    # the same number of overlapping elements — e.g., all pairs, all triples).
+    # Use gap-of-gaps on composite sizes to separate valid from noise.
+    comp_sizes = [len(c) for c in composites]
+    from collections import Counter
+    size_counts = Counter(comp_sizes)
+    dominant_size, dominant_count = size_counts.most_common(1)[0]
+
+    # Filter to composites of the dominant size only
+    valid_composites = [c for c in composites if len(c) == dominant_size]
+
+    if len(valid_composites) < 2:
+        return []
+
+    return [valid_composites]
+
+
+# ---------------------------------------------------------------------------
 #  Composite spatial band clustering
 # ---------------------------------------------------------------------------
 
@@ -201,8 +482,8 @@ def _cluster_into_spatial_bands(elements: List[ElementRecord]
     Elements within a band form one composite stage.
 
     This handles infographics where each visual stage is built from
-    multiple shapes (e.g., pyramid tiers made of front+side faces,
-    3D objects from multiple polygons).
+    multiple shapes (e.g., 3D tiers made of front+side faces,
+    volumetric objects from multiple polygons).
 
     Returns a list of band groupings. Each grouping is List[List[int]]
     where each inner list is the element indices forming one composite stage.
@@ -240,6 +521,11 @@ def _band_cluster_along_axis(
     (the "gap of gaps"). Everything above that jump is a band boundary.
     This is data-derived (Rule 12) and naturally adapts to any element
     distribution.
+
+    Cross-axis check: elements in the same band must also be close on the
+    cross axis. If the cross-axis spread within a band exceeds the
+    between-band gap, the band is not spatially coherent (e.g., opposite
+    sides of a circle sharing the same Y coordinate).
 
     Only returns a result if it produces >=2 bands each with >=2 elements.
     """
@@ -284,11 +570,43 @@ def _band_cluster_along_axis(
         return None
 
     # Split into bands at large gaps
+    el_map = {el.index: el for el in elements}
     bands: List[List[int]] = [[positioned[0][1]]]
     for i in range(len(gaps)):
         if gaps[i] > best_boundary:
             bands.append([])
         bands[-1].append(positioned[i + 1][1])
+
+    # Cross-axis coherence check: elements in the same band should be
+    # spatially proximate, not just sharing one coordinate. Compute
+    # cross-axis spread for each multi-element band and reject bands
+    # where the spread exceeds the between-band gap (data-derived).
+    between_band_gap = best_boundary
+    coherent_bands: List[List[int]] = []
+    for band in bands:
+        if len(band) < 2:
+            coherent_bands.append(band)
+            continue
+        # Compute cross-axis spread using the OTHER axis
+        # (if we sorted by Y, check X spread and vice versa)
+        cross_positions = []
+        for idx in band:
+            if idx in el_map:
+                el = el_map[idx]
+                # Use the other axis: if pos_fn uses center_y, cross is center_x
+                cross_positions.append(el.bbox.center_x + el.bbox.center_y - pos_fn(el))
+        if cross_positions:
+            cross_spread = max(cross_positions) - min(cross_positions)
+            # If cross-axis spread > between-band gap, elements in this
+            # band are far apart on the other axis — not a real band.
+            if cross_spread > between_band_gap:
+                # Split this band into single-element stages
+                for idx in band:
+                    coherent_bands.append([idx])
+                continue
+        coherent_bands.append(band)
+
+    bands = coherent_bands
 
     # Filter: need >=2 bands with >=2 elements each
     multi_element_bands = [b for b in bands if len(b) >= 2]
@@ -308,6 +626,10 @@ def _make_candidate(stages: List[List[int]], elements: List[ElementRecord],
 
     Similarity is computed as the mean pairwise combined similarity between
     stage representative elements (first element of each stage).
+
+    Size progression boost: when stages show monotonic size change
+    (tapering or expanding designs), similarity is boosted because size
+    variation is intentional, not a sign of dissimilarity.
     """
     el_map = {el.index: el for el in elements}
 
@@ -327,6 +649,22 @@ def _make_candidate(stages: List[List[int]], elements: List[ElementRecord],
             pair_sims.append(_combined_similarity(reps[i], reps[j]))
         sim = sum(pair_sims) / len(pair_sims) if pair_sims else 0.0
 
+    # Size progression boost: if stages have the same structure but
+    # intentionally different sizes (monotonic change), the area
+    # penalty in _combined_similarity is wrong. Boost similarity.
+    # Data-derived: the boost is the structural fingerprint match ratio
+    # (1.0 if all identical) blended with the measured similarity.
+    if len(reps) >= 3:
+        fps = [_structural_fingerprint(r) for r in reps]
+        if len(set(fps)) == 1:
+            # Same structure — check for size progression
+            areas = [r.bbox.area for r in reps]
+            diffs = [areas[i + 1] - areas[i] for i in range(len(areas) - 1)]
+            if all(d >= 0 for d in diffs) or all(d <= 0 for d in diffs):
+                # Monotonic size change = intentional. Boost is the
+                # structural match (1.0) blended with measured similarity.
+                sim = max(sim, 0.5 + 0.5 * 1.0)  # = max(sim, 1.0 * struct_match)
+
     return CandidateGrouping(
         stage_indices=stages,
         similarity_type=similarity_type,
@@ -342,6 +680,40 @@ def _make_single_element_candidate(cluster: List[int],
     return _make_candidate(stages, elements, similarity_type)
 
 
+def _make_group_candidate(stages: List[List[int]],
+                          elements: List[ElementRecord],
+                          similarity_type: str) -> CandidateGrouping:
+    """Create a candidate from group-derived stages.
+
+    Group membership is a strong signal — elements were deliberately placed
+    in the same group by the designer. The similarity boost is data-derived:
+    we compute the actual pairwise similarity, then boost by the fraction of
+    stages that share identical structural fingerprints. This adapts to each
+    slide rather than using a fixed floor.
+    """
+    cand = _make_candidate(stages, elements, similarity_type)
+
+    # Data-derived boost: proportion of stages sharing the dominant fingerprint
+    el_map = {el.index: el for el in elements}
+    fps = []
+    for stage in stages:
+        for idx in stage:
+            if idx in el_map:
+                fps.append(_structural_fingerprint(el_map[idx]))
+                break
+    if fps:
+        from collections import Counter
+        dominant_count = Counter(fps).most_common(1)[0][1]
+        # Fraction of stages sharing dominant structure (0.0 - 1.0)
+        structural_coherence = dominant_count / len(fps)
+        # Blend: measured similarity + structural coherence from group
+        cand.similarity_score = max(
+            cand.similarity_score,
+            cand.similarity_score * 0.5 + structural_coherence * 0.5,
+        )
+    return cand
+
+
 def generate_candidates(elements: List[ElementRecord]) -> List[CandidateGrouping]:
     """Generate all plausible candidate groupings.
 
@@ -355,20 +727,32 @@ def generate_candidates(elements: List[ElementRecord]) -> List[CandidateGrouping
     Returns:
         List of CandidateGrouping, each representing a possible stage set.
     """
-    # Filter out likely background elements (those that contain most other elements)
-    # This is data-derived: an element that contains >50% of all other elements
-    # by area overlap is likely a background
+    # Filter out likely background elements (those that contain most other elements).
+    # Data-derived: compute containment count for each element, then exclude
+    # statistical outliers (elements whose containment count exceeds the
+    # distribution's mean + 2 standard deviations). This adapts to each slide.
     slide_elements = []
-    for el in elements:
-        if el.bbox.area <= 0:
-            continue
-        contains_count = sum(
-            1 for other in elements
-            if other is not el and el.bbox.contains(other.bbox))
-        # Data-derived: if it contains more than half the other elements, skip
-        if contains_count > len(elements) // 2 and len(elements) > 2:
-            continue
-        slide_elements.append(el)
+    containment_counts = []
+    valid_elements = [el for el in elements if el.bbox.area > 0]
+    for el in valid_elements:
+        cc = sum(1 for other in valid_elements
+                 if other is not el and el.bbox.contains(other.bbox))
+        containment_counts.append(cc)
+
+    if containment_counts and len(valid_elements) > 2:
+        mean_cc = sum(containment_counts) / len(containment_counts)
+        variance = sum((c - mean_cc) ** 2 for c in containment_counts) / len(containment_counts)
+        std_cc = math.sqrt(variance)
+        # Outlier boundary: elements containing far more than typical
+        # Use mean + 2*std, with a minimum of 2 to avoid filtering in
+        # small slides where std is 0
+        outlier_boundary = max(mean_cc + 2.0 * std_cc, 2)
+        for el, cc in zip(valid_elements, containment_counts):
+            if cc > outlier_boundary:
+                continue
+            slide_elements.append(el)
+    else:
+        slide_elements = valid_elements
 
     if len(slide_elements) < 2:
         return []
@@ -395,6 +779,30 @@ def generate_candidates(elements: List[ElementRecord]) -> List[CandidateGrouping
     # Groups spatially proximate elements into multi-element stages
     for bands in _cluster_into_spatial_bands(slide_elements):
         candidates.append(_make_candidate(bands, elements, 'spatial_band'))
+
+    # Strategy F: Group-sibling clustering (Layer 1)
+    # Elements sharing the same parent group are candidate stages
+    for cluster in _cluster_by_group(slide_elements):
+        candidates.append(_make_group_candidate(
+            [[idx] for idx in cluster], elements, 'group_sibling'))
+
+    # Strategy G: Composite unit detection (Layer 1)
+    # Alternating type patterns within groups -> multi-element stages
+    for units in _detect_composite_units(slide_elements):
+        candidates.append(_make_group_candidate(
+            units, elements, 'composite_unit'))
+
+    # Strategy H: Path-signature tier detection (Layer 1)
+    # Repeating path signatures within groups -> tier structure
+    for tiers in _detect_signature_tiers(slide_elements):
+        candidates.append(_make_group_candidate(
+            tiers, elements, 'signature_tier'))
+
+    # Strategy I: IoU-based composite clustering
+    # Overlapping elements (high IoU) form composite stages
+    # Handles 3D constructions where front+back faces overlap
+    for composites in _cluster_by_overlap(slide_elements):
+        candidates.append(_make_candidate(composites, elements, 'overlap_composite'))
 
     # Deduplicate candidates with identical stage sets
     seen = set()

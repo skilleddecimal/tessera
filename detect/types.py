@@ -193,6 +193,41 @@ class VisionHints:
     visual_characteristics: Dict[str, Any] = field(default_factory=dict)
     # {has_3d_effects, has_gradients, has_shadows, ...}
 
+    # Construction technique
+    construction_technique: str = ""  # flat_2d, layered_3d, shadow_3d, etc.
+    shapes_per_stage: int = 1  # how many shapes form one visual stage
+
+    # Stage text content
+    stage_text_content: List[Dict[str, Any]] = field(default_factory=list)
+    # [{stage_n, visible_text, stage_indicator}]
+    stage_start_cue: str = ""  # what marks where stage 1 begins
+
+    # Section F: Element-to-stage spatial mapping
+    stage_regions: List[Dict[str, Any]] = field(default_factory=list)
+    # [{stage_n, bbox_pct: {x, y, w, h}}]
+
+    # Section G: Companion relationship map
+    companion_map: List[Dict[str, Any]] = field(default_factory=list)
+    # [{description, role, anchor_stage_n, spatial_relation, between_stages?}]
+
+    # Section H: Scale behavior
+    scale_rules: List[Dict[str, Any]] = field(default_factory=list)
+    # [{element_type, behavior, example}]
+
+    # Section I: Anchor & growth direction
+    anchor_point: Dict[str, str] = field(default_factory=dict)
+    # {position, description}
+    growth_direction: str = ""  # append_right, append_clockwise, etc.
+    scale_down_strategy: str = ""  # remove_last, remove_first, etc.
+
+    # Section J: Visual asset catalog
+    icon_catalog: List[Dict[str, Any]] = field(default_factory=list)
+    # [{stage_n, description, style, position_relative_to_stage, approximate_size, color_description}]
+    picture_catalog: List[Dict[str, Any]] = field(default_factory=list)
+    # [{stage_n, description, content_type, position_relative_to_stage, approximate_size}]
+    style_variables: Dict[str, Any] = field(default_factory=dict)
+    # {primary_colors, icon_style_consistent, icon_size_pattern, shape_style, text_style, corner_radius}
+
 
 @dataclass
 class EnrichedDetectionResult:

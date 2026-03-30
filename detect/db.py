@@ -591,6 +591,6 @@ def db_summary(conn: sqlite3.Connection) -> str:
         lines.append(
             f'  [{r["slide_id"]}] {name}: {r["stage_count"]} stages, '
             f'{r["pattern_type"]}, '
-            f'conf={r["rules_confidence"]:.1%}→{r["adjusted_confidence"]:.1%}')
+            f'conf={r["rules_confidence"]:.1%}->{r["adjusted_confidence"]:.1%}')
 
     return '\n'.join(lines)

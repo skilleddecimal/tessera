@@ -1,4 +1,4 @@
-"""Full pipeline: detect + vision + DB + SVG with detailed readout."""
+"""Full pipeline: detect + vision (gated) + DB + feedback + SVG with detailed readout."""
 
 import sys
 import zipfile
@@ -9,13 +9,17 @@ from lxml import etree
 from detect import detect_slide
 from detect.report import render_svg, text_report
 from detect.vision import validate_with_vision, vision_report
+from detect.types import EnrichedDetectionResult
 from detect.db import (get_db, store_detection, db_summary,
                        load_slide_summary, load_elements, load_stages,
                        load_vision_hints)
+from detect.gating import VisionGate, record_detection_outcome
+from detect.feedback import log_disagreements
 
 
 def ingest(pptx_path: str, db_path: str = 'infographai.db',
-           out_dir: str = r'D:\Infotrain\Upload\detection_output'):
+           out_dir: str = r'D:\Infotrain\Upload\detection_output',
+           force_vision: bool = False):
     os.makedirs(out_dir, exist_ok=True)
     stem = os.path.splitext(os.path.basename(pptx_path))[0]
 
@@ -79,14 +83,28 @@ def ingest(pptx_path: str, db_path: str = 'infographai.db',
               f'fill={fill} at ({x},{y}) size ({w},{h})')
 
     # ====================================================================
-    # SECTION 2: VISION
+    # SECTION 2: VISION (with adaptive gating — Layer 3)
     # ====================================================================
     print()
     print('=' * 70)
     print('  SECTION 2: VISION ENRICHMENT')
     print('=' * 70)
-    enriched = validate_with_vision(pptx_path, result)
-    print(vision_report(enriched))
+
+    gate = VisionGate(db_path)
+    vision_level = gate.decide(result) if not force_vision else 'full'
+    thresholds = gate.thresholds_for(result.pattern_type)
+    print(f'Vision gating: level={vision_level} '
+          f'(confidence={result.confidence:.1%}, '
+          f'thresholds: skip>={thresholds["high"]:.0%}, '
+          f'full<{thresholds["low"]:.0%})')
+    print()
+
+    if vision_level == 'skip':
+        print('SKIPPED: Rules confidence high enough — vision not needed.')
+        enriched = EnrichedDetectionResult.without_vision(result)
+    else:
+        enriched = validate_with_vision(pptx_path, result)
+        print(vision_report(enriched))
 
     # ====================================================================
     # SECTION 3: CONFLICTS & RESOLUTION
@@ -130,11 +148,11 @@ def ingest(pptx_path: str, db_path: str = 'infographai.db',
     print(f'Vision stage order: {enriched.stage_order} (flow-corrected)')
 
     # ====================================================================
-    # SECTION 4: DATABASE
+    # SECTION 4: DATABASE + FEEDBACK (Layers 2-3)
     # ====================================================================
     print()
     print('=' * 70)
-    print('  SECTION 4: DATABASE')
+    print('  SECTION 4: DATABASE + FEEDBACK')
     print('=' * 70)
     conn = get_db(db_path)
     slide_id = store_detection(
@@ -142,6 +160,19 @@ def ingest(pptx_path: str, db_path: str = 'infographai.db',
     print(f'Stored as slide_id={slide_id}')
     print()
     print(db_summary(conn))
+    print()
+
+    # Layer 2: Log disagreements for feedback loop
+    if enriched.disagreements:
+        n_logged = log_disagreements(conn, slide_id, pptx_path, enriched)
+        print(f'Feedback: logged {n_logged} disagreements for future learning')
+    else:
+        print('Feedback: no disagreements to log')
+
+    # Layer 3: Record detection outcome for accuracy tracking
+    if vision_level != 'skip':
+        record_detection_outcome(conn, enriched)
+        print('Accuracy: recorded detection outcome for adaptive gating')
     print()
 
     # Element counts by role
@@ -153,24 +184,27 @@ def ingest(pptx_path: str, db_path: str = 'infographai.db',
 
     # Vision hints
     hints = load_vision_hints(conn, slide_id)
-    print('Vision hints:')
-    print(f'  Hierarchy:    {hints.visual_hierarchy}')
-    print(f'  Spacing:      {hints.spacing_intent}')
-    print(f'  Envelope:     {hints.envelope}')
-    print(f'  Min/Max:      {hints.min_stages}-{hints.max_stages}')
-    print(f'  Sequential:   {hints.sequential_content}')
-    print(f'  Color:        {hints.color_progression}')
-    print(f'  Symmetry:     {hints.symmetry}')
-    print(f'  Overlap:      {hints.overlap_intent}')
-    dz = [z.get('content_type', '?') for z in hints.design_zones]
-    print(f'  Design zones: {dz}')
-    print(f'  Stage comp:   {len(hints.stage_composition)} stages')
-    for sc in hints.stage_composition:
-        comps = sc.get('components', [])
-        roles_str = ', '.join(
-            f'{c["role"]}({c.get("relative_position", "?")})'
-            for c in comps)
-        print(f'    Stage {sc["stage_n"]}: [{roles_str}]')
+    if hints:
+        print('Vision hints:')
+        print(f'  Hierarchy:    {hints.visual_hierarchy}')
+        print(f'  Spacing:      {hints.spacing_intent}')
+        print(f'  Envelope:     {hints.envelope}')
+        print(f'  Min/Max:      {hints.min_stages}-{hints.max_stages}')
+        print(f'  Sequential:   {hints.sequential_content}')
+        print(f'  Color:        {hints.color_progression}')
+        print(f'  Symmetry:     {hints.symmetry}')
+        print(f'  Overlap:      {hints.overlap_intent}')
+        dz = [z.get('content_type', '?') for z in hints.design_zones]
+        print(f'  Design zones: {dz}')
+        print(f'  Stage comp:   {len(hints.stage_composition)} stages')
+        for sc in hints.stage_composition:
+            comps = sc.get('components', [])
+            roles_str = ', '.join(
+                f'{c["role"]}({c.get("relative_position", "?")})'
+                for c in comps)
+            print(f'    Stage {sc["stage_n"]}: [{roles_str}]')
+    else:
+        print('Vision hints: none (vision was skipped)')
 
     # Stage membership from DB
     stages = load_stages(conn, slide_id)
@@ -235,12 +269,15 @@ def ingest(pptx_path: str, db_path: str = 'infographai.db',
                       f'rules={m.get("rules_classification", "?")} '
                       f'-> should be '
                       f'{m.get("correct_classification", "?")}')
-    else:
+    elif vision_level != 'skip':
         print('Vision found no issues with rules detection.')
+    else:
+        print('(Vision was skipped — no issue analysis available)')
 
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
-        print('Usage: python ingest_slide.py <pptx_path>')
+        print('Usage: python ingest_slide.py <pptx_path> [--force-vision]')
         sys.exit(1)
-    ingest(sys.argv[1])
+    force = '--force-vision' in sys.argv
+    ingest(sys.argv[1], force_vision=force)

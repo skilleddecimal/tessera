@@ -1,0 +1,1030 @@
+"""Rich SVG renderer for detection results.
+
+Renders actual shape geometry (preset shapes and custom freeform paths),
+original fill colors, and detection role overlays. Produces a single SVG
+file viewable in any browser.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from typing import Any, Dict, List, Optional, Tuple
+from xml.sax.saxutils import escape as xml_escape
+
+from .types import BBox, DetectionResult, ElementRecord
+
+# OOXML namespaces
+A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+P = 'http://schemas.openxmlformats.org/presentationml/2006/main'
+
+# ---------------------------------------------------------------------------
+#  Role color scheme
+# ---------------------------------------------------------------------------
+
+_STAGE_COLORS = [
+    '#FF6B6B', '#4ECDC4', '#45B7D1', '#96CEB4',
+    '#FFEAA7', '#DDA0DD', '#98D8C8', '#F7DC6F',
+    '#BB8FCE', '#85C1E9', '#F8C471', '#82E0AA',
+]
+
+_ROLE_STYLES = {
+    'stage':     {'stroke_dash': '', 'fill_opacity': 0.20, 'stroke_width_mult': 2.5},
+    'companion': {'stroke_dash': '6,3', 'fill_opacity': 0.0, 'stroke_width_mult': 1.5},
+    'connector': {'stroke_dash': '3,3', 'fill_opacity': 0.0, 'stroke_width_mult': 1.5},
+    'fixed':     {'stroke_dash': '2,4', 'fill_opacity': 0.0, 'stroke_width_mult': 1.0},
+}
+
+
+# ---------------------------------------------------------------------------
+#  Color extraction from OOXML XML
+# ---------------------------------------------------------------------------
+
+def _extract_fill_color(xml_el: Any) -> Optional[str]:
+    """Extract the primary fill color as #RRGGBB from an OOXML shape element."""
+    if xml_el is None:
+        return None
+
+    # Find spPr (shape properties) — works for sp, cxnSp, pic
+    sp_pr = xml_el.find(f'{{{P}}}spPr')
+    if sp_pr is None:
+        sp_pr = xml_el.find(f'{{{A}}}spPr')
+    if sp_pr is None:
+        # Try inside grpSpPr
+        sp_pr = xml_el.find(f'{{{P}}}grpSpPr')
+    if sp_pr is None:
+        return None
+
+    # Solid fill
+    solid = sp_pr.find(f'{{{A}}}solidFill')
+    if solid is not None:
+        return _color_from_fill_element(solid)
+
+    # Gradient fill — use first stop color
+    grad = sp_pr.find(f'{{{A}}}gradFill')
+    if grad is not None:
+        gs_lst = grad.find(f'{{{A}}}gsLst')
+        if gs_lst is not None:
+            first_gs = gs_lst.find(f'{{{A}}}gs')
+            if first_gs is not None:
+                return _color_from_fill_element(first_gs)
+
+    return None
+
+
+def _color_from_fill_element(el: Any) -> Optional[str]:
+    """Extract color from a fill container (solidFill, gs stop, etc.)."""
+    # srgbClr — direct RGB
+    srgb = el.find(f'{{{A}}}srgbClr')
+    if srgb is not None:
+        val = srgb.get('val', '')
+        if len(val) == 6:
+            return f'#{val}'
+
+    # schemeClr — theme color (approximate with common defaults)
+    scheme = el.find(f'{{{A}}}schemeClr')
+    if scheme is not None:
+        return _SCHEME_COLOR_DEFAULTS.get(scheme.get('val', ''), '#888888')
+
+    # sysClr
+    sys_clr = el.find(f'{{{A}}}sysClr')
+    if sys_clr is not None:
+        last = sys_clr.get('lastClr', '')
+        if len(last) == 6:
+            return f'#{last}'
+
+    return None
+
+
+def _extract_outline(xml_el: Any) -> Tuple[Optional[str], float]:
+    """Extract outline color and width from shape.
+
+    Returns (color_hex_or_None, width_in_emu).
+    """
+    sp_pr = xml_el.find(f'{{{P}}}spPr')
+    if sp_pr is None:
+        sp_pr = xml_el.find(f'{{{A}}}spPr')
+    if sp_pr is None:
+        return None, 0
+
+    ln = sp_pr.find(f'{{{A}}}ln')
+    if ln is None:
+        return None, 0
+
+    w = float(ln.get('w', 0))  # EMU
+
+    # Check for noFill on the line
+    if ln.find(f'{{{A}}}noFill') is not None:
+        return None, w
+
+    solid = ln.find(f'{{{A}}}solidFill')
+    if solid is not None:
+        color = _color_from_fill_element(solid)
+        return color, w
+
+    return None, w
+
+
+# Common scheme color fallbacks (PowerPoint default theme approximations)
+_SCHEME_COLOR_DEFAULTS = {
+    'dk1': '#000000', 'dk2': '#44546A', 'lt1': '#FFFFFF', 'lt2': '#E7E6E6',
+    'accent1': '#4472C4', 'accent2': '#ED7D31', 'accent3': '#A5A5A5',
+    'accent4': '#FFC000', 'accent5': '#5B9BD5', 'accent6': '#70AD47',
+    'hlink': '#0563C1', 'folHlink': '#954F72',
+    'tx1': '#000000', 'tx2': '#44546A', 'bg1': '#FFFFFF', 'bg2': '#E7E6E6',
+}
+
+
+# ---------------------------------------------------------------------------
+#  Geometry → SVG path conversion
+# ---------------------------------------------------------------------------
+
+def _custgeom_to_svg_path(xml_el: Any, bbox: BBox, scale: float,
+                          rotation: float = 0.0) -> Optional[str]:
+    """Convert OOXML custom geometry (a:custGeom) to SVG path d="" string."""
+    sp_pr = xml_el.find(f'{{{P}}}spPr')
+    if sp_pr is None:
+        sp_pr = xml_el.find(f'{{{A}}}spPr')
+    if sp_pr is None:
+        return None
+
+    cust_geom = sp_pr.find(f'{{{A}}}custGeom')
+    if cust_geom is None:
+        return None
+
+    path_lst = cust_geom.find(f'{{{A}}}pathLst')
+    if path_lst is None:
+        return None
+
+    svg_parts = []
+
+    for path_el in path_lst.findall(f'{{{A}}}path'):
+        # Path coordinate space
+        path_w = int(path_el.get('w', bbox.cx)) or bbox.cx
+        path_h = int(path_el.get('h', bbox.cy)) or bbox.cy
+
+        if path_w == 0 or path_h == 0:
+            continue
+
+        # Scale from path space → slide EMU → SVG pixels
+        sx = (bbox.cx / path_w) * scale
+        sy = (bbox.cy / path_h) * scale
+        ox = bbox.x * scale
+        oy = bbox.y * scale
+
+        for cmd in path_el:
+            tag = cmd.tag.split('}')[-1] if '}' in cmd.tag else cmd.tag
+
+            if tag == 'moveTo':
+                pt = cmd.find(f'{{{A}}}pt')
+                if pt is not None:
+                    x = float(pt.get('x', 0)) * sx + ox
+                    y = float(pt.get('y', 0)) * sy + oy
+                    svg_parts.append(f'M{x:.1f},{y:.1f}')
+
+            elif tag == 'lnTo':
+                pt = cmd.find(f'{{{A}}}pt')
+                if pt is not None:
+                    x = float(pt.get('x', 0)) * sx + ox
+                    y = float(pt.get('y', 0)) * sy + oy
+                    svg_parts.append(f'L{x:.1f},{y:.1f}')
+
+            elif tag == 'cubicBezTo':
+                pts = cmd.findall(f'{{{A}}}pt')
+                if len(pts) >= 3:
+                    coords = []
+                    for pt in pts[:3]:
+                        x = float(pt.get('x', 0)) * sx + ox
+                        y = float(pt.get('y', 0)) * sy + oy
+                        coords.append(f'{x:.1f},{y:.1f}')
+                    svg_parts.append(f'C{" ".join(coords)}')
+
+            elif tag == 'quadBezTo':
+                pts = cmd.findall(f'{{{A}}}pt')
+                if len(pts) >= 2:
+                    coords = []
+                    for pt in pts[:2]:
+                        x = float(pt.get('x', 0)) * sx + ox
+                        y = float(pt.get('y', 0)) * sy + oy
+                        coords.append(f'{x:.1f},{y:.1f}')
+                    svg_parts.append(f'Q{" ".join(coords)}')
+
+            elif tag == 'arcTo':
+                # OOXML arcTo uses wR, hR, stAng, swAng
+                # Convert to SVG arc approximation
+                wr = float(cmd.get('wR', 0)) * sx
+                hr = float(cmd.get('hR', 0)) * sy
+                st_ang = float(cmd.get('stAng', 0)) / 60000.0  # 60000ths of a degree
+                sw_ang = float(cmd.get('swAng', 0)) / 60000.0
+                if wr > 0 and hr > 0:
+                    # Approximate: compute endpoint
+                    end_ang_rad = math.radians(st_ang + sw_ang)
+                    # Use large-arc and sweep flags
+                    large_arc = 1 if abs(sw_ang) > 180 else 0
+                    sweep = 1 if sw_ang > 0 else 0
+                    # We need the endpoint — approximate from last point
+                    # This is a simplification; full arc conversion is complex
+                    svg_parts.append(f'A{wr:.1f},{hr:.1f} 0 {large_arc},{sweep} ')
+
+            elif tag == 'close':
+                svg_parts.append('Z')
+
+    return ' '.join(svg_parts) if svg_parts else None
+
+
+def _preset_to_svg(preset: str, bbox: BBox, scale: float) -> str:
+    """Convert a preset geometry name to SVG element string.
+
+    Returns raw SVG element (rect, ellipse, polygon, or path).
+    Uses bounding box for positioning. Returns '' if unknown preset.
+    """
+    x = bbox.x * scale
+    y = bbox.y * scale
+    w = bbox.cx * scale
+    h = bbox.cy * scale
+
+    if w < 1 or h < 1:
+        return ''
+
+    if preset in ('rect', '', None):
+        return f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" {{style}}/>'
+
+    if preset == 'roundRect':
+        rx = min(w, h) * 0.1
+        return (f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" '
+                f'rx="{rx:.1f}" {{style}}/>')
+
+    if preset == 'ellipse':
+        cx = x + w / 2
+        cy = y + h / 2
+        return f'<ellipse cx="{cx:.1f}" cy="{cy:.1f}" rx="{w/2:.1f}" ry="{h/2:.1f}" {{style}}/>'
+
+    if preset == 'donut':
+        cx_c = x + w / 2
+        cy_c = y + h / 2
+        rx_o, ry_o = w / 2, h / 2
+        rx_i, ry_i = w * 0.3, h * 0.3  # inner ~60% of outer
+        # SVG path: outer circle CW, inner circle CCW (fill-rule evenodd)
+        d = (f'M{cx_c - rx_o:.1f},{cy_c:.1f} '
+             f'A{rx_o:.1f},{ry_o:.1f} 0 1,1 {cx_c + rx_o:.1f},{cy_c:.1f} '
+             f'A{rx_o:.1f},{ry_o:.1f} 0 1,1 {cx_c - rx_o:.1f},{cy_c:.1f} Z '
+             f'M{cx_c - rx_i:.1f},{cy_c:.1f} '
+             f'A{rx_i:.1f},{ry_i:.1f} 0 1,0 {cx_c + rx_i:.1f},{cy_c:.1f} '
+             f'A{rx_i:.1f},{ry_i:.1f} 0 1,0 {cx_c - rx_i:.1f},{cy_c:.1f} Z')
+        return f'<path d="{d}" fill-rule="evenodd" {{style}}/>'
+
+    if preset == 'triangle':
+        pts = f'{x + w/2:.1f},{y:.1f} {x + w:.1f},{y + h:.1f} {x:.1f},{y + h:.1f}'
+        return f'<polygon points="{pts}" {{style}}/>'
+
+    if preset == 'diamond':
+        pts = (f'{x + w/2:.1f},{y:.1f} {x + w:.1f},{y + h/2:.1f} '
+               f'{x + w/2:.1f},{y + h:.1f} {x:.1f},{y + h/2:.1f}')
+        return f'<polygon points="{pts}" {{style}}/>'
+
+    if preset == 'hexagon':
+        dx = w * 0.25
+        pts = (f'{x + dx:.1f},{y:.1f} {x + w - dx:.1f},{y:.1f} '
+               f'{x + w:.1f},{y + h/2:.1f} {x + w - dx:.1f},{y + h:.1f} '
+               f'{x + dx:.1f},{y + h:.1f} {x:.1f},{y + h/2:.1f}')
+        return f'<polygon points="{pts}" {{style}}/>'
+
+    if preset == 'chevron':
+        notch = w * 0.2
+        pts = (f'{x:.1f},{y:.1f} {x + w - notch:.1f},{y:.1f} '
+               f'{x + w:.1f},{y + h/2:.1f} {x + w - notch:.1f},{y + h:.1f} '
+               f'{x:.1f},{y + h:.1f} {x + notch:.1f},{y + h/2:.1f}')
+        return f'<polygon points="{pts}" {{style}}/>'
+
+    if preset == 'trapezoid':
+        inset = w * 0.15
+        pts = (f'{x + inset:.1f},{y:.1f} {x + w - inset:.1f},{y:.1f} '
+               f'{x + w:.1f},{y + h:.1f} {x:.1f},{y + h:.1f}')
+        return f'<polygon points="{pts}" {{style}}/>'
+
+    if preset in ('rightArrow', 'notchedRightArrow'):
+        shaft_h = h * 0.4
+        shaft_top = y + (h - shaft_h) / 2
+        head_x = x + w * 0.65
+        pts = (f'{x:.1f},{shaft_top:.1f} {head_x:.1f},{shaft_top:.1f} '
+               f'{head_x:.1f},{y:.1f} {x + w:.1f},{y + h/2:.1f} '
+               f'{head_x:.1f},{y + h:.1f} {head_x:.1f},{shaft_top + shaft_h:.1f} '
+               f'{x:.1f},{shaft_top + shaft_h:.1f}')
+        return f'<polygon points="{pts}" {{style}}/>'
+
+    if preset == 'leftArrow':
+        shaft_h = h * 0.4
+        shaft_top = y + (h - shaft_h) / 2
+        head_x = x + w * 0.35
+        pts = (f'{x + w:.1f},{shaft_top:.1f} {head_x:.1f},{shaft_top:.1f} '
+               f'{head_x:.1f},{y:.1f} {x:.1f},{y + h/2:.1f} '
+               f'{head_x:.1f},{y + h:.1f} {head_x:.1f},{shaft_top + shaft_h:.1f} '
+               f'{x + w:.1f},{shaft_top + shaft_h:.1f}')
+        return f'<polygon points="{pts}" {{style}}/>'
+
+    if preset == 'pentagon':
+        pts = (f'{x + w/2:.1f},{y:.1f} {x + w:.1f},{y + h*0.38:.1f} '
+               f'{x + w*0.81:.1f},{y + h:.1f} {x + w*0.19:.1f},{y + h:.1f} '
+               f'{x:.1f},{y + h*0.38:.1f}')
+        return f'<polygon points="{pts}" {{style}}/>'
+
+    if preset == 'octagon':
+        d = min(w, h) * 0.29
+        pts = (f'{x + d:.1f},{y:.1f} {x + w - d:.1f},{y:.1f} '
+               f'{x + w:.1f},{y + d:.1f} {x + w:.1f},{y + h - d:.1f} '
+               f'{x + w - d:.1f},{y + h:.1f} {x + d:.1f},{y + h:.1f} '
+               f'{x:.1f},{y + h - d:.1f} {x:.1f},{y + d:.1f}')
+        return f'<polygon points="{pts}" {{style}}/>'
+
+    if preset in ('star5', 'star4', 'star6'):
+        n = int(preset[4:])
+        return _star_polygon(x, y, w, h, n)
+
+    if preset == 'parallelogram':
+        skew = w * 0.2
+        pts = (f'{x + skew:.1f},{y:.1f} {x + w:.1f},{y:.1f} '
+               f'{x + w - skew:.1f},{y + h:.1f} {x:.1f},{y + h:.1f}')
+        return f'<polygon points="{pts}" {{style}}/>'
+
+    if preset in ('straightConnector1', 'line'):
+        return (f'<line x1="{x:.1f}" y1="{y:.1f}" '
+                f'x2="{x + w:.1f}" y2="{y + h:.1f}" {{style}}/>')
+
+    if preset == 'flowChartProcess':
+        return f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" {{style}}/>'
+
+    if preset == 'flowChartDecision':
+        return _preset_to_svg('diamond', bbox, scale)
+
+    if preset == 'flowChartTerminator':
+        rx = min(w / 2, h / 2)
+        return (f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" '
+                f'rx="{rx:.1f}" {{style}}/>')
+
+    # Unknown preset — fall back to rect with dashed outline
+    return f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" {{style}}/>'
+
+
+def _star_polygon(x: float, y: float, w: float, h: float, points: int) -> str:
+    """Generate SVG polygon for a star shape."""
+    cx, cy = x + w / 2, y + h / 2
+    rx, ry = w / 2, h / 2
+    inner_ratio = 0.4
+    coords = []
+    for i in range(points * 2):
+        angle = math.pi * i / points - math.pi / 2
+        r = 1.0 if i % 2 == 0 else inner_ratio
+        px = cx + rx * r * math.cos(angle)
+        py = cy + ry * r * math.sin(angle)
+        coords.append(f'{px:.1f},{py:.1f}')
+    return f'<polygon points="{" ".join(coords)}" {{style}}/>'
+
+
+# ---------------------------------------------------------------------------
+#  Text extraction for labels
+# ---------------------------------------------------------------------------
+
+def _extract_text(xml_el: Any, max_len: int = 30) -> str:
+    """Extract visible text from an OOXML shape, truncated."""
+    if xml_el is None:
+        return ''
+    texts = []
+    for t_el in xml_el.iter(f'{{{A}}}t'):
+        if t_el.text:
+            texts.append(t_el.text.strip())
+    text = ' '.join(texts).strip()
+    if len(text) > max_len:
+        text = text[:max_len - 1] + '\u2026'
+    return text
+
+
+# ---------------------------------------------------------------------------
+#  Pattern axis visualization
+# ---------------------------------------------------------------------------
+
+_AXIS_COLOR = '#E63946'  # Bright red for high contrast against shape colors
+_AXIS_OPACITY = 0.7
+
+
+def _stage_centroids(result: DetectionResult) -> List[Tuple[float, float]]:
+    """Compute centroids for each stage from its element bboxes."""
+    centroids = []
+    for stage_els in result.stages:
+        if not stage_els:
+            continue
+        xs = [el.bbox.center_x for el in stage_els]
+        ys = [el.bbox.center_y for el in stage_els]
+        centroids.append((sum(xs) / len(xs), sum(ys) / len(ys)))
+    return centroids
+
+
+def _draw_pattern_axis(parts: List[str], result: DetectionResult,
+                       scale: float, sw: int, sh: int,
+                       font_sm: int) -> None:
+    """Draw the detected pattern axis onto the SVG.
+
+    Linear: regression line through centroids + order numbering + stage ticks.
+    Radial: center crosshair + radius circle + angular positions.
+    Grid: row and column guide lines.
+    """
+    params = result.pattern_params
+    centroids = _stage_centroids(result)
+
+    if not centroids or len(centroids) < 2:
+        return
+
+    pat = result.pattern_type
+
+    if pat == 'linear':
+        _draw_linear_axis(parts, centroids, params, scale, sw, sh, font_sm, result)
+    elif pat == 'radial':
+        _draw_radial_axis(parts, centroids, params, scale, sw, sh, font_sm, result)
+    elif pat == 'grid':
+        _draw_grid_axis(parts, centroids, params, scale, sw, sh, font_sm, result)
+    # freeform: no axis to draw
+
+
+def _draw_linear_axis(parts: List[str], centroids: List[Tuple[float, float]],
+                      params: dict, scale: float,
+                      sw: int, sh: int, font_sm: int,
+                      result: Optional[DetectionResult] = None) -> None:
+    """Draw linear axis with stage envelopes showing extent and tapering.
+
+    Draws:
+    - Regression line through stage centroids with direction arrow
+    - Stage bounding box envelopes (shows width/height of each stage)
+    - Cross-axis extent brackets (shows tapering/growth)
+    - Centroid markers with order numbers
+    - Dimension annotations (width × height in relative units)
+    """
+    if len(centroids) < 2:
+        return
+
+    xs = [c[0] for c in centroids]
+    ys = [c[1] for c in centroids]
+    mean_x = sum(xs) / len(xs)
+    mean_y = sum(ys) / len(ys)
+
+    x_range = max(xs) - min(xs)
+    y_range = max(ys) - min(ys)
+    is_horizontal = x_range >= y_range
+
+    # --- Regression line ---
+    if is_horizontal:
+        num = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+        den = sum((x - mean_x) ** 2 for x in xs)
+        m = num / den if den > 0 else 0
+        b = mean_y - m * mean_x
+        pad = x_range * 0.15
+        lx1 = (min(xs) - pad) * scale
+        ly1 = (m * (min(xs) - pad) + b) * scale
+        lx2 = (max(xs) + pad) * scale
+        ly2 = (m * (max(xs) + pad) + b) * scale
+    else:
+        num = sum((y - mean_y) * (x - mean_x) for x, y in zip(xs, ys))
+        den = sum((y - mean_y) ** 2 for y in ys)
+        m = num / den if den > 0 else 0
+        b = mean_x - m * mean_y
+        pad = y_range * 0.15
+        lx1 = (m * (min(ys) - pad) + b) * scale
+        ly1 = (min(ys) - pad) * scale
+        lx2 = (m * (max(ys) + pad) + b) * scale
+        ly2 = (max(ys) + pad) * scale
+
+    lx1 = max(0, min(lx1, sw))
+    ly1 = max(0, min(ly1, sh))
+    lx2 = max(0, min(lx2, sw))
+    ly2 = max(0, min(ly2, sh))
+
+    dx = lx2 - lx1
+    dy = ly2 - ly1
+    length = math.sqrt(dx * dx + dy * dy)
+    ux = dx / length if length > 0 else 0
+    uy = dy / length if length > 0 else 0
+
+    # Main axis line
+    parts.append(
+        f'<line x1="{lx1:.1f}" y1="{ly1:.1f}" x2="{lx2:.1f}" y2="{ly2:.1f}" '
+        f'stroke="{_AXIS_COLOR}" stroke-width="2" '
+        f'stroke-dasharray="8,4" opacity="{_AXIS_OPACITY}"/>')
+
+    # Direction arrow
+    if length > 0:
+        arrow_size = 10
+        ax = lx2 - ux * arrow_size
+        ay = ly2 - uy * arrow_size
+        px, py = -uy * arrow_size * 0.5, ux * arrow_size * 0.5
+        parts.append(
+            f'<polygon points="{lx2:.1f},{ly2:.1f} '
+            f'{ax + px:.1f},{ay + py:.1f} {ax - px:.1f},{ay - py:.1f}" '
+            f'fill="{_AXIS_COLOR}" opacity="{_AXIS_OPACITY}"/>')
+
+    # --- Stage envelopes: show actual bounding box extent ---
+    if result is not None:
+        # Get the largest stage width for relative sizing annotation
+        stage_widths = []
+        stage_heights = []
+        for stage_els in result.stages:
+            if not stage_els:
+                continue
+            min_x = min(el.bbox.x for el in stage_els)
+            min_y = min(el.bbox.y for el in stage_els)
+            max_x = max(el.bbox.right for el in stage_els)
+            max_y = max(el.bbox.bottom for el in stage_els)
+            stage_widths.append(max_x - min_x)
+            stage_heights.append(max_y - min_y)
+
+        max_w = max(stage_widths) if stage_widths else 1
+        max_h = max(stage_heights) if stage_heights else 1
+
+        for i, stage_els in enumerate(result.stages):
+            if not stage_els:
+                continue
+            # Stage bounding box
+            s_min_x = min(el.bbox.x for el in stage_els)
+            s_min_y = min(el.bbox.y for el in stage_els)
+            s_max_x = max(el.bbox.right for el in stage_els)
+            s_max_y = max(el.bbox.bottom for el in stage_els)
+            s_w = s_max_x - s_min_x
+            s_h = s_max_y - s_min_y
+
+            sx = s_min_x * scale
+            sy = s_min_y * scale
+            sw_s = s_w * scale
+            sh_s = s_h * scale
+
+            # Envelope rectangle
+            parts.append(
+                f'<rect x="{sx:.1f}" y="{sy:.1f}" '
+                f'width="{sw_s:.1f}" height="{sh_s:.1f}" '
+                f'fill="none" stroke="{_AXIS_COLOR}" stroke-width="1" '
+                f'stroke-dasharray="3,2" opacity="{_AXIS_OPACITY * 0.4}"/>')
+
+            # Cross-axis extent bracket (shows tapering)
+            # For vertical axis: horizontal bracket showing width
+            # For horizontal axis: vertical bracket showing height
+            bracket_offset = 6
+            if not is_horizontal:
+                # Draw width bracket above or below the envelope
+                bx1 = sx
+                bx2 = sx + sw_s
+                by = sy - bracket_offset
+                # Bracket: horizontal line with vertical ticks at ends
+                parts.append(
+                    f'<line x1="{bx1:.1f}" y1="{by:.1f}" '
+                    f'x2="{bx2:.1f}" y2="{by:.1f}" '
+                    f'stroke="{_AXIS_COLOR}" stroke-width="1.5" '
+                    f'opacity="{_AXIS_OPACITY * 0.6}"/>')
+                parts.append(
+                    f'<line x1="{bx1:.1f}" y1="{by - 3:.1f}" '
+                    f'x2="{bx1:.1f}" y2="{by + 3:.1f}" '
+                    f'stroke="{_AXIS_COLOR}" stroke-width="1.5" '
+                    f'opacity="{_AXIS_OPACITY * 0.6}"/>')
+                parts.append(
+                    f'<line x1="{bx2:.1f}" y1="{by - 3:.1f}" '
+                    f'x2="{bx2:.1f}" y2="{by + 3:.1f}" '
+                    f'stroke="{_AXIS_COLOR}" stroke-width="1.5" '
+                    f'opacity="{_AXIS_OPACITY * 0.6}"/>')
+                # Width annotation as ratio
+                w_pct = s_w / max_w * 100
+                mid_x = (bx1 + bx2) / 2
+                parts.append(
+                    f'<text x="{mid_x:.1f}" y="{by - 5:.1f}" '
+                    f'font-size="{font_sm - 1}" fill="{_AXIS_COLOR}" '
+                    f'text-anchor="middle" opacity="{_AXIS_OPACITY}">'
+                    f'{w_pct:.0f}%w</text>')
+            else:
+                # Draw height bracket to the left of the envelope
+                bx = sx - bracket_offset
+                by1 = sy
+                by2 = sy + sh_s
+                parts.append(
+                    f'<line x1="{bx:.1f}" y1="{by1:.1f}" '
+                    f'x2="{bx:.1f}" y2="{by2:.1f}" '
+                    f'stroke="{_AXIS_COLOR}" stroke-width="1.5" '
+                    f'opacity="{_AXIS_OPACITY * 0.6}"/>')
+                parts.append(
+                    f'<line x1="{bx - 3:.1f}" y1="{by1:.1f}" '
+                    f'x2="{bx + 3:.1f}" y2="{by1:.1f}" '
+                    f'stroke="{_AXIS_COLOR}" stroke-width="1.5" '
+                    f'opacity="{_AXIS_OPACITY * 0.6}"/>')
+                parts.append(
+                    f'<line x1="{bx - 3:.1f}" y1="{by2:.1f}" '
+                    f'x2="{bx + 3:.1f}" y2="{by2:.1f}" '
+                    f'stroke="{_AXIS_COLOR}" stroke-width="1.5" '
+                    f'opacity="{_AXIS_OPACITY * 0.6}"/>')
+                h_pct = s_h / max_h * 100
+                mid_y = (by1 + by2) / 2
+                parts.append(
+                    f'<text x="{bx - 5:.1f}" y="{mid_y + font_sm * 0.35:.1f}" '
+                    f'font-size="{font_sm - 1}" fill="{_AXIS_COLOR}" '
+                    f'text-anchor="end" opacity="{_AXIS_OPACITY}">'
+                    f'{h_pct:.0f}%h</text>')
+
+    # --- Stage centroid markers with order numbers ---
+    for i, (cx, cy) in enumerate(centroids):
+        px = cx * scale
+        py = cy * scale
+
+        # Order number circle
+        parts.append(
+            f'<circle cx="{px:.1f}" cy="{py:.1f}" r="10" '
+            f'fill="white" stroke="{_AXIS_COLOR}" stroke-width="1.5" '
+            f'opacity="{_AXIS_OPACITY}"/>')
+        parts.append(
+            f'<text x="{px:.1f}" y="{py + font_sm * 0.35:.1f}" '
+            f'font-size="{font_sm}" fill="{_AXIS_COLOR}" '
+            f'text-anchor="middle" font-weight="bold" '
+            f'opacity="{_AXIS_OPACITY}">{i + 1}</text>')
+
+        # Tick mark perpendicular to axis
+        if length > 0:
+            tick_len = 8
+            parts.append(
+                f'<line x1="{px - uy * tick_len:.1f}" y1="{py + ux * tick_len:.1f}" '
+                f'x2="{px + uy * tick_len:.1f}" y2="{py - ux * tick_len:.1f}" '
+                f'stroke="{_AXIS_COLOR}" stroke-width="1.5" '
+                f'opacity="{_AXIS_OPACITY * 0.6}"/>')
+
+
+def _draw_radial_axis(parts: List[str], centroids: List[Tuple[float, float]],
+                      params: dict, scale: float,
+                      sw: int, sh: int, font_sm: int,
+                      result: Optional[DetectionResult] = None) -> None:
+    """Draw radial axis: center crosshair + radius circle + angular spokes."""
+    center = params.get('center')
+    radius = params.get('radius', 0)
+    if not center or radius <= 0:
+        return
+
+    cx = center[0] * scale
+    cy = center[1] * scale
+    r = radius * scale
+    cross = 12
+
+    # Center crosshair
+    parts.append(
+        f'<line x1="{cx - cross:.1f}" y1="{cy:.1f}" '
+        f'x2="{cx + cross:.1f}" y2="{cy:.1f}" '
+        f'stroke="{_AXIS_COLOR}" stroke-width="2" opacity="{_AXIS_OPACITY}"/>')
+    parts.append(
+        f'<line x1="{cx:.1f}" y1="{cy - cross:.1f}" '
+        f'x2="{cx:.1f}" y2="{cy + cross:.1f}" '
+        f'stroke="{_AXIS_COLOR}" stroke-width="2" opacity="{_AXIS_OPACITY}"/>')
+
+    # Radius circle
+    parts.append(
+        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" '
+        f'fill="none" stroke="{_AXIS_COLOR}" stroke-width="1.5" '
+        f'stroke-dasharray="6,4" opacity="{_AXIS_OPACITY * 0.5}"/>')
+
+    # Spokes to each stage centroid + order number
+    for i, (sx, sy) in enumerate(centroids):
+        px = sx * scale
+        py = sy * scale
+
+        # Spoke line from center to centroid
+        parts.append(
+            f'<line x1="{cx:.1f}" y1="{cy:.1f}" '
+            f'x2="{px:.1f}" y2="{py:.1f}" '
+            f'stroke="{_AXIS_COLOR}" stroke-width="1" '
+            f'stroke-dasharray="4,3" opacity="{_AXIS_OPACITY * 0.4}"/>')
+
+        # Order number at centroid
+        parts.append(
+            f'<circle cx="{px:.1f}" cy="{py:.1f}" r="10" '
+            f'fill="white" stroke="{_AXIS_COLOR}" stroke-width="1.5" '
+            f'opacity="{_AXIS_OPACITY}"/>')
+        parts.append(
+            f'<text x="{px:.1f}" y="{py + font_sm * 0.35:.1f}" '
+            f'font-size="{font_sm}" fill="{_AXIS_COLOR}" '
+            f'text-anchor="middle" font-weight="bold" '
+            f'opacity="{_AXIS_OPACITY}">{i + 1}</text>')
+
+    # Center label
+    parts.append(
+        f'<text x="{cx:.1f}" y="{cy - cross - 4:.1f}" '
+        f'font-size="{font_sm - 1}" fill="{_AXIS_COLOR}" '
+        f'text-anchor="middle" opacity="{_AXIS_OPACITY}">center</text>')
+
+
+def _draw_grid_axis(parts: List[str], centroids: List[Tuple[float, float]],
+                    params: dict, scale: float,
+                    sw: int, sh: int, font_sm: int,
+                    result: Optional[DetectionResult] = None) -> None:
+    """Draw grid axis: column and row guide lines."""
+    cols = params.get('col_positions', [])
+    rows = params.get('row_positions', [])
+
+    if not cols or not rows:
+        return
+
+    # Compute extent from stage centroids for line length
+    xs = [c[0] for c in centroids]
+    ys = [c[1] for c in centroids]
+    x_min = min(xs) * scale
+    x_max = max(xs) * scale
+    y_min = min(ys) * scale
+    y_max = max(ys) * scale
+    pad_x = (x_max - x_min) * 0.15
+    pad_y = (y_max - y_min) * 0.15
+
+    # Column lines (vertical)
+    for i, col_pos in enumerate(cols):
+        x = col_pos * scale
+        parts.append(
+            f'<line x1="{x:.1f}" y1="{max(0, y_min - pad_y):.1f}" '
+            f'x2="{x:.1f}" y2="{min(sh, y_max + pad_y):.1f}" '
+            f'stroke="{_AXIS_COLOR}" stroke-width="1.5" '
+            f'stroke-dasharray="6,4" opacity="{_AXIS_OPACITY * 0.5}"/>')
+        # Column label at top
+        parts.append(
+            f'<text x="{x:.1f}" y="{max(12, y_min - pad_y - 4):.1f}" '
+            f'font-size="{font_sm - 1}" fill="{_AXIS_COLOR}" '
+            f'text-anchor="middle" opacity="{_AXIS_OPACITY}">C{i + 1}</text>')
+
+    # Row lines (horizontal)
+    for i, row_pos in enumerate(rows):
+        y = row_pos * scale
+        parts.append(
+            f'<line x1="{max(0, x_min - pad_x):.1f}" y1="{y:.1f}" '
+            f'x2="{min(sw, x_max + pad_x):.1f}" y2="{y:.1f}" '
+            f'stroke="{_AXIS_COLOR}" stroke-width="1.5" '
+            f'stroke-dasharray="6,4" opacity="{_AXIS_OPACITY * 0.5}"/>')
+        # Row label at left
+        parts.append(
+            f'<text x="{max(4, x_min - pad_x - 4):.1f}" y="{y + font_sm * 0.35:.1f}" '
+            f'font-size="{font_sm - 1}" fill="{_AXIS_COLOR}" '
+            f'text-anchor="end" opacity="{_AXIS_OPACITY}">R{i + 1}</text>')
+
+    # Stage order numbers at centroids
+    for i, (cx, cy) in enumerate(centroids):
+        px = cx * scale
+        py = cy * scale
+        parts.append(
+            f'<circle cx="{px:.1f}" cy="{py:.1f}" r="10" '
+            f'fill="white" stroke="{_AXIS_COLOR}" stroke-width="1.5" '
+            f'opacity="{_AXIS_OPACITY}"/>')
+        parts.append(
+            f'<text x="{px:.1f}" y="{py + font_sm * 0.35:.1f}" '
+            f'font-size="{font_sm}" fill="{_AXIS_COLOR}" '
+            f'text-anchor="middle" font-weight="bold" '
+            f'opacity="{_AXIS_OPACITY}">{i + 1}</text>')
+
+
+# ---------------------------------------------------------------------------
+#  Main renderer
+# ---------------------------------------------------------------------------
+
+def render_rich_svg(result: DetectionResult, slide_w: int, slide_h: int,
+                    scale: float = 0.0, show_labels: bool = True,
+                    show_anchor_lines: bool = True) -> str:
+    """Render detection result as rich SVG with actual shape geometry.
+
+    Each shape is drawn with its real outline (preset geometry or custom path),
+    tinted with its original fill color, then overlaid with a colored stroke
+    indicating its detection role (stage, companion, connector, fixed).
+
+    Args:
+        result: DetectionResult from detect_slide().
+        slide_w, slide_h: Slide dimensions in EMU.
+        scale: EMU-to-pixel scale. 0 = auto-fit to 1400px wide.
+        show_labels: Draw role labels (S1, C, X, F) and text content.
+        show_anchor_lines: Draw companion-to-stage anchor lines.
+
+    Returns:
+        SVG string.
+    """
+    if scale <= 0:
+        scale = 1400.0 / slide_w if slide_w > 0 else 0.0001
+    sw = int(slide_w * scale)
+    sh = int(slide_h * scale)
+
+    # Sizing
+    font_sm = max(8, int(sh * 0.013))
+    font_xs = max(7, int(sh * 0.010))
+    font_lg = max(11, int(sh * 0.018))
+    stroke_role = max(2, round(sw * 0.002))
+
+    # Build element→role map
+    role_map: Dict[int, Tuple[str, str, str]] = {}  # idx → (role, color, label)
+    for i, stage_els in enumerate(result.stages):
+        color = _STAGE_COLORS[i % len(_STAGE_COLORS)]
+        for el in stage_els:
+            role_map[el.index] = ('stage', color, f'S{i+1}')
+    for comp in result.companions:
+        color = _STAGE_COLORS[comp.anchor_stage % len(_STAGE_COLORS)]
+        role_map[comp.element.index] = ('companion', color, 'C')
+    for conn in result.connectors:
+        role_map[conn.element.index] = ('connector', '#FF8C00', 'X')
+    for el in result.fixed:
+        role_map[el.index] = ('fixed', '#888888', 'F')
+
+    # SVG header
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" '
+        f'width="{sw}" height="{sh + 80}" viewBox="0 0 {sw} {sh + 80}" '
+        f'font-family="Segoe UI, Arial, sans-serif">',
+        # Slide background
+        f'<rect width="{sw}" height="{sh}" fill="#F8F9FA" stroke="#DEE2E6" stroke-width="1"/>',
+    ]
+
+    # --- Layer 1: Original shapes (fill only, no stroke) ---
+    parts.append('<!-- Layer 1: Original shape fills -->')
+    for el in result.all_elements:
+        fill_color = _extract_fill_color(el.xml_element)
+        if fill_color is None:
+            fill_color = '#D0D0D0'
+
+        svg_shape = _get_shape_svg(el, scale)
+        if svg_shape:
+            style = f'fill:{fill_color};fill-opacity:0.35;stroke:none'
+            parts.append(svg_shape.replace('{style}', f'style="{style}"'))
+
+    # --- Layer 2: Role overlay strokes ---
+    parts.append('<!-- Layer 2: Detection role overlays -->')
+    for el in result.all_elements:
+        if el.index not in role_map:
+            continue
+
+        role, color, label = role_map[el.index]
+        style_def = _ROLE_STYLES[role]
+        sw_el = stroke_role * style_def['stroke_width_mult']
+        fill_op = style_def['fill_opacity']
+        dash = style_def['stroke_dash']
+
+        svg_shape = _get_shape_svg(el, scale)
+        if svg_shape:
+            style_str = (f'fill:{color};fill-opacity:{fill_op};'
+                         f'stroke:{color};stroke-width:{sw_el:.1f}')
+            if dash:
+                style_str += f';stroke-dasharray:{dash}'
+            parts.append(svg_shape.replace('{style}', f'style="{style_str}"'))
+
+    # --- Layer 3: Labels and text ---
+    if show_labels:
+        parts.append('<!-- Layer 3: Labels -->')
+        for el in result.all_elements:
+            if el.index not in role_map:
+                continue
+
+            role, color, label = role_map[el.index]
+            lx = el.bbox.x * scale + 3
+            ly = el.bbox.y * scale + font_sm + 1
+
+            # Role badge
+            badge_w = len(label) * font_sm * 0.65 + 6
+            parts.append(
+                f'<rect x="{lx - 2:.1f}" y="{ly - font_sm:.1f}" '
+                f'width="{badge_w:.1f}" height="{font_sm + 3}" '
+                f'fill="{color}" rx="2" opacity="0.85"/>')
+            parts.append(
+                f'<text x="{lx:.1f}" y="{ly:.1f}" '
+                f'font-size="{font_sm}" fill="white" font-weight="bold">'
+                f'{xml_escape(label)}</text>')
+
+            # Element text content (small, below badge)
+            text = _extract_text(el.xml_element, max_len=25)
+            if text and el.bbox.cx * scale > 40:
+                ty = ly + font_xs + 4
+                parts.append(
+                    f'<text x="{lx:.1f}" y="{ty:.1f}" '
+                    f'font-size="{font_xs}" fill="#333" opacity="0.8">'
+                    f'{xml_escape(text)}</text>')
+
+    # --- Layer 4: Anchor lines (companions → stages) ---
+    if show_anchor_lines:
+        parts.append('<!-- Layer 4: Anchor lines -->')
+        for comp in result.companions:
+            el = comp.element
+            if comp.anchor_stage < len(result.stages) and result.stages[comp.anchor_stage]:
+                anchor_el = result.stages[comp.anchor_stage][0]
+                color = _STAGE_COLORS[comp.anchor_stage % len(_STAGE_COLORS)]
+                x1 = el.bbox.center_x * scale
+                y1 = el.bbox.center_y * scale
+                x2 = anchor_el.bbox.center_x * scale
+                y2 = anchor_el.bbox.center_y * scale
+                parts.append(
+                    f'<line x1="{x1:.1f}" y1="{y1:.1f}" '
+                    f'x2="{x2:.1f}" y2="{y2:.1f}" '
+                    f'stroke="{color}" stroke-width="1" '
+                    f'stroke-dasharray="3,3" opacity="0.4"/>')
+
+    # --- Layer 5: Pattern axis overlay ---
+    parts.append('<!-- Layer 5: Pattern axis -->')
+    _draw_pattern_axis(parts, result, scale, sw, sh, font_sm)
+
+    # --- Info panel ---
+    parts.append('<!-- Info panel -->')
+    panel_y = sh + 5
+    # Background
+    parts.append(
+        f'<rect x="0" y="{sh}" width="{sw}" height="80" fill="white"/>')
+
+    # Stats line
+    parts.append(
+        f'<text x="10" y="{panel_y + 16}" font-size="{font_lg}" fill="#333">'
+        f'Stages: {len(result.stages)} | '
+        f'Companions: {len(result.companions)} | '
+        f'Connectors: {len(result.connectors)} | '
+        f'Fixed: {len(result.fixed)} | '
+        f'Pattern: {result.pattern_type} | '
+        f'Confidence: {result.confidence:.0%}'
+        f'</text>')
+
+    # Legend
+    legend_y = panel_y + 38
+    legend_items = [
+        ('Stage', '#FF6B6B', ''),
+        ('Companion', '#4ECDC4', '6,3'),
+        ('Connector', '#FF8C00', '3,3'),
+        ('Fixed', '#888888', '2,4'),
+        ('Axis', _AXIS_COLOR, '8,4'),
+    ]
+    lx = 10
+    for name, color, dash in legend_items:
+        # Color swatch
+        dash_attr = f' stroke-dasharray="{dash}"' if dash else ''
+        parts.append(
+            f'<rect x="{lx}" y="{legend_y}" width="14" height="14" '
+            f'fill="{color}" fill-opacity="0.3" stroke="{color}" '
+            f'stroke-width="2"{dash_attr}/>')
+        parts.append(
+            f'<text x="{lx + 18}" y="{legend_y + 11}" '
+            f'font-size="{font_xs + 1}" fill="#555">{name}</text>')
+        lx += len(name) * (font_xs + 1) * 0.6 + 30
+
+    # Element count
+    parts.append(
+        f'<text x="{sw - 10}" y="{panel_y + 16}" font-size="{font_xs}" '
+        f'fill="#999" text-anchor="end">'
+        f'{len(result.all_elements)} elements total</text>')
+
+    parts.append('</svg>')
+    return '\n'.join(parts)
+
+
+def _get_shape_svg(el: ElementRecord, scale: float) -> Optional[str]:
+    """Get SVG element string for a shape, using best available geometry.
+
+    Applies rotation around the shape's center when el.rotation != 0.
+    """
+    inner = _get_shape_svg_inner(el, scale)
+    if inner is None:
+        return None
+
+    # Apply rotation and/or flip if present
+    rot = getattr(el, 'rotation', 0.0) % 360.0  # normalize to 0-360
+    flip_h = getattr(el, 'flip_h', False)
+    flip_v = getattr(el, 'flip_v', False)
+    has_transform = abs(rot) > 0.01 or flip_h or flip_v
+
+    if has_transform:
+        cx = (el.bbox.x + el.bbox.cx / 2) * scale
+        cy = (el.bbox.y + el.bbox.cy / 2) * scale
+        transforms = []
+        if flip_h or flip_v:
+            sx = -1 if flip_h else 1
+            sy = -1 if flip_v else 1
+            transforms.append(
+                f'translate({cx:.1f},{cy:.1f}) '
+                f'scale({sx},{sy}) '
+                f'translate({-cx:.1f},{-cy:.1f})')
+        if abs(rot) > 0.01:
+            transforms.append(f'rotate({rot:.2f},{cx:.1f},{cy:.1f})')
+        xform = ' '.join(transforms)
+        return f'<g transform="{xform}">{inner}</g>'
+
+    return inner
+
+
+def _get_shape_svg_inner(el: ElementRecord, scale: float) -> Optional[str]:
+    """Get raw SVG element string without rotation applied."""
+    # Try custom geometry first (freeform paths)
+    if el.metadata.get('has_custgeom'):
+        path_d = _custgeom_to_svg_path(el.xml_element, el.bbox, scale)
+        if path_d:
+            return f'<path d="{path_d}" {{style}}/>'
+
+    # Try preset geometry
+    preset = el.metadata.get('preset_geom', '')
+    if preset:
+        svg = _preset_to_svg(preset, el.bbox, scale)
+        if svg:
+            return svg
+
+    # Connector lines
+    if el.tag == 'cxnSp':
+        x1 = el.bbox.x * scale
+        y1 = el.bbox.y * scale
+        x2 = (el.bbox.x + el.bbox.cx) * scale
+        y2 = (el.bbox.y + el.bbox.cy) * scale
+        return (f'<line x1="{x1:.1f}" y1="{y1:.1f}" '
+                f'x2="{x2:.1f}" y2="{y2:.1f}" {{style}}/>')
+
+    # Fallback: bounding box rectangle
+    x = el.bbox.x * scale
+    y = el.bbox.y * scale
+    w = max(1, el.bbox.cx * scale)
+    h = max(1, el.bbox.cy * scale)
+    return f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" {{style}}/>'

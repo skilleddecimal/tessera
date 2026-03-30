@@ -27,19 +27,47 @@ def build_report(stages: List[List[ElementRecord]],
     Large gap = high confidence (clear winner).
     Small gap = low confidence (ambiguous detection).
     """
-    # Confidence from score gap
+    # Confidence from multiple convergent signals (Rule 13).
+    # 1. Score gap: large gap between best and runner-up = clear winner.
+    # 2. Pattern quality: how well the data fits the detected pattern.
+    # 3. Stage count: more stages = more evidence for the pattern.
+    # These are blended using their own variance (data-derived weighting).
+
+    signals = []
+
+    # Signal 1: Score gap (discriminability)
     if len(alternatives) >= 2:
         gap = alternatives[0].combined_score - alternatives[1].combined_score
         max_score = alternatives[0].combined_score
-        if max_score > 0:
-            confidence = min(gap / max_score, 1.0)
-        else:
-            confidence = 0.0
+        gap_signal = min(gap / max_score, 1.0) if max_score > 0 else 0.0
     elif len(alternatives) == 1:
-        # Only one candidate — confidence is its absolute score
-        confidence = alternatives[0].combined_score
+        gap_signal = 1.0  # no competition = maximum discriminability
     else:
-        confidence = 0.0
+        gap_signal = 0.0
+    signals.append(gap_signal)
+
+    # Signal 2: Pattern quality (how well the data fits)
+    signals.append(min(best.pattern_score, 1.0))
+
+    # Signal 3: Stage count evidence (log-scaled)
+    n_stages = len(stages)
+    if n_stages >= 2:
+        count_signal = math.log2(n_stages) / math.log2(n_stages + 1)
+    else:
+        count_signal = 0.0
+    signals.append(count_signal)
+
+    # Blend signals by their variance (signals that agree get
+    # higher weight; high variance means disagreement).
+    # This is the "convergent confidence" principle.
+    mean_sig = sum(signals) / len(signals)
+    sig_variance = sum((s - mean_sig)**2 for s in signals) / len(signals)
+
+    # When signals converge (low variance), confidence is near the mean.
+    # When they diverge, confidence drops. The penalty factor uses
+    # the variance directly — no arbitrary constant.
+    convergence = 1.0 / (1.0 + sig_variance)
+    confidence = mean_sig * convergence
 
     return DetectionResult(
         stages=stages,

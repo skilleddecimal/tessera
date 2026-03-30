@@ -126,6 +126,123 @@ def _is_connector_element(el: ElementRecord) -> bool:
     return el.tag == 'cxnSp'
 
 
+def _compute_offset_coherence(non_stage_els: List[ElementRecord],
+                               stage_bboxes: List[BBox]
+                               ) -> Tuple[Dict[int, Tuple[int, float, float]],
+                                          Dict[int, int]]:
+    """Offset Coherence: detect companions by consistent offset patterns.
+
+    For each non-stage element, compute its offset vector to every stage.
+    Then check if groups of non-stage elements share a consistent offset
+    pattern (same relative position to their nearest stage). Elements with
+    coherent offsets are companions; those without are candidates for fixed.
+
+    Returns: (companion_map, group_size_map) where:
+        companion_map: {element_index: (anchor_stage, off_x, off_y)}
+        group_size_map: {element_index: N} — how many elements shared
+            this element's offset direction group.
+    """
+    if not non_stage_els or not stage_bboxes:
+        return {}, {}
+
+    n_stages = len(stage_bboxes)
+
+    # For each non-stage element, compute normalized offset to nearest stage
+    el_offsets: List[Tuple[ElementRecord, int, float, float, float]] = []
+    for el in non_stage_els:
+        nearest_idx, dist, off_x, off_y = _nearest_stage(el, stage_bboxes)
+        el_offsets.append((el, nearest_idx, off_x, off_y, dist))
+
+    if len(el_offsets) < 2:
+        # With only 1 non-stage element, no coherence check possible
+        if el_offsets:
+            idx = el_offsets[0][0].index
+            return (
+                {idx: (el_offsets[0][1], el_offsets[0][2], el_offsets[0][3])},
+                {idx: 1},
+            )
+        return {}, {}
+
+    # Group by offset direction using data-derived clustering.
+    # Compute angles, sort, and split at the natural gaps (same gap-of-gaps
+    # method used throughout the pipeline — Rule 12 compliant).
+    angle_data = []
+    for el, anchor, off_x, off_y, dist in el_offsets:
+        angle = math.atan2(off_y, off_x)
+        angle_data.append((angle, el, anchor, off_x, off_y))
+
+    angle_data.sort(key=lambda x: x[0])
+    offset_groups: Dict[int, List[Tuple[ElementRecord, int, float, float]]] = {}
+
+    if len(angle_data) < 3:
+        # Too few elements to cluster — put all in one group
+        for i, (_, el, anchor, off_x, off_y) in enumerate(angle_data):
+            offset_groups.setdefault(0, []).append((el, anchor, off_x, off_y))
+    else:
+        # Gap-of-gaps on sorted angles to find natural directional clusters
+        angles_sorted = [a[0] for a in angle_data]
+        gaps = [angles_sorted[i+1] - angles_sorted[i] for i in range(len(angles_sorted)-1)]
+        if gaps and max(gaps) > 0:
+            sorted_gaps = sorted(gaps)
+            best_jump = 0.0
+            best_boundary = None
+            for k in range(len(sorted_gaps) - 1):
+                jump = sorted_gaps[k+1] - sorted_gaps[k]
+                if jump > best_jump:
+                    best_jump = jump
+                    best_boundary = (sorted_gaps[k] + sorted_gaps[k+1]) / 2.0
+            # Split at gaps exceeding the boundary
+            group_idx = 0
+            offset_groups[0] = [(angle_data[0][1], angle_data[0][2], angle_data[0][3], angle_data[0][4])]
+            for i in range(len(gaps)):
+                if best_boundary is not None and gaps[i] > best_boundary:
+                    group_idx += 1
+                offset_groups.setdefault(group_idx, []).append(
+                    (angle_data[i+1][1], angle_data[i+1][2], angle_data[i+1][3], angle_data[i+1][4]))
+        else:
+            # All same angle — one group
+            for _, el, anchor, off_x, off_y in angle_data:
+                offset_groups.setdefault(0, []).append((el, anchor, off_x, off_y))
+
+    companion_map: Dict[int, Tuple[int, float, float]] = {}
+    group_size_map: Dict[int, int] = {}
+
+    for bin_idx, group in offset_groups.items():
+        if len(group) < 2:
+            # Single element in this direction — mark with group_size=1.
+            # The caller decides whether singletons are companions or fixed
+            # based on additional spatial evidence.
+            el, anchor, off_x, off_y = group[0]
+            companion_map[el.index] = (anchor, off_x, off_y)
+            group_size_map[el.index] = 1
+            continue
+
+        # Multiple elements sharing the same offset direction.
+        # Check coherence: how consistent are their offset magnitudes?
+        magnitudes = [math.sqrt(ox**2 + oy**2) for _, _, ox, oy in group]
+        mean_mag = sum(magnitudes) / len(magnitudes)
+        if mean_mag > 0:
+            variance = sum((m - mean_mag)**2 for m in magnitudes) / len(magnitudes)
+            cv = math.sqrt(variance) / mean_mag
+        else:
+            cv = 0.0
+
+        # Data-derived: CV < 1.0 means offsets are more similar than different.
+        # This is a natural threshold — CV of 1.0 means std equals mean.
+        if cv < 1.0:
+            # Coherent group — all are companions
+            for el, anchor, off_x, off_y in group:
+                companion_map[el.index] = (anchor, off_x, off_y)
+                group_size_map[el.index] = len(group)
+        else:
+            # Incoherent — each element treated individually (group_size=1)
+            for el, anchor, off_x, off_y in group:
+                companion_map[el.index] = (anchor, off_x, off_y)
+                group_size_map[el.index] = 1
+
+    return companion_map, group_size_map
+
+
 def classify_roles(elements: List[ElementRecord],
                    candidate: CandidateGrouping,
                    slide_w: int, slide_h: int
@@ -159,7 +276,14 @@ def classify_roles(elements: List[ElementRecord],
     stage_bboxes = _stage_bboxes(candidate, elements)
     group_bb = _group_bbox(stage_bboxes)
 
+    # Compute stage area statistics for companion-vs-fixed discrimination.
+    # An element much larger than the stages themselves is a container/background,
+    # not a companion. Use the slide's own stage areas as the reference (Rule 12).
+    stage_areas = [sb.area for sb in stage_bboxes if sb.area > 0]
+    max_stage_area = max(stage_areas) if stage_areas else 0
+
     # Determine pattern axis for inter-stage detection
+    # Use centroid-derived axis projection instead of axis-string branching
     axis = candidate.pattern_type
     if axis == 'linear' and candidate.pattern_params.get('axis'):
         axis = candidate.pattern_params['axis']
@@ -168,36 +292,54 @@ def classify_roles(elements: List[ElementRecord],
     connectors: List[ConnectorRecord] = []
     fixed: List[ElementRecord] = []
 
-    # Classify each non-stage element
+    # Collect non-stage elements for offset coherence analysis
+    non_stage_els: List[ElementRecord] = []
+    connector_els: List[ElementRecord] = []
     for el in elements:
         if el.index in stage_set:
             continue
-
-        # Check 1: Is this a cxnSp connector with shape references?
         if _is_connector_element(el):
-            between = _is_between_stages(el, stage_bboxes, axis)
-            if between is not None:
-                connectors.append(ConnectorRecord(
-                    element=el,
-                    from_stage=between[0],
-                    to_stage=between[1],
-                    from_site=el.metadata.get('cxn_start_site'),
-                    to_site=el.metadata.get('cxn_end_site'),
-                ))
-                continue
-            # Connector not between stages — might connect to specific stage
+            connector_els.append(el)
+        else:
+            non_stage_els.append(el)
+
+    # Handle connectors (cxnSp elements)
+    for el in connector_els:
+        between = _is_between_stages(el, stage_bboxes, axis)
+        if between is not None:
+            connectors.append(ConnectorRecord(
+                element=el,
+                from_stage=between[0],
+                to_stage=between[1],
+                from_site=el.metadata.get('cxn_start_site'),
+                to_site=el.metadata.get('cxn_end_site'),
+            ))
+        else:
             nearest_idx, dist, off_x, off_y = _nearest_stage(el, stage_bboxes)
             companions.append(CompanionRecord(
                 element=el, anchor_stage=nearest_idx,
                 offset_x=off_x, offset_y=off_y))
-            continue
 
-        # Check 2: Does it contain most of the slide? → background/fixed
-        if group_bb.area > 0 and el.bbox.area > group_bb.area * 1.5:
+    # Compute offset coherence for non-stage, non-connector elements
+    coherence_map, coherence_group_sizes = _compute_offset_coherence(
+        non_stage_els, stage_bboxes)
+
+    # Classify each non-stage element
+    for el in non_stage_els:
+        # Check 1a: Is the element larger than the entire stage group?
+        if group_bb.area > 0 and el.bbox.area > group_bb.area:
             fixed.append(el)
             continue
 
-        # Check 3: Is it between two stages? → inter-stage element
+        # Check 1b: Is the element larger than every individual stage?
+        # A companion is anchored to ONE stage — it should be comparable in
+        # scale to a stage, not dwarf all of them. This is data-derived from
+        # the slide's own stage areas (Rule 12).
+        if max_stage_area > 0 and el.bbox.area > max_stage_area:
+            fixed.append(el)
+            continue
+
+        # Check 2: Is it between two stages? → inter-stage element
         between = _is_between_stages(el, stage_bboxes, axis)
         if between is not None:
             connectors.append(ConnectorRecord(
@@ -207,19 +349,35 @@ def classify_roles(elements: List[ElementRecord],
             ))
             continue
 
-        # Check 4: Is it close to a specific stage? → companion
+        # Check 3: Use offset coherence to determine companion vs fixed.
+        # An element is a companion if the coherence analysis linked it
+        # to a stage AND it's within the group's spatial extent.
         nearest_idx, dist, off_x, off_y = _nearest_stage(el, stage_bboxes)
 
-        # Data-derived proximity threshold: use the stage group's spatial
-        # extent as the scale. An element is a companion if it's within
-        # the group's bounding box extent (max of width/height) from its
-        # nearest stage. This adapts to the layout's actual spread.
         if len(stage_bboxes) >= 2:
             group_extent = max(group_bb.cx, group_bb.cy)
             if group_extent <= 0:
                 group_extent = float('inf')
 
-            if dist < group_extent:
+            # Check 3a: Element outside the group with no coherent companion
+            # group is fixed/global, not a companion. A companion outside the
+            # stage group must be part of a repeating pattern (group_size >= 2)
+            # — otherwise it's a title, background, or decoration (Rule 3).
+            grp_size = coherence_group_sizes.get(el.index, 0)
+            el_overlaps_group = (
+                el.bbox.right > group_bb.x and el.bbox.x < group_bb.right and
+                el.bbox.bottom > group_bb.y and el.bbox.y < group_bb.bottom
+            )
+            if not el_overlaps_group and grp_size < 2:
+                fixed.append(el)
+                continue
+
+            if dist < group_extent and el.index in coherence_map:
+                anchor, coff_x, coff_y = coherence_map[el.index]
+                companions.append(CompanionRecord(
+                    element=el, anchor_stage=anchor,
+                    offset_x=coff_x, offset_y=coff_y))
+            elif dist < group_extent:
                 companions.append(CompanionRecord(
                     element=el, anchor_stage=nearest_idx,
                     offset_x=off_x, offset_y=off_y))
