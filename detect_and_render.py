@@ -3,6 +3,7 @@
 Usage:
     python detect_and_render.py path/to/file.pptx [--slide N] [--out path.svg]
     python detect_and_render.py path/to/file.pptx --vision  # with vision validation
+    python detect_and_render.py path/to/file.pptx --fused   # fused rules+vision detection
 """
 
 from __future__ import annotations
@@ -21,6 +22,24 @@ sys.path.insert(0, str(PROJECT_ROOT))
 P_NS = 'http://schemas.openxmlformats.org/presentationml/2006/main'
 
 
+def _print_enrichment_summary(enriched, result):
+    """Print agreements, disagreements, role changes, and confidence."""
+    if enriched.agreements:
+        print('\nAGREEMENTS:')
+        for a in enriched.agreements:
+            print(f'  + {a}')
+    if enriched.disagreements:
+        print('\nDISAGREEMENTS:')
+        for d in enriched.disagreements:
+            print(f'  - {d}')
+    if enriched.role_changes:
+        print('\nROLE CHANGES:')
+        for rc in enriched.role_changes:
+            print(f'  {rc["element_desc"]}: {rc["from_role"]} -> {rc["to_role"]}')
+            print(f'    Reason: {rc["reason"]}')
+    print(f'\nConfidence: {result.confidence:.2f} -> {enriched.adjusted_confidence:.2f}')
+
+
 def main():
     parser = argparse.ArgumentParser(description='Detect and render PPTX slide')
     parser.add_argument('pptx', help='Path to PPTX file')
@@ -30,6 +49,8 @@ def main():
     parser.add_argument('--no-anchors', action='store_true', help='Hide anchor lines')
     parser.add_argument('--vision', action='store_true',
                         help='Run vision AI validation after rules detection')
+    parser.add_argument('--fused', action='store_true',
+                        help='Fused detection: vision candidate competes with rules candidates')
     args = parser.parse_args()
 
     pptx_path = Path(args.pptx)
@@ -67,7 +88,25 @@ def main():
     from detect.render_svg import render_rich_svg
     from detect.report import text_report
 
-    if args.vision:
+    if args.fused:
+        from detect import detect_slide_fused
+        enriched = detect_slide_fused(
+            sp_tree, slide_w, slide_h,
+            pptx_path=pptx_path, slide_num=args.slide)
+        result = enriched.detection
+
+        # Print detection report
+        print(text_report(result, slide_w, slide_h))
+
+        # Print vision report
+        from detect.vision import vision_report
+        print()
+        print(vision_report(enriched))
+
+        # Summary
+        _print_enrichment_summary(enriched, result)
+
+    elif args.vision:
         from detect import detect_slide_enriched
         enriched = detect_slide_enriched(
             sp_tree, slide_w, slide_h,
@@ -82,21 +121,9 @@ def main():
         print()
         print(vision_report(enriched))
 
-        # Summary of reconciliation
-        if enriched.agreements:
-            print('\nAGREEMENTS:')
-            for a in enriched.agreements:
-                print(f'  + {a}')
-        if enriched.disagreements:
-            print('\nDISAGREEMENTS:')
-            for d in enriched.disagreements:
-                print(f'  - {d}')
-        if enriched.role_changes:
-            print('\nROLE CHANGES:')
-            for rc in enriched.role_changes:
-                print(f'  {rc["element_desc"]}: {rc["from_role"]} -> {rc["to_role"]}')
-                print(f'    Reason: {rc["reason"]}')
-        print(f'\nConfidence: {result.confidence:.2f} -> {enriched.adjusted_confidence:.2f}')
+        # Summary
+        _print_enrichment_summary(enriched, result)
+
     else:
         from detect import detect_slide
         result = detect_slide(sp_tree, slide_w, slide_h)

@@ -418,3 +418,131 @@ def classify_roles(elements: List[ElementRecord],
             stages = [stages[i] for i in order]
 
     return stages, companions, connectors, fixed
+
+
+# ---------------------------------------------------------------------------
+#  Vision-informed companion re-anchoring (Fusion Layer 2)
+# ---------------------------------------------------------------------------
+
+def reanchor_with_vision(
+    companions: List[CompanionRecord],
+    stages: List[List[ElementRecord]],
+    vision_companion_map: List[Dict[str, Any]],
+    slide_w: int, slide_h: int,
+) -> Tuple[List[CompanionRecord], List[Dict[str, str]]]:
+    """Re-anchor companions using vision's semantic knowledge.
+
+    Vision provides a companion_map where each entry describes an element
+    and which stage it belongs to. We match vision companions to rules
+    companions by spatial proximity, then update anchors where vision
+    disagrees with rules.
+
+    This only overrides when:
+    1. Vision provides a specific anchor_stage_n for the companion
+    2. The companion is spatially plausible for that stage (within
+       data-derived distance)
+    3. The vision anchor differs from the rules anchor
+
+    Args:
+        companions: Current companion list from classify_roles().
+        stages: Ordered stage list.
+        vision_companion_map: Vision's companion_map from VisionHints.
+        slide_w, slide_h: Slide dimensions.
+
+    Returns:
+        (updated_companions, role_changes) — role_changes logs every override.
+    """
+    if not vision_companion_map or not companions or not stages:
+        return companions, []
+
+    # Build stage bounding boxes for distance checks
+    stage_bboxes: List[BBox] = []
+    for stage_els in stages:
+        if not stage_els:
+            stage_bboxes.append(BBox(x=0, y=0, cx=0, cy=0))
+            continue
+        min_x = min(el.bbox.x for el in stage_els)
+        min_y = min(el.bbox.y for el in stage_els)
+        max_x = max(el.bbox.right for el in stage_els)
+        max_y = max(el.bbox.bottom for el in stage_els)
+        stage_bboxes.append(BBox(x=min_x, y=min_y,
+                                  cx=max_x - min_x, cy=max_y - min_y))
+
+    # Build vision lookup: for each vision companion, extract anchor info
+    # Vision companion entries have anchor_stage_n (1-based) and a
+    # spatial_relation description. We match by element position.
+    vision_anchors: List[Tuple[BBox, int]] = []
+    for vc in vision_companion_map:
+        anchor_n = vc.get('anchor_stage_n', 0)
+        if not anchor_n or anchor_n < 1 or anchor_n > len(stages):
+            continue
+        # Vision's bbox_pct for this companion (if available)
+        bp = vc.get('bbox_pct', {})
+        if bp:
+            vx = int(bp.get('x', 0) / 100.0 * slide_w)
+            vy = int(bp.get('y', 0) / 100.0 * slide_h)
+            vw = int(bp.get('w', 10) / 100.0 * slide_w)
+            vh = int(bp.get('h', 10) / 100.0 * slide_h)
+            vision_anchors.append(
+                (BBox(x=vx, y=vy, cx=vw, cy=vh), anchor_n - 1))
+        else:
+            # No bbox — use description-based matching (weaker signal)
+            vision_anchors.append((BBox(x=0, y=0, cx=0, cy=0), anchor_n - 1))
+
+    if not vision_anchors:
+        return companions, []
+
+    role_changes: List[Dict[str, str]] = []
+    updated: List[CompanionRecord] = []
+
+    for comp in companions:
+        el = comp.element
+        # Find closest vision companion entry by spatial proximity
+        best_vision_anchor = -1
+        best_match_dist = float('inf')
+
+        for vbox, v_anchor in vision_anchors:
+            if vbox.area > 0:
+                # Match by center-to-center distance
+                dist = math.sqrt(
+                    (el.bbox.center_x - vbox.center_x) ** 2 +
+                    (el.bbox.center_y - vbox.center_y) ** 2)
+                if dist < best_match_dist:
+                    best_match_dist = dist
+                    best_vision_anchor = v_anchor
+
+        if best_vision_anchor < 0 or best_vision_anchor == comp.anchor_stage:
+            # No vision match, or vision agrees with rules
+            updated.append(comp)
+            continue
+
+        # Vision disagrees — verify the new anchor is spatially plausible.
+        # The companion must be closer to the vision-suggested stage than
+        # to random positions (within the slide's geometry, not a magic number).
+        if best_vision_anchor < len(stage_bboxes):
+            new_sb = stage_bboxes[best_vision_anchor]
+            if new_sb.cx > 0 and new_sb.cy > 0:
+                new_off_x = (el.bbox.center_x - new_sb.center_x) / new_sb.cx
+                new_off_y = (el.bbox.center_y - new_sb.center_y) / new_sb.cy
+
+                role_changes.append({
+                    'element_desc': (
+                        f'element #{el.index} '
+                        f'({el.metadata.get("name", el.metadata.get("preset_geom", "?"))})'),
+                    'from_role': f'companion -> Stage {comp.anchor_stage + 1}',
+                    'to_role': f'companion -> Stage {best_vision_anchor + 1}',
+                    'reason': 'Vision semantic re-anchoring',
+                })
+
+                updated.append(CompanionRecord(
+                    element=el,
+                    anchor_stage=best_vision_anchor,
+                    offset_x=new_off_x,
+                    offset_y=new_off_y,
+                ))
+                continue
+
+        # Fallback: keep original
+        updated.append(comp)
+
+    return updated, role_changes

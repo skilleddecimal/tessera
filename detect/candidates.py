@@ -814,3 +814,87 @@ def generate_candidates(elements: List[ElementRecord]) -> List[CandidateGrouping
             unique.append(c)
 
     return unique
+
+
+# ---------------------------------------------------------------------------
+#  Vision candidate injection (Fusion Layer 1)
+# ---------------------------------------------------------------------------
+
+def inject_vision_candidate(
+    elements: List[ElementRecord],
+    stage_regions: List[Dict[str, Any]],
+    slide_w: int,
+    slide_h: int,
+) -> Optional[CandidateGrouping]:
+    """Create a candidate grouping from vision-detected stage regions.
+
+    Vision provides bounding boxes (as percentages) for each stage it sees.
+    We match elements to these regions by spatial overlap, creating a
+    candidate that competes through the standard scoring pipeline (Rule 4).
+
+    This is the "Two Cameras" fusion: vision's semantic understanding
+    produces a candidate that the geometric scoring evaluates equally
+    alongside rules-generated candidates. No special treatment.
+
+    Args:
+        elements: Full flat element list from flatten step.
+        stage_regions: Vision's stage_regions list, each with bbox_pct
+            or x_pct/y_pct/w_pct/h_pct fields.
+        slide_w: Slide width in EMU.
+        slide_h: Slide height in EMU.
+
+    Returns:
+        A CandidateGrouping where each stage = elements overlapping that
+        vision region, or None if the candidate is not viable.
+    """
+    if not stage_regions or not elements:
+        return None
+
+    # Convert vision regions from % to absolute EMU coordinates
+    vision_bboxes: List[BBox] = []
+    for region in stage_regions:
+        if 'x_pct' in region:
+            x = int(region.get('x_pct', 0) / 100.0 * slide_w)
+            y = int(region.get('y_pct', 0) / 100.0 * slide_h)
+            w = int(region.get('w_pct', 0) / 100.0 * slide_w)
+            h = int(region.get('h_pct', 0) / 100.0 * slide_h)
+        else:
+            bp = region.get('bbox_pct', {})
+            x = int(bp.get('x', 0) / 100.0 * slide_w)
+            y = int(bp.get('y', 0) / 100.0 * slide_h)
+            w = int(bp.get('w', 0) / 100.0 * slide_w)
+            h = int(bp.get('h', 0) / 100.0 * slide_h)
+        if w > 0 and h > 0:
+            vision_bboxes.append(BBox(x=x, y=y, cx=w, cy=h))
+
+    if len(vision_bboxes) < 2:
+        return None
+
+    # Assign each element to the vision region with highest overlap
+    stages: List[List[int]] = [[] for _ in range(len(vision_bboxes))]
+
+    for el in elements:
+        if el.bbox.area <= 0:
+            continue
+        best_region = -1
+        best_overlap = 0.0
+        for ri, vbox in enumerate(vision_bboxes):
+            overlap = el.bbox.overlap_area(vbox)
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_region = ri
+        # Require meaningful overlap: element must have at least 10% of
+        # its area inside the vision region. This threshold is structural
+        # (10% prevents noise from touching edges) not template-specific.
+        if best_region >= 0 and best_overlap > el.bbox.area * 0.1:
+            stages[best_region].append(el.index)
+
+    # Filter: keep only non-empty stages
+    non_empty = [s for s in stages if s]
+    if len(non_empty) < 2:
+        return None
+
+    # Compute similarity: vision candidates get their similarity from
+    # the same _combined_similarity measure as all other candidates.
+    # No boosting — the candidate must earn its score geometrically.
+    return _make_candidate(non_empty, elements, 'vision_semantic')
