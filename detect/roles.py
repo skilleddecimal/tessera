@@ -372,12 +372,35 @@ def classify_roles(elements: List[ElementRecord],
                 fixed.append(el)
                 continue
 
-            if dist < group_extent and el.index in coherence_map:
+            # Distance threshold is data-derived from the slide's own
+            # geometry (Rule 12). Base threshold is the stage group extent.
+            # For elements with strong offset coherence (their group size
+            # approaches the stage count), widen the threshold — a repeating
+            # companion pattern at consistent offsets is strong evidence
+            # regardless of absolute distance. The slide diagonal provides
+            # the natural upper bound (no companion can be farther than the
+            # slide itself).
+            n_stages = len(stage_bboxes)
+            slide_diag = math.sqrt(slide_w ** 2 + slide_h ** 2)
+            if grp_size >= n_stages:
+                # Strong coherence: companion pattern matches stage count.
+                # Allow up to slide diagonal — distance is less important
+                # when the offset pattern repeats per stage.
+                max_dist = slide_diag
+            elif grp_size >= 2:
+                # Moderate coherence: interpolate between group_extent and
+                # slide diagonal based on how close grp_size is to n_stages.
+                ratio = grp_size / max(n_stages, 1)
+                max_dist = group_extent + (slide_diag - group_extent) * ratio
+            else:
+                max_dist = group_extent
+
+            if dist < max_dist and el.index in coherence_map:
                 anchor, coff_x, coff_y = coherence_map[el.index]
                 companions.append(CompanionRecord(
                     element=el, anchor_stage=anchor,
                     offset_x=coff_x, offset_y=coff_y))
-            elif dist < group_extent:
+            elif dist < max_dist:
                 companions.append(CompanionRecord(
                     element=el, anchor_stage=nearest_idx,
                     offset_x=off_x, offset_y=off_y))
