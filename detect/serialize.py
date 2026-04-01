@@ -193,7 +193,8 @@ def _serialize_element(el: ElementRecord) -> Dict[str, Any]:
         'flip_v': el.flip_v,
         'tag': el.tag,
         'metadata': {k: v for k, v in el.metadata.items()
-                     if isinstance(v, (str, int, float, bool))},
+                     if isinstance(v, (str, int, float, bool,
+                                       dict, list, type(None)))},
     }
 
 

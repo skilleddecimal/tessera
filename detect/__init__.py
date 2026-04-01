@@ -10,6 +10,8 @@ Public API:
         -> EnrichedDetectionResult  (rules + vision, post-hoc reconciliation)
     detect_slide_fused(sp_tree, slide_w, slide_h, pptx_path, slide_num)
         -> EnrichedDetectionResult  (rules + vision, fused candidate injection)
+    detect_slide_genome(sp_tree, slide_w, slide_h, pptx_path, slide_num, slide)
+        -> EnrichedDetectionResult  (genome-enriched vision, primary entry point)
 """
 
 from __future__ import annotations
@@ -24,6 +26,8 @@ from .candidates import generate_candidates, inject_vision_candidate
 from .scoring import score_and_select
 from .roles import classify_roles, reanchor_with_vision
 from .report import build_report
+from .progression import compute_stage_progression
+from .theme import compute_slide_theme
 
 
 def detect_slide(sp_tree, slide_w: int, slide_h: int) -> DetectionResult:
@@ -61,9 +65,17 @@ def detect_slide(sp_tree, slide_w: int, slide_h: int) -> DetectionResult:
         elements, best, slide_w, slide_h)
 
     # Rule 13: Compute confidence, build result with alternatives
-    return build_report(
+    result = build_report(
         stages, companions, connectors, fixed,
         best, alternatives, elements, slide_w, slide_h)
+
+    # Stage progression: determine start, direction, ordering
+    result.progression = compute_stage_progression(result, elements)
+
+    # Slide theme: extract color palette, progression, visual context
+    result.theme = compute_slide_theme(result, elements, slide_w, slide_h)
+
+    return result
 
 
 def detect_slide_enriched(
@@ -141,20 +153,23 @@ def detect_slide_fused(
     pptx_path: Optional[Path] = None,
     slide_num: int = 1,
 ) -> EnrichedDetectionResult:
-    """Fused detection: rules + vision collaborating, not competing.
+    """True fused detection: rules + vision as independent, equal systems.
 
-    The "Two Cameras" architecture:
-    1. Rules engine runs fully (baseline result with geometric precision)
-    2. Vision analyzes the slide (semantic understanding)
-    3. Vision's stage grouping becomes an additional CANDIDATE that competes
-       through the same scoring pipeline (Rule 4: score, don't branch)
-    4. Winner is picked by geometric scoring — whether it came from rules
-       or vision doesn't matter
-    5. Companions are re-anchored using vision's semantic knowledge
-    6. Confidence computed from fused evidence (both systems contributing)
+    Architecture — "Two Independent Cameras":
 
-    The key insight: vision doesn't override rules. It creates an alternative
-    interpretation that the rules scoring evaluates on equal footing.
+    1. Vision analyzes the slide INDEPENDENTLY (no rules context)
+    2. Rules engine generates candidates from XML geometry
+    3. Vision's stage regions become an additional candidate
+    4. Vision corroboration feeds into scoring as the 7th signal
+       (all candidates benefit or suffer from vision agreement)
+    5. Role classification uses vision companion_map as tiebreaker
+    6. Confidence computed from convergent independent evidence
+
+    Key differences from the old sequential approach:
+    - Vision sees ONLY the image (no confirmation bias)
+    - Vision informs candidate SCORING (not just adds one candidate)
+    - Vision companion hints feed INTO classify_roles (not post-hoc)
+    - Both systems contribute to EVERY decision in the pipeline
 
     Args:
         sp_tree: lxml element for the slide's spTree.
@@ -167,72 +182,115 @@ def detect_slide_fused(
         EnrichedDetectionResult with fused detection, vision hints,
         and full audit trail.
     """
-    # --- Step 1: Rules engine (full pipeline) ---
+    # --- Step 1: Flatten elements (shared input for both systems) ---
     elements = flatten_elements(sp_tree, slide_w, slide_h)
 
     if len(elements) < 2:
         result = DetectionResult.empty(elements)
         return EnrichedDetectionResult.without_vision(result)
 
+    # --- Step 2: Independent vision analysis (no rules context) ---
+    vision = None
+    vision_bboxes = None
+    vision_provider = None
+    if pptx_path is not None:
+        from .vision import pptx_slide_to_image, analyze_slide_independent
+        from .types import BBox
+
+        try:
+            image_bytes = pptx_slide_to_image(str(pptx_path), slide_num - 1)
+            if image_bytes is not None:
+                vision = analyze_slide_independent(image_bytes)
+                vision_provider = vision.get('_provider', 'unknown')
+                # Convert vision stage regions to absolute EMU bboxes
+                # for the corroboration signal in scoring
+                stage_regions = vision.get('stage_regions', [])
+                if stage_regions:
+                    vision_bboxes = []
+                    for region in stage_regions:
+                        if 'x_pct' in region:
+                            x = int(region.get('x_pct', 0) / 100.0 * slide_w)
+                            y = int(region.get('y_pct', 0) / 100.0 * slide_h)
+                            w = int(region.get('w_pct', 0) / 100.0 * slide_w)
+                            h = int(region.get('h_pct', 0) / 100.0 * slide_h)
+                        else:
+                            bp = region.get('bbox_pct', {})
+                            x = int(bp.get('x', 0) / 100.0 * slide_w)
+                            y = int(bp.get('y', 0) / 100.0 * slide_h)
+                            w = int(bp.get('w', 0) / 100.0 * slide_w)
+                            h = int(bp.get('h', 0) / 100.0 * slide_h)
+                        if w > 0 and h > 0:
+                            vision_bboxes.append(BBox(x=x, y=y, cx=w, cy=h))
+        except Exception as exc:
+            print(f'Vision analysis failed: {exc}')
+            vision = None
+            vision_bboxes = None
+            vision_provider = None
+
+    # --- Step 3: Rules candidate generation ---
     rules_candidates = generate_candidates(elements)
-    rules_result = None
 
-    if rules_candidates:
-        best, alternatives = score_and_select(
-            rules_candidates, elements, slide_w, slide_h)
-        if best is not None:
-            stages, companions, connectors, fixed = classify_roles(
-                elements, best, slide_w, slide_h)
-            rules_result = build_report(
-                stages, companions, connectors, fixed,
-                best, alternatives, elements, slide_w, slide_h)
-
-    if rules_result is None:
-        rules_result = DetectionResult.empty(elements)
-
-    # --- Step 2: Vision analysis ---
-    if pptx_path is None:
-        return EnrichedDetectionResult.without_vision(rules_result)
-
-    from .vision import validate_with_vision, pptx_slide_to_image, \
-        analyze_slide_with_vision
-
-    try:
-        # Get vision data independently
-        image_bytes = pptx_slide_to_image(str(pptx_path), slide_num - 1)
-        if image_bytes is None:
-            return EnrichedDetectionResult.without_vision(rules_result)
-
-        vision = analyze_slide_with_vision(image_bytes, rules_result)
-    except Exception as exc:
-        print(f'Vision analysis failed: {exc}')
-        return EnrichedDetectionResult.without_vision(rules_result)
-
-    # --- Step 3: Vision candidate injection ---
-    stage_regions = vision.get('stage_regions', [])
-    vision_candidate = inject_vision_candidate(
-        elements, stage_regions, slide_w, slide_h)
-
+    # --- Step 4: Vision candidate injection (competes equally) ---
     agreements = []
     disagreements = []
     role_changes = []
 
-    # Combine rules candidates with vision candidate and re-score
-    fused_candidates = list(rules_candidates)
-    if vision_candidate is not None:
-        fused_candidates.append(vision_candidate)
-        agreements.append(
-            f'Vision candidate injected: {len(vision_candidate.stage_indices)} '
-            f'stages from {len(stage_regions)} vision regions')
+    all_candidates = list(rules_candidates)
+    if vision and vision_provider:
+        agreements.append(f'Vision provider: {vision_provider}')
+    if vision and vision.get('stage_regions'):
+        # Vision's pattern confidence (1-10) normalized to 0.0-1.0
+        v_conf = vision.get('pattern_confidence', 5) / 10.0
+        vision_candidate = inject_vision_candidate(
+            elements, vision['stage_regions'], slide_w, slide_h,
+            vision_confidence=v_conf)
+        if vision_candidate is not None:
+            all_candidates.append(vision_candidate)
+            agreements.append(
+                f'Vision candidate injected: '
+                f'{len(vision_candidate.stage_indices)} stages '
+                f'from {len(vision["stage_regions"])} vision regions')
 
-    # Re-score all candidates (rules + vision) through the same algorithm
+    if not all_candidates:
+        result = DetectionResult.empty(elements)
+        return EnrichedDetectionResult.without_vision(result)
+
+    # --- Step 5: Score all candidates with vision corroboration ---
+    # Vision corroboration signals: bbox overlap (7th) and stage count
+    # agreement (8th). When vision is unavailable, both are 0 for all
+    # candidates → zero variance → zero weight → naturally drops out.
+    v_stage_count = vision.get('stage_count', 0) if vision else 0
+    v_semantic_min = vision.get('semantic_min_stages', 0) if vision else 0
+    v_semantic_max = vision.get('semantic_max_stages', 0) if vision else 0
+    v_pattern_type = vision.get('pattern_type', '') if vision else ''
+    v_shapes_per_stage = vision.get('shapes_per_stage', 0) if vision else 0
+    v_spatial_min = vision.get('min_stages', 0) if vision else 0
+    v_spatial_max = vision.get('max_stages', 0) if vision else 0
     fused_best, fused_alternatives = score_and_select(
-        fused_candidates, elements, slide_w, slide_h)
+        all_candidates, elements, slide_w, slide_h,
+        vision_stage_bboxes=vision_bboxes,
+        vision_stage_count=v_stage_count,
+        vision_semantic_min=v_semantic_min,
+        vision_semantic_max=v_semantic_max,
+        vision_pattern_type=v_pattern_type,
+        vision_shapes_per_stage=v_shapes_per_stage,
+        vision_spatial_min=v_spatial_min,
+        vision_spatial_max=v_spatial_max)
 
     if fused_best is None:
-        # Scoring failed — fall back to rules result
-        from .vision_reconcile import reconcile
-        return reconcile(rules_result, vision)
+        result = DetectionResult.empty(elements)
+        if vision:
+            return EnrichedDetectionResult(
+                detection=result,
+                stage_order=[],
+                adjusted_confidence=0.0,
+                agreements=[],
+                disagreements=['All candidates scored 0'],
+                vision_hints=VisionHints(),
+                vision_raw=vision,
+                role_changes=[],
+            )
+        return EnrichedDetectionResult.without_vision(result)
 
     # Track whether vision candidate won
     vision_won = (fused_best.similarity_type == 'vision_semantic')
@@ -240,31 +298,56 @@ def detect_slide_fused(
         agreements.append(
             'Vision candidate won scoring — geometric quality confirmed '
             'semantic grouping')
-    else:
+        # Fix 2: Vision candidate carries vision's pattern type, not the
+        # geometric model's best fit. The geometric fit scored it correctly
+        # (pattern_score stays), but the label comes from vision's analysis.
+        if v_pattern_type and v_pattern_type != 'unknown':
+            fused_best.pattern_type = v_pattern_type
+    elif vision is not None:
         agreements.append(
             f'Rules candidate won scoring '
             f'(type={fused_best.similarity_type})')
 
-    # --- Step 4: Classify roles with fused winner ---
+    # --- Step 6: Role classification with vision companion hints ---
+    # Vision companion_map feeds INTO classify_roles as a tiebreaker
+    # for ambiguous anchor assignments (not post-hoc override).
+    vision_companion_map = vision.get('companion_map', []) if vision else []
     stages, companions, connectors, fixed = classify_roles(
-        elements, fused_best, slide_w, slide_h)
+        elements, fused_best, slide_w, slide_h,
+        vision_companion_map=vision_companion_map)
 
-    # --- Step 5: Vision companion re-anchoring ---
-    vision_companion_map = vision.get('companion_map', [])
-    if vision_companion_map and companions:
-        companions, anchor_changes = reanchor_with_vision(
-            companions, stages, vision_companion_map, slide_w, slide_h)
-        role_changes.extend(anchor_changes)
-
-    # --- Step 6: Build fused result ---
+    # --- Step 7: Build fused result ---
     fused_result = build_report(
         stages, companions, connectors, fixed,
         fused_best, fused_alternatives, elements, slide_w, slide_h)
 
-    # --- Step 7: Compute fused confidence ---
+    # Stage progression and theme (from slide data + vision context)
+    fused_result.progression = compute_stage_progression(
+        fused_result, elements, vision_data=vision)
+    fused_result.theme = compute_slide_theme(fused_result, elements, slide_w, slide_h)
+
+    if vision is None:
+        return EnrichedDetectionResult.without_vision(fused_result)
+
+    # --- Step 8: Compute fused confidence from independent evidence ---
     from .vision_reconcile import (
         _compute_final_confidence, _extract_vision_hints,
         _reorder_stages_by_flow, _multi_signal_ordering)
+
+    # Also compute a rules-only result for confidence comparison
+    if rules_candidates:
+        rules_best, _ = score_and_select(
+            rules_candidates, elements, slide_w, slide_h)
+        if rules_best is not None:
+            r_stages, r_comps, r_conns, r_fixed = classify_roles(
+                elements, rules_best, slide_w, slide_h)
+            rules_result = build_report(
+                r_stages, r_comps, r_conns, r_fixed,
+                rules_best, [], elements, slide_w, slide_h)
+        else:
+            rules_result = DetectionResult.empty(elements)
+    else:
+        rules_result = DetectionResult.empty(elements)
 
     # Stage ordering from vision
     flow = vision.get('flow_direction', 'unknown')
@@ -276,7 +359,7 @@ def detect_slide_fused(
 
     stage_order = _multi_signal_ordering(fused_result, vision, stage_order)
 
-    # Confidence from fused evidence
+    # Confidence from convergent independent evidence
     adjusted = _compute_final_confidence(
         rules_result, fused_result, vision,
         reconciled=vision_won, agreements=agreements,
@@ -294,4 +377,136 @@ def detect_slide_fused(
         vision_hints=hints,
         vision_raw=vision,
         role_changes=role_changes,
+    )
+
+
+def detect_slide_genome(
+    sp_tree,
+    slide_w: int,
+    slide_h: int,
+    pptx_path: Optional[Path] = None,
+    slide_num: int = 1,
+    slide=None,
+) -> EnrichedDetectionResult:
+    """Genome-enriched detection: vision sees the full element inventory.
+
+    Architecture:
+    1. Rules engine extracts geometry (flatten + SmartArt internals)
+    2. Genome text built from element inventory
+    3. Vision receives slide image + genome text in a single call
+    4. Vision returns element indices and role assignments
+    5. Results converted to standard DetectionResult
+
+    This replaces spatial overlap matching with direct element references.
+    Falls back to detect_slide_fused() on vision failure, then detect_slide().
+
+    Args:
+        sp_tree: lxml element for the slide's spTree.
+        slide_w: Slide width in EMU.
+        slide_h: Slide height in EMU.
+        pptx_path: Path to the PPTX file (needed for slide image rendering).
+        slide_num: 1-based slide number within the PPTX.
+        slide: python-pptx slide object (for SmartArt extraction). Optional.
+
+    Returns:
+        EnrichedDetectionResult with genome-enriched detection and audit trail.
+    """
+    from .genome import build_genome_for_slide
+    from .genome_convert import genome_vision_to_detection
+    from .vision import pptx_slide_to_image, analyze_slide_with_genome
+    from .vision_reconcile import _extract_vision_hints
+
+    # --- Step 1: Build genome ---
+    elements, genome_text, smartart_extra = build_genome_for_slide(
+        sp_tree, slide_w, slide_h, slide)
+
+    if len(elements) < 2:
+        result = DetectionResult.empty(elements)
+        return EnrichedDetectionResult.without_vision(result)
+
+    # --- Step 2: Render slide image ---
+    image_bytes = None
+    if pptx_path is not None:
+        try:
+            image_bytes = pptx_slide_to_image(str(pptx_path), slide_num - 1)
+        except Exception as exc:
+            print(f'Slide image rendering failed: {exc}')
+
+    if image_bytes is None:
+        # No image → fall back to fused detection
+        print('No slide image available, falling back to fused detection')
+        return detect_slide_fused(sp_tree, slide_w, slide_h, pptx_path, slide_num)
+
+    # --- Step 3: Genome-enriched vision analysis ---
+    vision_result = None
+    vision_provider = None
+    try:
+        vision_result, vision_provider = analyze_slide_with_genome(
+            image_bytes, genome_text)
+    except Exception as exc:
+        print(f'Genome vision analysis failed: {exc}')
+
+    if vision_result is None:
+        # Vision failed → fall back to fused detection
+        print('Vision failed, falling back to fused detection')
+        try:
+            return detect_slide_fused(
+                sp_tree, slide_w, slide_h, pptx_path, slide_num)
+        except Exception:
+            return EnrichedDetectionResult.without_vision(
+                detect_slide(sp_tree, slide_w, slide_h))
+
+    # --- Step 4: Convert vision result to DetectionResult ---
+    # Merge flat elements + SmartArt extras into a unified list so the
+    # converter can resolve all genome indices (including SmartArt shapes).
+    all_elements = list(elements) + list(smartart_extra)
+    n_genome = len(all_elements)
+    try:
+        detection = genome_vision_to_detection(
+            vision_result, all_elements, slide_w, slide_h,
+            n_genome_elements=n_genome)
+    except Exception as exc:
+        print(f'Genome conversion failed: {exc}')
+        return detect_slide_fused(
+            sp_tree, slide_w, slide_h, pptx_path, slide_num)
+
+    # --- Step 5: Compute genome confidence ---
+    from .vision_reconcile import compute_genome_confidence
+
+    agreements = [f'Vision provider: {vision_provider}']
+    disagreements = []
+
+    adjusted_confidence = compute_genome_confidence(
+        detection, vision_result, all_elements,
+        agreements=agreements, disagreements=disagreements,
+        n_genome_elements=n_genome)
+
+    # --- Step 6: Build stage ordering ---
+    n_stages = len(detection.stages)
+    stage_order = list(range(n_stages))
+
+    # Use reading_order from primary pattern if available
+    patterns = vision_result.get('patterns', [])
+    for pat in patterns:
+        if pat.get('nested_inside', 'top-level') == 'top-level':
+            ro = pat.get('reading_order', [])
+            if ro and len(ro) == n_stages:
+                # Convert 1-based to 0-based
+                converted = [r - 1 for r in ro if 1 <= r <= n_stages]
+                if len(converted) == n_stages and len(set(converted)) == n_stages:
+                    stage_order = converted
+            break
+
+    # --- Step 7: Extract hints and wrap ---
+    hints = _extract_vision_hints(vision_result)
+
+    return EnrichedDetectionResult(
+        detection=detection,
+        stage_order=stage_order,
+        adjusted_confidence=adjusted_confidence,
+        agreements=agreements,
+        disagreements=disagreements,
+        vision_hints=hints,
+        vision_raw=vision_result,
+        role_changes=[],
     )

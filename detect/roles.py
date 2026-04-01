@@ -13,7 +13,7 @@ Classification uses spatial statistics only — never names, tags, or XML positi
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .types import (BBox, CandidateGrouping, CompanionRecord,
                     ConnectorRecord, ElementRecord)
@@ -243,9 +243,350 @@ def _compute_offset_coherence(non_stage_els: List[ElementRecord],
     return companion_map, group_size_map
 
 
+def _match_element_to_vision_anchor(
+    el: ElementRecord,
+    vision_companion_map: Optional[List[Dict]],
+    stage_bboxes: List[BBox],
+    slide_w: int, slide_h: int,
+) -> Optional[int]:
+    """Find vision's suggested anchor stage for an element.
+
+    Matches the element to the closest vision companion entry by
+    center-to-center distance, then returns that entry's anchor stage
+    (0-based). Returns None if no close match.
+    """
+    if not vision_companion_map:
+        return None
+
+    best_anchor = None
+    best_dist = float('inf')
+
+    for vc in vision_companion_map:
+        anchor_n = vc.get('anchor_stage_n', 0)
+        if anchor_n < 0 or anchor_n > len(stage_bboxes):
+            continue
+        # Convert to 0-based (anchor_n=0 means global → skip)
+        if anchor_n == 0:
+            continue
+        anchor_0 = anchor_n - 1
+
+        # Match by bbox proximity if available
+        bp = vc.get('bbox_pct', {})
+        if bp:
+            vx = int(bp.get('x', 0) / 100.0 * slide_w)
+            vy = int(bp.get('y', 0) / 100.0 * slide_h)
+            vw = int(bp.get('w', 10) / 100.0 * slide_w)
+            vh = int(bp.get('h', 10) / 100.0 * slide_h)
+            vcx = vx + vw // 2
+            vcy = vy + vh // 2
+            dist = math.sqrt(
+                (el.bbox.center_x - vcx) ** 2 +
+                (el.bbox.center_y - vcy) ** 2)
+            if dist < best_dist:
+                best_dist = dist
+                best_anchor = anchor_0
+
+    if best_anchor is None:
+        return None
+
+    # Only accept if the match is spatially plausible:
+    # distance should be less than the average stage size
+    avg_stage_size = 0.0
+    for sb in stage_bboxes:
+        if sb.area > 0:
+            avg_stage_size += math.sqrt(sb.area)
+    if stage_bboxes:
+        avg_stage_size /= len(stage_bboxes)
+
+    if avg_stage_size > 0 and best_dist < avg_stage_size * 2.0:
+        return best_anchor
+    return None
+
+
+# ---------------------------------------------------------------------------
+#  Vision Role Map — creator intent for element classification
+# ---------------------------------------------------------------------------
+
+# Vision now describes roles in free-form text (not a fixed taxonomy).
+# Classification is based on anchor_stage_n:
+#   anchor_stage_n > 0  → companion (stage-anchored)
+#   anchor_stage_n == 0 → global/fixed (slide-level)
+# The role text is used for text-length heuristics in Pass 2 matching,
+# not for companion vs fixed classification.
+
+# Keywords that suggest the element contains extended text (for Pass 2 filtering)
+_LONG_TEXT_KEYWORDS = frozenset({
+    'description', 'explanation', 'detail', 'body', 'paragraph', 'text box',
+    'summary', 'callout',
+})
+_SHORT_TEXT_KEYWORDS = frozenset({
+    'label', 'title', 'heading', 'number', 'indicator', 'name', 'step',
+})
+_NO_TEXT_KEYWORDS = frozenset({
+    'icon', 'image', 'separator', 'line', 'arrow', 'connector', 'shape',
+    'decorative', 'background', 'frame', 'border',
+})
+
+
+def _build_vision_role_map(
+    non_stage_els: List[ElementRecord],
+    vision_companion_map: Optional[List[Dict]],
+    stage_bboxes: List[BBox],
+    slide_w: int, slide_h: int,
+) -> Dict[int, Dict[str, Any]]:
+    """Build a lookup mapping element indices to vision's role assessment.
+
+    For each non-stage element, finds the closest matching vision companion
+    entry and returns the full role context: role, anchor_stage (0-based),
+    spatial_relation, criticality, and whether vision considers it global.
+
+    Returns:
+        {element_index: {
+            'role': str,           # label, description_box, icon, ...
+            'anchor_stage': int,   # 0-based, -1 if global
+            'spatial_relation': str,
+            'criticality': str,
+            'is_global': bool,     # anchor_stage_n == 0
+            'is_companion': bool,  # stage-anchored with companion role
+        }}
+    """
+    if not vision_companion_map or not non_stage_els:
+        return {}
+
+    # Pre-compute vision entry absolute bboxes for matching
+    vision_with_bbox: List[Tuple[int, int, Dict]] = []  # (center_x, center_y, entry)
+    vision_without_bbox: List[Dict] = []
+    for vc in vision_companion_map:
+        bp = vc.get('bbox_pct', {})
+        if bp:
+            vx = int(bp.get('x', 0) / 100.0 * slide_w)
+            vy = int(bp.get('y', 0) / 100.0 * slide_h)
+            vw = int(bp.get('w', 10) / 100.0 * slide_w)
+            vh = int(bp.get('h', 10) / 100.0 * slide_h)
+            vision_with_bbox.append((vx + vw // 2, vy + vh // 2, vc))
+        else:
+            vision_without_bbox.append(vc)
+
+    if not vision_with_bbox and not vision_without_bbox:
+        return {}
+
+    # Average stage size for match distance thresholding
+    avg_stage_size = 0.0
+    for sb in stage_bboxes:
+        if sb.area > 0:
+            avg_stage_size += math.sqrt(sb.area)
+    if stage_bboxes:
+        avg_stage_size /= len(stage_bboxes)
+    # Allow wider matching radius — vision bboxes are approximate
+    match_threshold = max(avg_stage_size * 3.0,
+                          math.sqrt(slide_w ** 2 + slide_h ** 2) * 0.15)
+
+    role_map: Dict[int, Dict[str, Any]] = {}
+
+    # --- Pass 1: match elements to vision entries WITH bbox ---
+    matched_el_indices: Set[int] = set()
+    for el in non_stage_els:
+        best_vc = None
+        best_dist = float('inf')
+        ex, ey = el.bbox.center_x, el.bbox.center_y
+
+        for vcx, vcy, vc in vision_with_bbox:
+            dist = math.sqrt((ex - vcx) ** 2 + (ey - vcy) ** 2)
+            if dist < best_dist:
+                best_dist = dist
+                best_vc = vc
+
+        if best_vc is not None and best_dist <= match_threshold:
+            matched_el_indices.add(el.index)
+            anchor_n = best_vc.get('anchor_stage_n', 0)
+            role = best_vc.get('role', '')
+            is_global = (anchor_n == 0)
+            anchor_0 = max(anchor_n - 1, -1) if not is_global else -1
+            if anchor_0 >= len(stage_bboxes):
+                anchor_0 = -1
+                is_global = True
+            role_map[el.index] = {
+                'role': role,
+                'anchor_stage': anchor_0,
+                'spatial_relation': best_vc.get('spatial_relation', ''),
+                'criticality': best_vc.get('criticality', ''),
+                'is_global': is_global,
+                'is_companion': (not is_global and anchor_0 >= 0),
+            }
+
+    # --- Pass 2: match remaining elements to vision entries WITHOUT bbox ---
+    # Group-based matching: entries with the same (role, spatial_relation)
+    # are matched in bulk to candidate elements, sorted by position.
+    # This prevents greedy one-by-one matching from stealing elements
+    # meant for other entries in the same group.
+    if vision_without_bbox:
+        unmatched_els = [el for el in non_stage_els
+                         if el.index not in matched_el_indices]
+        group_bb = _group_bbox(stage_bboxes)
+
+        # Separate global and stage-anchored entries
+        global_entries: List[Dict] = []
+        # Group stage-anchored entries by (role, spatial_relation)
+        role_groups: Dict[Tuple[str, str], List[Dict]] = {}
+        for vc in vision_without_bbox:
+            anchor_n = vc.get('anchor_stage_n', 0)
+            if anchor_n == 0:
+                global_entries.append(vc)
+            else:
+                role = vc.get('role', '')
+                spatial_rel = vc.get('spatial_relation', '')
+                key = (role, spatial_rel)
+                role_groups.setdefault(key, []).append(vc)
+
+        # Handle global entries first
+        for vc in global_entries:
+            role = vc.get('role', '')
+            spatial_rel = vc.get('spatial_relation', '')
+            best_el = None
+            best_score = float('-inf')
+            for el in unmatched_els:
+                if el.index in role_map:
+                    continue
+                outside = not (
+                    el.bbox.right > group_bb.x and
+                    el.bbox.x < group_bb.right and
+                    el.bbox.bottom > group_bb.y and
+                    el.bbox.y < group_bb.bottom
+                )
+                score = 1.0 if outside else 0.0
+                if score > best_score:
+                    best_score = score
+                    best_el = el
+            if best_el is not None:
+                role_map[best_el.index] = {
+                    'role': role,
+                    'anchor_stage': -1,
+                    'spatial_relation': spatial_rel,
+                    'criticality': vc.get('criticality', ''),
+                    'is_global': True,
+                    'is_companion': False,
+                }
+
+        # Handle stage-anchored entries by role group.
+        # For each group (e.g., 3 description_boxes on the "right"):
+        # 1. Find ALL candidate elements on that side
+        # 2. Sort both entries and candidates by position
+        # 3. Match in order (1st entry ↔ 1st candidate, etc.)
+        for (role, spatial_rel), entries in role_groups.items():
+            # Sort entries by anchor stage y (or x) position
+            def _entry_sort_key(vc: Dict) -> float:
+                a_n = vc.get('anchor_stage_n', 1) - 1
+                if 0 <= a_n < len(stage_bboxes):
+                    sb = stage_bboxes[a_n]
+                    return sb.center_y if spatial_rel in ('left', 'right') else sb.center_x
+                return 0.0
+            entries_sorted = sorted(entries, key=_entry_sort_key)
+
+            # Find candidate elements matching the spatial criteria
+            candidates_for_group: List[Tuple[float, ElementRecord]] = []
+            for el in unmatched_els:
+                if el.index in role_map:
+                    continue
+                ex, ey = el.bbox.center_x, el.bbox.center_y
+
+                matches = False
+                if spatial_rel == 'right' and ex > group_bb.right:
+                    matches = True
+                elif spatial_rel == 'left' and ex < group_bb.x:
+                    matches = True
+                elif spatial_rel == 'above' and ey < group_bb.y:
+                    matches = True
+                elif spatial_rel == 'below' and ey > group_bb.bottom:
+                    matches = True
+                elif spatial_rel in ('inside', 'overlapping'):
+                    if (el.bbox.right > group_bb.x and
+                            el.bbox.x < group_bb.right and
+                            el.bbox.bottom > group_bb.y and
+                            el.bbox.y < group_bb.bottom):
+                        matches = True
+                else:
+                    # Unknown spatial_relation — include if near any stage
+                    matches = True
+
+                if matches:
+                    sort_val = ey if spatial_rel in ('left', 'right') else ex
+                    candidates_for_group.append((sort_val, el))
+
+            if not candidates_for_group:
+                continue
+
+            # Sort candidates by position (same axis as entries)
+            candidates_for_group.sort(key=lambda x: x[0])
+
+            # If more candidates than entries, pick the N with the most
+            # similar text length to the role expectation. Vision uses
+            # free-form role descriptions, so we match keywords to infer
+            # whether the role implies long text, short text, or no text.
+            if len(candidates_for_group) > len(entries_sorted):
+                # Infer text expectation from free-form role description
+                role_lower = role.lower()
+                if any(kw in role_lower for kw in _LONG_TEXT_KEYWORDS):
+                    expected = 'long'
+                elif any(kw in role_lower for kw in _NO_TEXT_KEYWORDS):
+                    expected = 'none'
+                elif any(kw in role_lower for kw in _SHORT_TEXT_KEYWORDS):
+                    expected = 'short'
+                else:
+                    expected = 'any'
+
+                def _text_fit(el: ElementRecord) -> float:
+                    txt = el.metadata.get('text_content', '')
+                    tlen = len(txt)
+                    if expected == 'long':
+                        return min(tlen / 50.0, 1.0)  # prefer longer text
+                    elif expected == 'short':
+                        return 1.0 if 1 <= tlen <= 30 else 0.3
+                    elif expected == 'none':
+                        return 1.0 if tlen == 0 else 0.3
+                    return 0.5
+
+                # Score and pick top N
+                scored = [(sv, el, _text_fit(el))
+                          for sv, el in candidates_for_group]
+                scored.sort(key=lambda x: -x[2])  # best text fit first
+                top_n = scored[:len(entries_sorted)]
+                # Re-sort by position for ordered matching
+                top_n.sort(key=lambda x: x[0])
+                candidates_for_group = [(sv, el) for sv, el, _ in top_n]
+
+            # Match in order: entries sorted by stage position ↔ candidates by position
+            # All stage-anchored entries (anchor_stage_n > 0) are companions
+            for i, vc in enumerate(entries_sorted):
+                if i >= len(candidates_for_group):
+                    break
+                _, el = candidates_for_group[i]
+                if el.index in role_map:
+                    continue
+
+                anchor_n = vc.get('anchor_stage_n', 1)
+                anchor_0 = anchor_n - 1
+                if anchor_0 >= len(stage_bboxes):
+                    anchor_0 = 0
+
+                role_map[el.index] = {
+                    'role': role,
+                    'anchor_stage': anchor_0,
+                    'spatial_relation': spatial_rel,
+                    'criticality': vc.get('criticality', ''),
+                    'is_global': False,
+                    'is_companion': True,  # stage-anchored → companion
+                }
+
+    # Elements with no matching vision entry are left out of role_map.
+    # The caller falls back to spatial-only classification for them.
+
+    return role_map
+
+
 def classify_roles(elements: List[ElementRecord],
                    candidate: CandidateGrouping,
-                   slide_w: int, slide_h: int
+                   slide_w: int, slide_h: int,
+                   vision_companion_map: Optional[List[Dict]] = None,
                    ) -> Tuple[List[List[ElementRecord]],
                               List[CompanionRecord],
                               List[ConnectorRecord],
@@ -256,6 +597,9 @@ def classify_roles(elements: List[ElementRecord],
         elements: Full flat element list.
         candidate: Winning candidate grouping.
         slide_w, slide_h: Slide dimensions.
+        vision_companion_map: Optional companion hints from independent
+            vision analysis. When provided, vision anchoring is used as
+            a tiebreaker when rules-based anchoring is ambiguous.
 
     Returns:
         (stages, companions, connectors, fixed)
@@ -324,18 +668,64 @@ def classify_roles(elements: List[ElementRecord],
     coherence_map, coherence_group_sizes = _compute_offset_coherence(
         non_stage_els, stage_bboxes)
 
+    # Build vision anchor lookup: element_index → suggested anchor stage.
+    # Vision companion_map provides semantic anchoring (e.g., "this label
+    # belongs to stage 3") which can override nearest-distance when ambiguous.
+    # We pre-match each non-stage element to a vision companion entry by
+    # spatial proximity, building a dict for O(1) lookup during classification.
+    vision_anchors: Dict[int, int] = {}
+    if vision_companion_map:
+        for el in non_stage_els:
+            va = _match_element_to_vision_anchor(
+                el, vision_companion_map, stage_bboxes, slide_w, slide_h)
+            if va is not None:
+                vision_anchors[el.index] = va
+
+    # Build vision role map: element_index → full role assessment from
+    # creator intent. This tells us the PURPOSE of each element (label,
+    # description_box, background, etc.) and whether the creator intended
+    # it as global or stage-anchored. This drives classification when
+    # spatial-only analysis is ambiguous (Rule 3 enriched by vision).
+    vision_roles: Dict[int, Dict[str, Any]] = {}
+    if vision_companion_map:
+        vision_roles = _build_vision_role_map(
+            non_stage_els, vision_companion_map, stage_bboxes,
+            slide_w, slide_h)
+
     # Classify each non-stage element
     for el in non_stage_els:
-        # Check 1a: Is the element larger than the entire stage group?
-        if group_bb.area > 0 and el.bbox.area > group_bb.area:
+        vrole = vision_roles.get(el.index)
+
+        # Vision Global override: if vision identified the creator's intent
+        # for this element as global (anchor_stage_n == 0), classify as
+        # Fixed regardless of spatial proximity. The creator placed it
+        # relative to the whole slide, not any specific stage.
+        # With free-form roles, we trust anchor_stage_n rather than
+        # matching against a fixed role taxonomy.
+        if vrole and vrole['is_global']:
             fixed.append(el)
             continue
 
+        # Check 1a: Is the element larger than the entire stage group?
+        # Exception: vision explicitly identified it as a stage companion
+        # (e.g., a large description box that the creator intended to pair
+        # with a stage). Creator intent overrides area heuristics.
+        is_vision_companion = vrole and vrole['is_companion']
+        if group_bb.area > 0 and el.bbox.area > group_bb.area:
+            if not is_vision_companion:
+                fixed.append(el)
+                continue
+
         # Check 1b: Is the element larger than every individual stage?
-        # A companion is anchored to ONE stage — it should be comparable in
-        # scale to a stage, not dwarf all of them. This is data-derived from
-        # the slide's own stage areas (Rule 12).
         if max_stage_area > 0 and el.bbox.area > max_stage_area:
+            if not is_vision_companion:
+                fixed.append(el)
+                continue
+
+        # Vision Global for non-fixed roles (e.g., a title that vision
+        # marks as anchor_stage_n=0 but with role='label'). These are
+        # slide-level elements, not stage companions.
+        if vrole and vrole['is_global'] and not is_vision_companion:
             fixed.append(el)
             continue
 
@@ -354,10 +744,55 @@ def classify_roles(elements: List[ElementRecord],
         # to a stage AND it's within the group's spatial extent.
         nearest_idx, dist, off_x, off_y = _nearest_stage(el, stage_bboxes)
 
+        # Vision anchor override: if vision identified the creator's intent
+        # for this element as stage-anchored (description_box, label, icon),
+        # use vision's anchor stage. This captures the creator's purpose
+        # for the element, not just spatial proximity.
+        if is_vision_companion and vrole['anchor_stage'] >= 0:
+            va_idx = vrole['anchor_stage']
+            if va_idx < len(stage_bboxes):
+                vs = stage_bboxes[va_idx]
+                if vs.cx > 0 and vs.cy > 0:
+                    nearest_idx = va_idx
+                    off_x = (el.bbox.center_x - vs.center_x) / vs.cx
+                    off_y = (el.bbox.center_y - vs.center_y) / vs.cy
+                    dist = math.sqrt(
+                        (el.bbox.center_x - vs.center_x) ** 2 +
+                        (el.bbox.center_y - vs.center_y) ** 2)
+
+        # Vision tiebreaker: if vision suggests a different anchor and the
+        # rules-based anchor is ambiguous (close to equidistant from 2+
+        # stages), prefer vision's semantic knowledge.
+        elif not is_vision_companion:
+            vision_anchor = vision_anchors.get(el.index)
+            if vision_anchor is not None and vision_anchor != nearest_idx:
+                if vision_anchor < len(stage_bboxes):
+                    vs = stage_bboxes[vision_anchor]
+                    if vs.cx > 0 and vs.cy > 0:
+                        vdist = math.sqrt(
+                            (el.bbox.center_x - vs.center_x) ** 2 +
+                            (el.bbox.center_y - vs.center_y) ** 2)
+                        if dist > 0 and vdist < dist * 2.0:
+                            nearest_idx = vision_anchor
+                            off_x = (el.bbox.center_x - vs.center_x) / vs.cx
+                            off_y = (el.bbox.center_y - vs.center_y) / vs.cy
+                            dist = vdist
+
         if len(stage_bboxes) >= 2:
             group_extent = max(group_bb.cx, group_bb.cy)
             if group_extent <= 0:
                 group_extent = float('inf')
+
+            # Vision companion bypass: when vision explicitly identified the
+            # creator's intent for this element (description_box, label, icon
+            # anchored to a specific stage), skip spatial heuristics entirely.
+            # The creator placed it where they intended — distance from stage
+            # center is not relevant for purpose-driven classification.
+            if is_vision_companion:
+                companions.append(CompanionRecord(
+                    element=el, anchor_stage=nearest_idx,
+                    offset_x=off_x, offset_y=off_y))
+                continue
 
             # Check 3a: Element outside the group with no coherent companion
             # group is fixed/global, not a companion. A companion outside the
@@ -383,13 +818,8 @@ def classify_roles(elements: List[ElementRecord],
             n_stages = len(stage_bboxes)
             slide_diag = math.sqrt(slide_w ** 2 + slide_h ** 2)
             if grp_size >= n_stages:
-                # Strong coherence: companion pattern matches stage count.
-                # Allow up to slide diagonal — distance is less important
-                # when the offset pattern repeats per stage.
                 max_dist = slide_diag
             elif grp_size >= 2:
-                # Moderate coherence: interpolate between group_extent and
-                # slide diagonal based on how close grp_size is to n_stages.
                 ratio = grp_size / max(n_stages, 1)
                 max_dist = group_extent + (slide_diag - group_extent) * ratio
             else:

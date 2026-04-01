@@ -1,8 +1,9 @@
 """Rich SVG renderer for detection results.
 
 Renders actual shape geometry (preset shapes and custom freeform paths),
-original fill colors, and detection role overlays. Produces a single SVG
-file viewable in any browser.
+original fill colors (solid + gradients), outlines, shadows, text with
+real fonts/colors/sizes, and detection role overlays. Produces a single
+SVG file viewable in any browser.
 """
 
 from __future__ import annotations
@@ -402,6 +403,267 @@ def _extract_text(xml_el: Any, max_len: int = 30) -> str:
 #  Pattern axis visualization
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+#  SVG defs builders (gradients, filters)
+# ---------------------------------------------------------------------------
+
+def _build_gradient_def(grad_meta: Dict[str, Any], def_id: str) -> str:
+    """Build an SVG <linearGradient> or <radialGradient> from metadata."""
+    stops = grad_meta.get('stops', [])
+    if not stops:
+        return ''
+
+    grad_type = grad_meta.get('type', 'linear')
+    angle = grad_meta.get('angle', 0)
+
+    if grad_type in ('circle', 'shape', 'rect'):
+        # Radial gradient
+        parts = [f'<radialGradient id="{def_id}" cx="50%" cy="50%" r="70%">']
+        for s in stops:
+            color = f'#{s.get("color", "888888")}'
+            pos = s.get('position', 0)
+            alpha = s.get('alpha', 100) / 100.0
+            parts.append(
+                f'  <stop offset="{pos:.1f}%" '
+                f'stop-color="{color}" stop-opacity="{alpha:.2f}"/>')
+        parts.append('</radialGradient>')
+    else:
+        # Linear gradient — convert OOXML angle to SVG x1/y1/x2/y2
+        rad = math.radians(angle)
+        x1 = 50 - 50 * math.sin(rad)
+        y1 = 50 - 50 * math.cos(rad)
+        x2 = 50 + 50 * math.sin(rad)
+        y2 = 50 + 50 * math.cos(rad)
+        parts = [
+            f'<linearGradient id="{def_id}" '
+            f'x1="{x1:.1f}%" y1="{y1:.1f}%" '
+            f'x2="{x2:.1f}%" y2="{y2:.1f}%">']
+        for s in stops:
+            color = f'#{s.get("color", "888888")}'
+            pos = s.get('position', 0)
+            alpha = s.get('alpha', 100) / 100.0
+            parts.append(
+                f'  <stop offset="{pos:.1f}%" '
+                f'stop-color="{color}" stop-opacity="{alpha:.2f}"/>')
+        parts.append('</linearGradient>')
+
+    return '\n'.join(parts)
+
+
+def _build_shadow_filter(shadow: Dict[str, Any], filter_id: str,
+                         scale: float) -> str:
+    """Build an SVG <filter> for drop shadow from effect metadata."""
+    blur = shadow.get('blurRad', 0) / 914400.0 * 72 * scale  # EMU → px
+    blur = max(1, min(blur, 20))  # clamp for SVG sanity
+    dist = shadow.get('dist', 0) / 914400.0 * 72 * scale
+    dist = max(0, min(dist, 30))
+    direction = shadow.get('dir', 5400000) / 60000.0  # 60000ths of degree
+    rad = math.radians(direction)
+    dx = dist * math.sin(rad)
+    dy = dist * math.cos(rad)
+    color = f'#{shadow.get("color", "000000")}'
+    alpha = shadow.get('alpha', 40) / 100.0
+
+    return (
+        f'<filter id="{filter_id}" x="-20%" y="-20%" '
+        f'width="140%" height="140%">\n'
+        f'  <feDropShadow dx="{dx:.1f}" dy="{dy:.1f}" '
+        f'stdDeviation="{blur:.1f}" '
+        f'flood-color="{color}" flood-opacity="{alpha:.2f}"/>\n'
+        f'</filter>')
+
+
+def _build_defs_for_elements(elements: List[ElementRecord],
+                             scale: float) -> Tuple[str, Dict[int, str],
+                                                     Dict[int, str]]:
+    """Build all SVG <defs> for gradients and shadow filters.
+
+    Returns (defs_block, grad_id_map, filter_id_map) where maps are
+    element_index → def_id.
+    """
+    defs_parts = []
+    grad_map: Dict[int, str] = {}
+    filter_map: Dict[int, str] = {}
+
+    for el in elements:
+        meta = el.metadata
+
+        # Gradient
+        grad = meta.get('gradient')
+        if grad and grad.get('stops'):
+            gid = f'grad_{el.index}'
+            gdef = _build_gradient_def(grad, gid)
+            if gdef:
+                defs_parts.append(gdef)
+                grad_map[el.index] = gid
+
+        # Shadow
+        effects = meta.get('effects', {})
+        shadow = effects.get('shadow')
+        if shadow:
+            fid = f'shadow_{el.index}'
+            fdef = _build_shadow_filter(shadow, fid, scale)
+            defs_parts.append(fdef)
+            filter_map[el.index] = fid
+
+    if not defs_parts:
+        return '', grad_map, filter_map
+
+    return '<defs>\n' + '\n'.join(defs_parts) + '\n</defs>', grad_map, filter_map
+
+
+def _build_shape_fill_style(el: ElementRecord,
+                            grad_map: Dict[int, str],
+                            filter_map: Dict[int, str],
+                            opacity: float = 1.0) -> str:
+    """Build the SVG fill style string for a shape using metadata.
+
+    Uses gradient URL if available, else solid fill color.
+    Adds filter reference for shadow.
+    """
+    meta = el.metadata
+    parts = []
+
+    # Fill
+    if el.index in grad_map:
+        parts.append(f'fill:url(#{grad_map[el.index]})')
+    else:
+        fill_color = meta.get('fill_color')
+        if fill_color:
+            parts.append(f'fill:#{fill_color}')
+        elif meta.get('fill_type') == 'none':
+            parts.append('fill:none')
+        else:
+            parts.append('fill:#D0D0D0')
+
+    parts.append(f'fill-opacity:{opacity}')
+
+    # Outline
+    outline = meta.get('outline')
+    if outline and outline.get('visible'):
+        ln_color = outline.get('color', '000000')
+        ln_width = outline.get('width_pt', 0.75)
+        parts.append(f'stroke:#{ln_color}')
+        parts.append(f'stroke-width:{max(0.5, ln_width):.1f}')
+        dash = outline.get('dash')
+        if dash and dash != 'solid':
+            dash_map = {
+                'dash': '6,3', 'dot': '2,2', 'dashDot': '6,3,2,3',
+                'lgDash': '10,4', 'sysDash': '4,2', 'sysDot': '1,2',
+            }
+            svg_dash = dash_map.get(dash, '')
+            if svg_dash:
+                parts.append(f'stroke-dasharray:{svg_dash}')
+    else:
+        parts.append('stroke:none')
+
+    return ';'.join(parts)
+
+
+def _render_text_block(el: ElementRecord, scale: float) -> List[str]:
+    """Render text runs with real fonts, sizes, colors, bold/italic.
+
+    Returns SVG elements (text, tspans) positioned within the shape bbox.
+    """
+    meta = el.metadata
+    runs = meta.get('text_runs', [])
+    if not runs:
+        return []
+
+    body = meta.get('text_body_props', {})
+    paras = meta.get('paragraph_props', [])
+
+    # Text anchor within the shape
+    anchor = body.get('anchor', 't')  # t=top, ctr=center, b=bottom
+    alignment = 'start'
+    if paras:
+        algn = paras[0].get('alignment', 'l')
+        alignment = {'l': 'start', 'ctr': 'middle', 'r': 'end',
+                     'just': 'start'}.get(algn, 'start')
+
+    # Insets (values are in EMU, convert to SVG px)
+    inset_l = body.get('inset_left', 91440) * scale
+    inset_t = body.get('inset_top', 45720) * scale
+    inset_r = body.get('inset_right', 91440) * scale
+
+    bx = el.bbox.x * scale
+    by = el.bbox.y * scale
+    bw = el.bbox.cx * scale
+    bh = el.bbox.cy * scale
+
+    # Position text
+    if alignment == 'middle':
+        tx = bx + bw / 2
+    elif alignment == 'end':
+        tx = bx + bw - inset_r
+    else:
+        tx = bx + inset_l
+
+    # Dominant font size for y positioning
+    sizes = [r.get('font_size_pt', 10) for r in runs]
+    dom_size = max(sizes) if sizes else 10
+    line_h = dom_size * 12700 * scale  # pt * EMU_per_pt * scale
+
+    # Vertical positioning based on anchor
+    if anchor == 'ctr':
+        # Estimate total text height
+        n_lines = max(1, sum(1 for r in runs if '\n' in r.get('text', ''))) + 1
+        total_h = line_h * n_lines
+        ty = by + (bh - total_h) / 2 + line_h
+    elif anchor == 'b':
+        ty = by + bh - inset_t
+    else:
+        ty = by + inset_t + line_h
+
+    # Clamp: don't render text outside bbox
+    if bw < 15 or bh < 10:
+        return []
+
+    parts = []
+    # Build text element with tspans for each run
+    text_parts = [
+        f'<text x="{tx:.1f}" y="{ty:.1f}" '
+        f'text-anchor="{alignment}" '
+        f'dominant-baseline="auto">']
+
+    for run in runs:
+        text = run.get('text', '')
+        if not text:
+            continue
+
+        font = run.get('font_family', 'Segoe UI')
+        size_pt = run.get('font_size_pt', 10)
+        svg_size = size_pt * 12700 * scale  # pt * EMU_per_pt * scale
+        svg_size = max(6, min(svg_size, 80))
+
+        color = run.get('color', '333333')
+        if not color or color == 'inherit':
+            color = '333333'
+
+        style_parts = [
+            f'font-family:\'{xml_escape(font)}\',sans-serif',
+            f'font-size:{svg_size:.1f}px',
+            f'fill:#{color}',
+        ]
+        if run.get('bold'):
+            style_parts.append('font-weight:bold')
+        if run.get('italic'):
+            style_parts.append('font-style:italic')
+        if run.get('underline'):
+            style_parts.append('text-decoration:underline')
+
+        style = ';'.join(style_parts)
+        text_parts.append(
+            f'<tspan style="{style}">{xml_escape(text)}</tspan>')
+
+    text_parts.append('</text>')
+
+    if len(text_parts) > 2:  # has actual content
+        parts.append(''.join(text_parts))
+
+    return parts
+
+
 _AXIS_COLOR = '#E63946'  # Bright red for high contrast against shape colors
 _AXIS_OPACITY = 0.7
 
@@ -778,7 +1040,8 @@ def _draw_grid_axis(parts: List[str], centroids: List[Tuple[float, float]],
 
 def render_rich_svg(result: DetectionResult, slide_w: int, slide_h: int,
                     scale: float = 0.0, show_labels: bool = True,
-                    show_anchor_lines: bool = True) -> str:
+                    show_anchor_lines: bool = True,
+                    slide_image_bytes: Optional[bytes] = None) -> str:
     """Render detection result as rich SVG with actual shape geometry.
 
     Each shape is drawn with its real outline (preset geometry or custom path),
@@ -818,28 +1081,70 @@ def render_rich_svg(result: DetectionResult, slide_w: int, slide_h: int,
     for conn in result.connectors:
         role_map[conn.element.index] = ('connector', '#FF8C00', 'X')
     for el in result.fixed:
-        role_map[el.index] = ('fixed', '#888888', 'F')
+        purpose = el.metadata.get('vision_purpose', '').lower()
+        if 'title' in purpose and 'sub' not in purpose:
+            role_map[el.index] = ('fixed', '#6A0DAD', 'T')
+        elif 'subtitle' in purpose or 'category label' in purpose:
+            role_map[el.index] = ('fixed', '#9B59B6', 'ST')
+        elif 'description' in purpose:
+            role_map[el.index] = ('fixed', '#7F8C8D', 'D')
+        elif 'decorat' in purpose or 'background' in purpose:
+            role_map[el.index] = ('fixed', '#95A5A6', 'BG')
+        else:
+            role_map[el.index] = ('fixed', '#888888', 'F')
+
+    # --- Build SVG defs (gradients, shadow filters) ---
+    defs_block, grad_map, filter_map = _build_defs_for_elements(
+        result.all_elements, scale)
 
     # SVG header
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" '
+        f'xmlns:xlink="http://www.w3.org/1999/xlink" '
         f'width="{sw}" height="{sh + 80}" viewBox="0 0 {sw} {sh + 80}" '
         f'font-family="Segoe UI, Arial, sans-serif">',
-        # Slide background
-        f'<rect width="{sw}" height="{sh}" fill="#F8F9FA" stroke="#DEE2E6" stroke-width="1"/>',
     ]
 
-    # --- Layer 1: Original shapes (fill only, no stroke) ---
-    parts.append('<!-- Layer 1: Original shape fills -->')
-    for el in result.all_elements:
-        fill_color = _extract_fill_color(el.xml_element)
-        if fill_color is None:
-            fill_color = '#D0D0D0'
+    # Defs block (gradients, filters)
+    if defs_block:
+        parts.append(defs_block)
 
+    # Slide background
+    parts.append(
+        f'<rect width="{sw}" height="{sh}" fill="#F8F9FA" stroke="#DEE2E6" stroke-width="1"/>')
+
+    # --- Layer 0: Slide image background (if provided) ---
+    has_slide_image = slide_image_bytes is not None
+    if has_slide_image:
+        import base64 as _b64
+        b64_img = _b64.standard_b64encode(slide_image_bytes).decode('utf-8')
+        parts.append('<!-- Layer 0: Slide image background -->')
+        parts.append(
+            f'<image x="0" y="0" width="{sw}" height="{sh}" '
+            f'href="data:image/png;base64,{b64_img}" '
+            f'preserveAspectRatio="xMidYMid meet"/>')
+
+    # Reduce fill opacity when slide image is present to not obscure it
+    shape_fill_opacity = 0.15 if has_slide_image else 0.85
+    role_fill_opacity_mult = 0.5 if has_slide_image else 1.0
+
+    # --- Layer 1: Original shapes with real fills, outlines, shadows ---
+    parts.append('<!-- Layer 1: Original shape fills (gradients, outlines, shadows) -->')
+    for el in result.all_elements:
         svg_shape = _get_shape_svg(el, scale)
         if svg_shape:
-            style = f'fill:{fill_color};fill-opacity:0.35;stroke:none'
-            parts.append(svg_shape.replace('{style}', f'style="{style}"'))
+            fill_style = _build_shape_fill_style(
+                el, grad_map, filter_map, opacity=shape_fill_opacity)
+
+            # Add shadow filter if present
+            filter_attr = ''
+            if el.index in filter_map:
+                filter_attr = f' filter="url(#{filter_map[el.index]})"'
+
+            styled = svg_shape.replace(
+                '{style}',
+                f'style="{fill_style}"{filter_attr}')
+            parts.append(styled)
 
     # --- Layer 2: Role overlay strokes ---
     parts.append('<!-- Layer 2: Detection role overlays -->')
@@ -850,7 +1155,7 @@ def render_rich_svg(result: DetectionResult, slide_w: int, slide_h: int,
         role, color, label = role_map[el.index]
         style_def = _ROLE_STYLES[role]
         sw_el = stroke_role * style_def['stroke_width_mult']
-        fill_op = style_def['fill_opacity']
+        fill_op = style_def['fill_opacity'] * role_fill_opacity_mult
         dash = style_def['stroke_dash']
 
         svg_shape = _get_shape_svg(el, scale)
@@ -861,9 +1166,16 @@ def render_rich_svg(result: DetectionResult, slide_w: int, slide_h: int,
                 style_str += f';stroke-dasharray:{dash}'
             parts.append(svg_shape.replace('{style}', f'style="{style_str}"'))
 
-    # --- Layer 3: Labels and text ---
+    # --- Layer 3: Rich text rendering + role labels ---
+    parts.append('<!-- Layer 3: Rich text + role labels -->')
+
+    # 3a: Render actual text with real fonts/colors/sizes
+    for el in result.all_elements:
+        text_svgs = _render_text_block(el, scale)
+        parts.extend(text_svgs)
+
+    # 3b: Role badges (small overlays showing S1, C, X, F)
     if show_labels:
-        parts.append('<!-- Layer 3: Labels -->')
         for el in result.all_elements:
             if el.index not in role_map:
                 continue
@@ -872,7 +1184,6 @@ def render_rich_svg(result: DetectionResult, slide_w: int, slide_h: int,
             lx = el.bbox.x * scale + 3
             ly = el.bbox.y * scale + font_sm + 1
 
-            # Role badge
             badge_w = len(label) * font_sm * 0.65 + 6
             parts.append(
                 f'<rect x="{lx - 2:.1f}" y="{ly - font_sm:.1f}" '
@@ -882,15 +1193,6 @@ def render_rich_svg(result: DetectionResult, slide_w: int, slide_h: int,
                 f'<text x="{lx:.1f}" y="{ly:.1f}" '
                 f'font-size="{font_sm}" fill="white" font-weight="bold">'
                 f'{xml_escape(label)}</text>')
-
-            # Element text content (small, below badge)
-            text = _extract_text(el.xml_element, max_len=25)
-            if text and el.bbox.cx * scale > 40:
-                ty = ly + font_xs + 4
-                parts.append(
-                    f'<text x="{lx:.1f}" y="{ty:.1f}" '
-                    f'font-size="{font_xs}" fill="#333" opacity="0.8">'
-                    f'{xml_escape(text)}</text>')
 
     # --- Layer 4: Anchor lines (companions → stages) ---
     if show_anchor_lines:
@@ -913,6 +1215,67 @@ def render_rich_svg(result: DetectionResult, slide_w: int, slide_h: int,
     # --- Layer 5: Pattern axis overlay ---
     parts.append('<!-- Layer 5: Pattern axis -->')
     _draw_pattern_axis(parts, result, scale, sw, sh, font_sm)
+
+    # --- Layer 6: Multi-pattern boundaries (if nested_patterns present) ---
+    nested = getattr(result, 'nested_patterns', [])
+    if nested and result.stages:
+        _PATTERN_BOUNDARY_COLORS = [
+            '#E63946', '#457B9D', '#2A9D8F', '#E9C46A', '#F4A261',
+        ]
+        parts.append('<!-- Layer 6: Pattern boundaries -->')
+        # Draw boundary for primary pattern
+        all_stage_els = [el for stage in result.stages for el in stage]
+        if all_stage_els:
+            px_min = min(el.bbox.x for el in all_stage_els) * scale - 4
+            py_min = min(el.bbox.y for el in all_stage_els) * scale - 4
+            px_max = max(el.bbox.right for el in all_stage_els) * scale + 4
+            py_max = max(el.bbox.bottom for el in all_stage_els) * scale + 4
+            pw = px_max - px_min
+            ph = py_max - py_min
+            pat_name = result.pattern_params.get(
+                'vision_pattern_name', 'Primary')
+            parts.append(
+                f'<rect x="{px_min:.1f}" y="{py_min:.1f}" '
+                f'width="{pw:.1f}" height="{ph:.1f}" '
+                f'fill="none" stroke="{_PATTERN_BOUNDARY_COLORS[0]}" '
+                f'stroke-width="2" stroke-dasharray="8,4" opacity="0.6" '
+                f'rx="6"/>')
+            parts.append(
+                f'<text x="{px_min + 4:.1f}" y="{py_min - 4:.1f}" '
+                f'font-size="{font_xs + 1}" fill="{_PATTERN_BOUNDARY_COLORS[0]}" '
+                f'opacity="0.8">{xml_escape(pat_name)} '
+                f'({result.pattern_type})</text>')
+
+        # Draw boundaries for nested patterns
+        for ni, npat in enumerate(nested):
+            color = _PATTERN_BOUNDARY_COLORS[
+                (ni + 1) % len(_PATTERN_BOUNDARY_COLORS)]
+            np_name = npat.get('name', f'Nested {ni + 1}')
+            np_type = npat.get('type', '')
+            # Gather element bboxes for this nested pattern
+            np_indices = set()
+            for stage in npat.get('stages', []):
+                for idx in stage.get('element_indices', []):
+                    np_indices.add(idx)
+            np_els = [el for el in result.all_elements if el.index in np_indices]
+            if np_els:
+                nx_min = min(el.bbox.x for el in np_els) * scale - 3
+                ny_min = min(el.bbox.y for el in np_els) * scale - 3
+                nx_max = max(el.bbox.right for el in np_els) * scale + 3
+                ny_max = max(el.bbox.bottom for el in np_els) * scale + 3
+                nw = nx_max - nx_min
+                nh = ny_max - ny_min
+                parts.append(
+                    f'<rect x="{nx_min:.1f}" y="{ny_min:.1f}" '
+                    f'width="{nw:.1f}" height="{nh:.1f}" '
+                    f'fill="none" stroke="{color}" '
+                    f'stroke-width="1.5" stroke-dasharray="6,3" '
+                    f'opacity="0.5" rx="4"/>')
+                parts.append(
+                    f'<text x="{nx_min + 3:.1f}" y="{ny_min - 3:.1f}" '
+                    f'font-size="{font_xs}" fill="{color}" '
+                    f'opacity="0.7">{xml_escape(np_name)} '
+                    f'({np_type})</text>')
 
     # --- Info panel ---
     parts.append('<!-- Info panel -->')

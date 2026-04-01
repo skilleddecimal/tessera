@@ -37,3 +37,29 @@ output/
 
 # Temp files
 ~$*
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# SQLite database
+*.db
+
+# Generated SVGs and test output (root level)
+/*_fused.svg
+/*_fused_detect.svg
+/*_genome_detect.svg
+/*_learn.svg
+/*_comparison.json
+/*_genome_fused.svg
+/*_genome_fused.json
+
+# Generated test output SVGs/PNGs
+tests/*_rich.svg
+tests/*_learn*.svg
+tests/*_detection.svg
+tests/*_original.png
+
+# Claude config
+.claude/

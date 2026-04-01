@@ -258,6 +258,68 @@ def text_report(result: DetectionResult, slide_w: int, slide_h: int) -> str:
                 f'pattern={alt.pattern_type}({alt.pattern_score:.2f}), '
                 f'combined={alt.combined_score:.3f}{marker}')
 
+    # Stage progression
+    prog = result.progression
+    if prog:
+        lines.append('')
+        lines.append('Stage Progression:')
+        order = prog.get('stage_order', [])
+        flow = prog.get('flow_direction', 'unknown')
+        p_conf = prog.get('progression_confidence', 0.0)
+        lines.append(f'  Order: {[i+1 for i in order]}')
+        lines.append(f'  Flow:  {flow}')
+        lines.append(f'  Confidence: {p_conf:.1%}')
+
+        # Slide context from vision
+        ctx = prog.get('slide_context', {})
+        if ctx:
+            topic = ctx.get('topic', '')
+            domain = ctx.get('domain', '')
+            ctype = ctx.get('content_type', '')
+            real = ctx.get('has_real_content', None)
+            if topic:
+                lines.append(f'  Context: {topic} ({domain}, {ctype})')
+                if real is not None:
+                    lines.append(f'  Real content: {real}')
+
+        details = prog.get('signal_details', {})
+        if details:
+            active = [(k, v) for k, v in details.items()
+                      if v.get('confidence', 0) > 0]
+            if active:
+                lines.append('  Signals:')
+                for name, info in active:
+                    lines.append(
+                        f'    {name}: conf={info["confidence"]:.2f}')
+
+    # Slide theme
+    theme = result.theme
+    if theme:
+        lines.append('')
+        lines.append('Slide Theme:')
+        palette = theme.get('palette', [])
+        if palette:
+            lines.append(f'  Palette: {["#" + c for c in palette[:8]]}')
+
+        stage_colors = theme.get('stage_colors', [])
+        if any(c is not None for c in stage_colors):
+            color_strs = [f'#{c}' if c else '?' for c in stage_colors]
+            lines.append(f'  Stage colors: {color_strs}')
+
+        cp = theme.get('color_progression', {})
+        if cp and cp.get('type') != 'unknown':
+            lines.append(
+                f'  Color progression: {cp.get("type", "?")} '
+                f'({cp.get("description", "")})')
+
+        bg = theme.get('background_color')
+        if bg:
+            lines.append(f'  Background: #{bg}')
+
+        fill_dist = theme.get('fill_distribution', {})
+        if fill_dist:
+            lines.append(f'  Fill types: {fill_dist}')
+
     # Confidence assessment
     lines.append('')
     if result.confidence > 0.7:

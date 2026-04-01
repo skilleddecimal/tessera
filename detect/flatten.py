@@ -215,8 +215,12 @@ def _extract_metadata(el: Any, tag: str) -> Dict[str, Any]:
     else:
         meta['path_signature'] = ''
 
-    # Text presence
+    # Text presence and content
     meta['has_text'] = _has_text(el)
+    meta['text_content'] = _extract_text(el)
+
+    # Fill color (actual RGB value, not just type)
+    meta['fill_color'] = _extract_fill_color(el)
 
     # Child counts (for groups)
     if tag == 'grpSp':
@@ -238,6 +242,48 @@ def _extract_metadata(el: Any, tag: str) -> Dict[str, Any]:
 
     # Fill type
     meta['fill_type'] = _detect_fill_type(el)
+
+    # --- Variable properties (for generation) ---
+
+    # Text runs with per-run formatting
+    text_runs = _extract_text_runs(el)
+    if text_runs:
+        meta['text_runs'] = text_runs
+
+    # Text body properties (anchor, autofit, insets)
+    body_props = _extract_text_body_props(el)
+    if body_props:
+        meta['text_body_props'] = body_props
+
+    # Paragraph-level formatting (alignment, bullets, spacing)
+    para_props = _extract_paragraph_props(el)
+    if para_props:
+        meta['paragraph_props'] = para_props
+
+    # Gradient definition (stops, angle, type)
+    gradient = _extract_gradient(el)
+    if gradient:
+        meta['gradient'] = gradient
+
+    # Outline/border (width, color, dash)
+    outline = _extract_outline(el)
+    if outline:
+        meta['outline'] = outline
+
+    # Effects (shadow, glow, reflection, softEdge, 3D)
+    effects = _extract_effects(el)
+    if effects:
+        meta['effects'] = effects
+
+    # Adjustment parameters (corner radius, arrow width, etc.)
+    adj_params = _extract_adjustment_params(el)
+    if adj_params:
+        meta['adjustment_params'] = adj_params
+
+    # Image/blip fill reference
+    image_fill = _extract_image_fill(el)
+    if image_fill:
+        meta['image_fill'] = image_fill
 
     return meta
 
@@ -278,6 +324,93 @@ def _has_text(el: Any) -> bool:
                 if r.text and r.text.strip():
                     return True
     return False
+
+
+def _extract_text(el: Any) -> str:
+    """Extract concatenated text content from an element.
+
+    Reads all a:t runs, joining with spaces. Used for stage ordering
+    signals (numbers like "01", "Step 1") and theme context.
+    """
+    P, A = NS['p'], NS['a']
+    parts = []
+    for ns in (P, A):
+        tx_body = el.find(f'{{{ns}}}txBody')
+        if tx_body is not None:
+            for r in tx_body.iter(f'{{{A}}}t'):
+                if r.text and r.text.strip():
+                    parts.append(r.text.strip())
+            if parts:
+                break
+    return ' '.join(parts)
+
+
+def _extract_fill_color(el: Any) -> Optional[str]:
+    """Extract the primary fill color as an RGB hex string (e.g. "FF6600").
+
+    Handles:
+    - solidFill/srgbClr: direct RGB
+    - solidFill/schemeClr: resolve to approximate RGB via common defaults
+    - gradFill: first gradient stop color
+    - No fill / pattern / image: returns None
+
+    Returns None when color cannot be determined.
+    """
+    A, P = NS['a'], NS['p']
+
+    for ns in (P, A):
+        sp_pr = el.find(f'{{{ns}}}spPr')
+        if sp_pr is None:
+            continue
+
+        # solidFill
+        solid = sp_pr.find(f'{{{A}}}solidFill')
+        if solid is not None:
+            return _color_from_fill_child(solid)
+
+        # gradFill — use first stop
+        grad = sp_pr.find(f'{{{A}}}gradFill')
+        if grad is not None:
+            gs_lst = grad.find(f'{{{A}}}gsLst')
+            if gs_lst is not None:
+                stops = gs_lst.findall(f'{{{A}}}gs')
+                if stops:
+                    return _color_from_fill_child(stops[0])
+
+    return None
+
+
+def _color_from_fill_child(fill_el: Any) -> Optional[str]:
+    """Extract RGB hex from a fill element's color child.
+
+    Handles srgbClr (direct hex) and schemeClr (approximate via defaults).
+    """
+    A = NS['a']
+
+    # Direct RGB
+    srgb = fill_el.find(f'{{{A}}}srgbClr')
+    if srgb is not None:
+        return srgb.get('val', '').upper()
+
+    # Scheme color — approximate with common PowerPoint defaults
+    scheme = fill_el.find(f'{{{A}}}schemeClr')
+    if scheme is not None:
+        val = scheme.get('val', '')
+        return _SCHEME_COLOR_DEFAULTS.get(val)
+
+    return None
+
+
+# Common scheme color approximations (PowerPoint default theme).
+# These are fallbacks — the actual theme may differ, but having
+# approximate values is far better than None for progression detection.
+_SCHEME_COLOR_DEFAULTS = {
+    'dk1': '000000', 'dk2': '44546A', 'lt1': 'FFFFFF', 'lt2': 'E7E6E6',
+    'accent1': '4472C4', 'accent2': 'ED7D31', 'accent3': 'A5A5A5',
+    'accent4': 'FFC000', 'accent5': '5B9BD5', 'accent6': '70AD47',
+    'hlink': '0563C1', 'folHlink': '954F72',
+    'tx1': '000000', 'tx2': '44546A', 'bg1': 'FFFFFF', 'bg2': 'E7E6E6',
+}
 
 
 def _read_connector_refs(el: Any, meta: Dict) -> None:
@@ -341,6 +474,644 @@ def _detect_fill_type(el: Any) -> str:
             if sp_pr.find(f'{{{A}}}noFill') is not None:
                 return 'none'
     return 'unknown'
+
+
+# ---------------------------------------------------------------------------
+#  Variable property extraction (for generation)
+# ---------------------------------------------------------------------------
+
+def _extract_text_runs(el: Any) -> List[Dict[str, Any]]:
+    """Extract per-run text formatting: font, size, bold, italic, color, underline.
+
+    Returns a list of dicts, one per text run, preserving the original
+    run structure so generation can modify individual properties (e.g.,
+    change font family, recolor) while preserving the rest.
+    """
+    A, P = NS['a'], NS['p']
+    runs = []
+
+    for ns in (P, A):
+        tx_body = el.find(f'{{{ns}}}txBody')
+        if tx_body is None:
+            continue
+
+        for para in tx_body.findall(f'{{{A}}}p'):
+            para_runs = []
+            for r in para.findall(f'{{{A}}}r'):
+                t_el = r.find(f'{{{A}}}t')
+                text = t_el.text if t_el is not None and t_el.text else ''
+                rpr = r.find(f'{{{A}}}rPr')
+
+                run_info: Dict[str, Any] = {'text': text}
+                if rpr is not None:
+                    sz = rpr.get('sz')
+                    if sz:
+                        try:
+                            run_info['font_size_pt'] = int(sz) / 100.0
+                        except ValueError:
+                            pass
+                    if rpr.get('b') in ('1', 'true'):
+                        run_info['bold'] = True
+                    if rpr.get('i') in ('1', 'true'):
+                        run_info['italic'] = True
+                    u = rpr.get('u')
+                    if u and u != 'none':
+                        run_info['underline'] = u
+                    if rpr.get('strike') and rpr.get('strike') != 'noStrike':
+                        run_info['strikethrough'] = True
+                    kern = rpr.get('kern')
+                    if kern:
+                        try:
+                            run_info['kerning'] = int(kern)
+                        except ValueError:
+                            pass
+                    spc = rpr.get('spc')
+                    if spc:
+                        try:
+                            run_info['spacing'] = int(spc)
+                        except ValueError:
+                            pass
+
+                    # Font family
+                    latin = rpr.find(f'{{{A}}}latin')
+                    if latin is not None:
+                        run_info['font_family'] = latin.get('typeface', '')
+                    ea = rpr.find(f'{{{A}}}ea')
+                    if ea is not None:
+                        run_info['font_family_ea'] = ea.get('typeface', '')
+                    cs = rpr.find(f'{{{A}}}cs')
+                    if cs is not None:
+                        run_info['font_family_cs'] = cs.get('typeface', '')
+
+                    # Text color
+                    solid = rpr.find(f'{{{A}}}solidFill')
+                    if solid is not None:
+                        srgb = solid.find(f'{{{A}}}srgbClr')
+                        if srgb is not None:
+                            run_info['color'] = srgb.get('val', '').upper()
+                        else:
+                            scheme = solid.find(f'{{{A}}}schemeClr')
+                            if scheme is not None:
+                                run_info['color_scheme'] = scheme.get('val', '')
+                                resolved = _SCHEME_COLOR_DEFAULTS.get(
+                                    scheme.get('val', ''))
+                                if resolved:
+                                    run_info['color'] = resolved
+
+                para_runs.append(run_info)
+
+            if para_runs:
+                runs.extend(para_runs)
+
+        if runs:
+            break  # found text in this namespace
+
+    return runs
+
+
+def _extract_text_body_props(el: Any) -> Optional[Dict[str, Any]]:
+    """Extract text body properties: anchor, autofit, insets, wrap, vertical.
+
+    These control how text is laid out within the shape and must be
+    preserved during generation.
+    """
+    A, P = NS['a'], NS['p']
+
+    for ns in (P, A):
+        tx_body = el.find(f'{{{ns}}}txBody')
+        if tx_body is None:
+            continue
+        bp = tx_body.find(f'{{{A}}}bodyPr')
+        if bp is None:
+            continue
+
+        props: Dict[str, Any] = {}
+
+        # Anchor (vertical alignment within shape)
+        anchor = bp.get('anchor')
+        if anchor:
+            props['anchor'] = anchor  # t, ctr, b, just, dist
+
+        # Vertical text
+        vert = bp.get('vert')
+        if vert:
+            props['vertical'] = vert
+
+        # Wrap
+        wrap = bp.get('wrap')
+        if wrap:
+            props['wrap'] = wrap
+
+        # Autofit
+        if bp.find(f'{{{A}}}spAutoFit') is not None:
+            props['autofit'] = 'shape'
+        elif bp.find(f'{{{A}}}normAutofit') is not None:
+            naf = bp.find(f'{{{A}}}normAutofit')
+            props['autofit'] = 'normal'
+            fs = naf.get('fontScale')
+            if fs:
+                props['autofit_font_scale'] = fs
+        elif bp.find(f'{{{A}}}noAutofit') is not None:
+            props['autofit'] = 'none'
+
+        # Insets (margins)
+        for attr, key in [('lIns', 'inset_left'), ('tIns', 'inset_top'),
+                          ('rIns', 'inset_right'), ('bIns', 'inset_bottom')]:
+            val = bp.get(attr)
+            if val is not None:
+                try:
+                    props[key] = int(val)
+                except ValueError:
+                    pass
+
+        # Columns
+        num_col = bp.get('numCol')
+        if num_col and num_col != '1':
+            props['columns'] = int(num_col)
+
+        # Text warp (e.g., arch, wave)
+        prst_txwarp = bp.find(f'{{{A}}}prstTxWarp')
+        if prst_txwarp is not None:
+            props['text_warp'] = prst_txwarp.get('prst', '')
+
+        return props if props else None
+
+    return None
+
+
+def _extract_paragraph_props(el: Any) -> Optional[List[Dict[str, Any]]]:
+    """Extract per-paragraph formatting: alignment, spacing, indent, bullets.
+
+    Returns one dict per paragraph with non-default properties.
+    """
+    A, P = NS['a'], NS['p']
+
+    for ns in (P, A):
+        tx_body = el.find(f'{{{ns}}}txBody')
+        if tx_body is None:
+            continue
+
+        paras = []
+        for para in tx_body.findall(f'{{{A}}}p'):
+            ppr = para.find(f'{{{A}}}pPr')
+            if ppr is None:
+                continue
+
+            info: Dict[str, Any] = {}
+
+            algn = ppr.get('algn')
+            if algn:
+                info['alignment'] = algn  # l, ctr, r, just, dist
+
+            lvl = ppr.get('lvl')
+            if lvl and lvl != '0':
+                info['level'] = int(lvl)
+
+            indent = ppr.get('indent')
+            if indent:
+                try:
+                    info['indent'] = int(indent)
+                except ValueError:
+                    pass
+
+            mar_l = ppr.get('marL')
+            if mar_l:
+                try:
+                    info['margin_left'] = int(mar_l)
+                except ValueError:
+                    pass
+
+            # Line spacing
+            ln_spc = ppr.find(f'{{{A}}}lnSpc')
+            if ln_spc is not None:
+                spc_pct = ln_spc.find(f'{{{A}}}spcPct')
+                spc_pts = ln_spc.find(f'{{{A}}}spcPts')
+                if spc_pct is not None:
+                    info['line_spacing_pct'] = int(spc_pct.get('val', 0))
+                elif spc_pts is not None:
+                    info['line_spacing_pts'] = int(spc_pts.get('val', 0))
+
+            # Space before/after
+            spc_bef = ppr.find(f'{{{A}}}spcBef')
+            if spc_bef is not None:
+                pts = spc_bef.find(f'{{{A}}}spcPts')
+                if pts is not None:
+                    info['space_before'] = int(pts.get('val', 0))
+
+            spc_aft = ppr.find(f'{{{A}}}spcAft')
+            if spc_aft is not None:
+                pts = spc_aft.find(f'{{{A}}}spcPts')
+                if pts is not None:
+                    info['space_after'] = int(pts.get('val', 0))
+
+            # Bullet
+            bu_none = ppr.find(f'{{{A}}}buNone')
+            bu_char = ppr.find(f'{{{A}}}buChar')
+            bu_auto = ppr.find(f'{{{A}}}buAutoNum')
+            if bu_none is not None:
+                info['bullet'] = 'none'
+            elif bu_char is not None:
+                info['bullet'] = 'char'
+                info['bullet_char'] = bu_char.get('char', '')
+            elif bu_auto is not None:
+                info['bullet'] = 'auto'
+                info['bullet_type'] = bu_auto.get('type', '')
+
+            if info:
+                paras.append(info)
+
+        return paras if paras else None
+
+    return None
+
+
+def _extract_gradient(el: Any) -> Optional[Dict[str, Any]]:
+    """Extract full gradient definition: stops (position, color), type, angle.
+
+    Captures everything needed to recreate or recolor the gradient.
+    """
+    A, P = NS['a'], NS['p']
+
+    for ns in (P, A):
+        sp_pr = el.find(f'{{{ns}}}spPr')
+        if sp_pr is None:
+            continue
+        grad = sp_pr.find(f'{{{A}}}gradFill')
+        if grad is None:
+            continue
+
+        result: Dict[str, Any] = {}
+
+        # Gradient type and angle
+        lin = grad.find(f'{{{A}}}lin')
+        if lin is not None:
+            result['type'] = 'linear'
+            ang = lin.get('ang')
+            if ang:
+                result['angle'] = int(ang) / 60000.0
+            result['scaled'] = lin.get('scaled', '0') in ('1', 'true')
+
+        path = grad.find(f'{{{A}}}path')
+        if path is not None:
+            result['type'] = path.get('path', 'shape')  # rect, circle, shape
+
+        # Gradient stops
+        gs_lst = grad.find(f'{{{A}}}gsLst')
+        if gs_lst is not None:
+            stops = []
+            for gs in gs_lst.findall(f'{{{A}}}gs'):
+                stop: Dict[str, Any] = {
+                    'position': int(gs.get('pos', 0)) / 1000.0,  # → percentage
+                }
+                srgb = gs.find(f'{{{A}}}srgbClr')
+                if srgb is not None:
+                    stop['color'] = srgb.get('val', '').upper()
+                    # Check for alpha modifier
+                    alpha = srgb.find(f'{{{A}}}alpha')
+                    if alpha is not None:
+                        stop['alpha'] = int(alpha.get('val', 100000)) / 1000.0
+                else:
+                    scheme = gs.find(f'{{{A}}}schemeClr')
+                    if scheme is not None:
+                        stop['color_scheme'] = scheme.get('val', '')
+                        resolved = _SCHEME_COLOR_DEFAULTS.get(
+                            scheme.get('val', ''))
+                        if resolved:
+                            stop['color'] = resolved
+                        # Check for tint/shade/alpha modifiers
+                        tint = scheme.find(f'{{{A}}}tint')
+                        if tint is not None:
+                            stop['tint'] = int(tint.get('val', 100000)) / 1000.0
+                        shade = scheme.find(f'{{{A}}}shade')
+                        if shade is not None:
+                            stop['shade'] = int(shade.get('val', 100000)) / 1000.0
+                        alpha = scheme.find(f'{{{A}}}alpha')
+                        if alpha is not None:
+                            stop['alpha'] = int(alpha.get('val', 100000)) / 1000.0
+                stops.append(stop)
+            result['stops'] = stops
+
+        return result
+
+    return None
+
+
+def _extract_outline(el: Any) -> Optional[Dict[str, Any]]:
+    """Extract outline/border properties: width, color, dash style."""
+    A, P = NS['a'], NS['p']
+
+    for ns in (P, A):
+        sp_pr = el.find(f'{{{ns}}}spPr')
+        if sp_pr is None:
+            continue
+        ln = sp_pr.find(f'{{{A}}}ln')
+        if ln is None:
+            continue
+
+        # Explicit noFill = no outline
+        if ln.find(f'{{{A}}}noFill') is not None:
+            return {'visible': False}
+
+        result: Dict[str, Any] = {'visible': True}
+
+        w = ln.get('w')
+        if w:
+            try:
+                result['width_emu'] = int(w)
+                result['width_pt'] = int(w) / 12700.0
+            except ValueError:
+                pass
+
+        # Cap and join
+        cap = ln.get('cap')
+        if cap:
+            result['cap'] = cap
+        cmpd = ln.get('cmpd')
+        if cmpd:
+            result['compound'] = cmpd
+
+        # Dash
+        prst_dash = ln.find(f'{{{A}}}prstDash')
+        if prst_dash is not None:
+            result['dash'] = prst_dash.get('val', 'solid')
+
+        # Color
+        solid = ln.find(f'{{{A}}}solidFill')
+        if solid is not None:
+            srgb = solid.find(f'{{{A}}}srgbClr')
+            if srgb is not None:
+                result['color'] = srgb.get('val', '').upper()
+            else:
+                scheme = solid.find(f'{{{A}}}schemeClr')
+                if scheme is not None:
+                    result['color_scheme'] = scheme.get('val', '')
+                    resolved = _SCHEME_COLOR_DEFAULTS.get(
+                        scheme.get('val', ''))
+                    if resolved:
+                        result['color'] = resolved
+
+        return result
+
+    return None
+
+
+def _extract_effects(el: Any) -> Optional[Dict[str, Any]]:
+    """Extract visual effects: shadow, glow, reflection, softEdge, 3D.
+
+    Captures the parameters needed to preserve or modify effects during
+    generation.
+    """
+    A, P = NS['a'], NS['p']
+    effects: Dict[str, Any] = {}
+
+    for ns in (P, A):
+        sp_pr = el.find(f'{{{ns}}}spPr')
+        if sp_pr is None:
+            continue
+
+        # Effect list (effectLst)
+        eff_lst = sp_pr.find(f'{{{A}}}effectLst')
+        if eff_lst is not None:
+            # Outer shadow
+            shdw = eff_lst.find(f'{{{A}}}outerShdw')
+            if shdw is not None:
+                shadow: Dict[str, Any] = {}
+                for attr in ('blurRad', 'dist', 'dir', 'sx', 'sy',
+                             'kx', 'ky', 'algn'):
+                    val = shdw.get(attr)
+                    if val is not None:
+                        try:
+                            shadow[attr] = int(val)
+                        except ValueError:
+                            shadow[attr] = val
+                # Shadow color
+                srgb = shdw.find(f'{{{A}}}srgbClr')
+                if srgb is not None:
+                    shadow['color'] = srgb.get('val', '').upper()
+                    alpha = srgb.find(f'{{{A}}}alpha')
+                    if alpha is not None:
+                        shadow['alpha'] = int(alpha.get('val', 100000)) / 1000.0
+                effects['shadow'] = shadow
+
+            # Inner shadow
+            inner = eff_lst.find(f'{{{A}}}innerShdw')
+            if inner is not None:
+                ishdw: Dict[str, Any] = {}
+                for attr in ('blurRad', 'dist', 'dir'):
+                    val = inner.get(attr)
+                    if val is not None:
+                        try:
+                            ishdw[attr] = int(val)
+                        except ValueError:
+                            ishdw[attr] = val
+                srgb = inner.find(f'{{{A}}}srgbClr')
+                if srgb is not None:
+                    ishdw['color'] = srgb.get('val', '').upper()
+                effects['inner_shadow'] = ishdw
+
+            # Glow
+            glow = eff_lst.find(f'{{{A}}}glow')
+            if glow is not None:
+                glow_info: Dict[str, Any] = {}
+                rad = glow.get('rad')
+                if rad:
+                    glow_info['radius'] = int(rad)
+                srgb = glow.find(f'{{{A}}}srgbClr')
+                if srgb is not None:
+                    glow_info['color'] = srgb.get('val', '').upper()
+                    alpha = srgb.find(f'{{{A}}}alpha')
+                    if alpha is not None:
+                        glow_info['alpha'] = int(alpha.get('val', 100000)) / 1000.0
+                effects['glow'] = glow_info
+
+            # Reflection
+            refl = eff_lst.find(f'{{{A}}}reflection')
+            if refl is not None:
+                refl_info: Dict[str, Any] = {}
+                for attr in ('blurRad', 'stA', 'endA', 'endPos',
+                             'dist', 'dir', 'fadeDir', 'sx', 'sy',
+                             'kx', 'ky', 'algn'):
+                    val = refl.get(attr)
+                    if val is not None:
+                        try:
+                            refl_info[attr] = int(val)
+                        except ValueError:
+                            refl_info[attr] = val
+                effects['reflection'] = refl_info
+
+            # Soft edge
+            soft = eff_lst.find(f'{{{A}}}softEdge')
+            if soft is not None:
+                rad = soft.get('rad')
+                effects['soft_edge'] = {'radius': int(rad)} if rad else {}
+
+        # Effect DAG (effectDag) — store presence flag, too complex to decompose
+        eff_dag = sp_pr.find(f'{{{A}}}effectDag')
+        if eff_dag is not None:
+            effects['has_effect_dag'] = True
+
+        # 3D scene (camera)
+        scene3d = sp_pr.find(f'{{{A}}}scene3d')
+        if scene3d is not None:
+            cam = scene3d.find(f'{{{A}}}camera')
+            if cam is not None:
+                cam_info: Dict[str, Any] = {
+                    'preset': cam.get('prst', ''),
+                }
+                fov = cam.get('fov')
+                if fov:
+                    cam_info['fov'] = int(fov)
+                rot = cam.find(f'{{{A}}}rot')
+                if rot is not None:
+                    cam_info['rotation'] = {
+                        'lat': int(rot.get('lat', 0)),
+                        'lon': int(rot.get('lon', 0)),
+                        'rev': int(rot.get('rev', 0)),
+                    }
+                effects['camera_3d'] = cam_info
+
+            light = scene3d.find(f'{{{A}}}lightRig')
+            if light is not None:
+                effects['light_rig'] = {
+                    'rig': light.get('rig', ''),
+                    'dir': light.get('dir', ''),
+                }
+
+        # 3D shape properties
+        sp3d = sp_pr.find(f'{{{A}}}sp3d')
+        if sp3d is not None:
+            shape3d: Dict[str, Any] = {}
+            for attr in ('extrusionH', 'contourW', 'prstMaterial', 'z'):
+                val = sp3d.get(attr)
+                if val is not None:
+                    try:
+                        shape3d[attr] = int(val)
+                    except ValueError:
+                        shape3d[attr] = val
+
+            bevel_t = sp3d.find(f'{{{A}}}bevelT')
+            if bevel_t is not None:
+                shape3d['bevel_top'] = {
+                    'w': int(bevel_t.get('w', 0)),
+                    'h': int(bevel_t.get('h', 0)),
+                    'prst': bevel_t.get('prst', ''),
+                }
+            bevel_b = sp3d.find(f'{{{A}}}bevelB')
+            if bevel_b is not None:
+                shape3d['bevel_bottom'] = {
+                    'w': int(bevel_b.get('w', 0)),
+                    'h': int(bevel_b.get('h', 0)),
+                    'prst': bevel_b.get('prst', ''),
+                }
+            extrusion_clr = sp3d.find(f'{{{A}}}extrusionClr')
+            if extrusion_clr is not None:
+                srgb = extrusion_clr.find(f'{{{A}}}srgbClr')
+                if srgb is not None:
+                    shape3d['extrusion_color'] = srgb.get('val', '').upper()
+            contour_clr = sp3d.find(f'{{{A}}}contourClr')
+            if contour_clr is not None:
+                srgb = contour_clr.find(f'{{{A}}}srgbClr')
+                if srgb is not None:
+                    shape3d['contour_color'] = srgb.get('val', '').upper()
+
+            effects['shape_3d'] = shape3d
+
+        if effects:
+            break  # found effects in this namespace
+
+    return effects if effects else None
+
+
+def _extract_adjustment_params(el: Any) -> Optional[List[Dict[str, Any]]]:
+    """Extract preset geometry adjustment guides (adj params).
+
+    These control shape-specific parameters like roundRect corner radius,
+    arrow head width, chevron angle, etc.
+    """
+    A, P = NS['a'], NS['p']
+
+    for ns in (P, A):
+        prst_geom = el.find(f'{{{ns}}}spPr/{{{A}}}prstGeom')
+        if prst_geom is None:
+            continue
+        av_lst = prst_geom.find(f'{{{A}}}avLst')
+        if av_lst is None:
+            return None
+
+        guides = []
+        for gd in av_lst.findall(f'{{{A}}}gd'):
+            name = gd.get('name', '')
+            fmla = gd.get('fmla', '')
+            if name:
+                # Parse "val N" formula to get the numeric value
+                val = None
+                if fmla.startswith('val '):
+                    try:
+                        val = int(fmla.split(' ', 1)[1])
+                    except (ValueError, IndexError):
+                        pass
+                guides.append({'name': name, 'fmla': fmla, 'value': val})
+
+        return guides if guides else None
+
+    return None
+
+
+def _extract_image_fill(el: Any) -> Optional[Dict[str, Any]]:
+    """Extract image/blip fill reference and tiling properties.
+
+    Captures the relationship ID for the embedded image and any
+    stretch/tile configuration.
+    """
+    A, P = NS['a'], NS['p']
+    R = NS['r']
+
+    for ns in (P, A):
+        sp_pr = el.find(f'{{{ns}}}spPr')
+        if sp_pr is None:
+            continue
+        blip_fill = sp_pr.find(f'{{{A}}}blipFill')
+        if blip_fill is None:
+            continue
+
+        result: Dict[str, Any] = {}
+
+        blip = blip_fill.find(f'{{{A}}}blip')
+        if blip is not None:
+            r_embed = blip.get(f'{{{R}}}embed')
+            if r_embed:
+                result['r_embed'] = r_embed
+            r_link = blip.get(f'{{{R}}}link')
+            if r_link:
+                result['r_link'] = r_link
+            # Compression state
+            cstate = blip.get('cstate')
+            if cstate:
+                result['compression'] = cstate
+
+        # Stretch
+        stretch = blip_fill.find(f'{{{A}}}stretch')
+        if stretch is not None:
+            result['mode'] = 'stretch'
+            fill_rect = stretch.find(f'{{{A}}}fillRect')
+            if fill_rect is not None:
+                result['fill_rect'] = {
+                    k: fill_rect.get(k, '0')
+                    for k in ('l', 't', 'r', 'b')
+                }
+
+        # Tile
+        tile = blip_fill.find(f'{{{A}}}tile')
+        if tile is not None:
+            result['mode'] = 'tile'
+            for attr in ('tx', 'ty', 'sx', 'sy', 'flip', 'algn'):
+                val = tile.get(attr)
+                if val:
+                    result[f'tile_{attr}'] = val
+
+        return result if result else None
+
+    return None
 
 
 # ---------------------------------------------------------------------------

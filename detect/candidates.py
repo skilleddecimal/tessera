@@ -825,6 +825,7 @@ def inject_vision_candidate(
     stage_regions: List[Dict[str, Any]],
     slide_w: int,
     slide_h: int,
+    vision_confidence: float = 0.0,
 ) -> Optional[CandidateGrouping]:
     """Create a candidate grouping from vision-detected stage regions.
 
@@ -832,9 +833,11 @@ def inject_vision_candidate(
     We match elements to these regions by spatial overlap, creating a
     candidate that competes through the standard scoring pipeline (Rule 4).
 
-    This is the "Two Cameras" fusion: vision's semantic understanding
-    produces a candidate that the geometric scoring evaluates equally
-    alongside rules-generated candidates. No special treatment.
+    CRITICAL DESIGN: The vision candidate's similarity score comes from
+    vision's own confidence — NOT from re-applying the same geometric
+    metrics that failed to find these stages. Vision saw semantic similarity
+    (same visual role, part of the same diagram) that geometry cannot measure.
+    Re-scoring geometrically would undermine the entire point of fusion.
 
     Args:
         elements: Full flat element list from flatten step.
@@ -842,6 +845,8 @@ def inject_vision_candidate(
             or x_pct/y_pct/w_pct/h_pct fields.
         slide_w: Slide width in EMU.
         slide_h: Slide height in EMU.
+        vision_confidence: Vision's pattern confidence (0.0–1.0). Used as
+            the similarity score for this candidate.
 
     Returns:
         A CandidateGrouping where each stage = elements overlapping that
@@ -870,7 +875,7 @@ def inject_vision_candidate(
     if len(vision_bboxes) < 2:
         return None
 
-    # Assign each element to the vision region with highest overlap
+    # Assign each element to the vision region with highest overlap.
     stages: List[List[int]] = [[] for _ in range(len(vision_bboxes))]
 
     for el in elements:
@@ -894,7 +899,15 @@ def inject_vision_candidate(
     if len(non_empty) < 2:
         return None
 
-    # Compute similarity: vision candidates get their similarity from
-    # the same _combined_similarity measure as all other candidates.
-    # No boosting — the candidate must earn its score geometrically.
-    return _make_candidate(non_empty, elements, 'vision_semantic')
+    # Vision candidate similarity comes from vision's own confidence.
+    # Vision already evaluated that these are visually similar stages
+    # (same diagram role, coherent visual pattern). Re-applying geometric
+    # similarity would penalize intentional variation (tapering pyramids,
+    # expanding funnels, radial with size differences) that vision
+    # correctly identified as "same kind of element, different size."
+    cand = CandidateGrouping(
+        stage_indices=non_empty,
+        similarity_type='vision_semantic',
+        similarity_score=max(vision_confidence, 0.5),
+    )
+    return cand

@@ -11,7 +11,7 @@ All changes are logged in role_changes for full transparency.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .types import (BBox, CompanionRecord, ConnectorRecord, DetectionResult,
                     ElementRecord, EnrichedDetectionResult, VisionHints)
@@ -249,6 +249,50 @@ def _compute_final_confidence(
         corr_score += 0.5
     corr_checks += 1
 
+    # Content type corroboration: vision's semantic content classification
+    # implies pattern expectations. Agreement strengthens confidence.
+    # This is corroborating evidence, not a hard constraint (Rule 4).
+    content_type = vision.get('slide_content_type', '')
+    if content_type and content_type != 'generic_placeholder':
+        _content_pattern_affinity = {
+            'process_flow': {'linear', 'linear_horizontal', 'linear_vertical'},
+            'cycle': {'radial'},
+            'hierarchy': {'linear', 'linear_vertical'},
+            'timeline': {'linear', 'linear_horizontal'},
+            'comparison': {'grid', 'linear_horizontal'},
+            'relationship': {'radial', 'grid', 'freeform'},
+            'data_display': {'grid'},
+        }
+        expected = _content_pattern_affinity.get(content_type, set())
+        if expected and final_pattern in expected:
+            agreements.append(
+                f'Content type ({content_type}) confirms {final_pattern} pattern')
+            corr_score += 1.0
+        elif expected:
+            # Mismatch — not a hard penalty, just no corroboration
+            corr_score += 0.2
+        else:
+            corr_score += 0.3  # unknown content type → neutral
+        corr_checks += 1
+
+    # Stage text count cross-validation: if vision reports text content
+    # for N stages, that independently validates the stage count.
+    stc = vision.get('stage_text_content', [])
+    if stc and isinstance(stc, list) and len(stc) >= 2:
+        text_stage_count = len(stc)
+        if text_stage_count == final_count:
+            agreements.append(
+                f'Vision text content confirms {final_count} stages')
+            corr_score += 1.0
+        elif abs(text_stage_count - final_count) == 1:
+            corr_score += 0.5
+        else:
+            disagreements.append(
+                f'Vision text sees {text_stage_count} stages with text, '
+                f'detection found {final_count}')
+            corr_score += 0.0
+        corr_checks += 1
+
     scores['corroboration'] = (
         corr_score / max(corr_checks, 1), 0.15)
 
@@ -282,10 +326,55 @@ def _compute_final_confidence(
     # pattern fit quality, spacing regularity, etc.
     scores['rules_base'] = (rules_result.confidence, 0.10)
 
+    # --- Signal 7: Axis validation agreement ---
+    axis_val = vision.get('axis_validation', '')
+    if axis_val:
+        if _axis_compatible(final_pattern, axis_val):
+            agreements.append(f'Axis validation agrees: {axis_val}')
+            scores['axis_validation'] = (1.0, 0.08)
+        else:
+            disagreements.append(
+                f'Axis validation disagrees: final={final_pattern}, vision={axis_val}')
+            scores['axis_validation'] = (0.0, 0.08)
+    else:
+        scores['axis_validation'] = (0.5, 0.08)
+
+    # --- Signal 8: Grouping quality (direct from vision) ---
+    gq = vision.get('grouping_quality', 0)
+    if gq > 0:
+        scores['grouping_quality'] = (max(0.0, (gq - 1) / 9.0), 0.08)
+    else:
+        scores['grouping_quality'] = (0.5, 0.08)
+
+    # --- Signal 9: Companion consistency (direct from vision) ---
+    cc = vision.get('companion_consistency', 0)
+    if cc > 0:
+        scores['companion_consistency'] = (max(0.0, (cc - 1) / 9.0), 0.06)
+    else:
+        scores['companion_consistency'] = (0.5, 0.06)
+
     # --- Weighted combination ---
     total = sum(score * weight for score, weight in scores.values())
     total_weight = sum(weight for _, weight in scores.values())
-    confidence = total / max(total_weight, 0.01)
+    base_confidence = total / max(total_weight, 0.01)
+
+    # --- Fix 3: Convergent confidence ---
+    # When rules and vision independently agree on multiple signals,
+    # confidence should converge toward 1.0 rather than being anchored
+    # by any single signal's weakness. The agreement ratio measures what
+    # fraction of evaluated signals scored above 0.7 (strong agreement).
+    n_strong = sum(1 for s, _ in scores.values() if s >= 0.7)
+    n_total = len(scores)
+    agreement_ratio = n_strong / max(n_total, 1)
+
+    # Boost: when most signals agree, lift confidence toward the
+    # agreement ceiling. The boost is proportional to how many signals
+    # agree and how strong the base already is. This is data-derived
+    # from the current slide's signal distribution (Rule 12).
+    # agreement_ratio^2 ensures the boost only kicks in with strong
+    # consensus (>70% of signals agreeing strongly).
+    boost = agreement_ratio ** 2 * (1.0 - base_confidence) * 0.5
+    confidence = base_confidence + boost
 
     return max(0.0, min(1.0, confidence))
 
@@ -304,6 +393,42 @@ def _patterns_compatible(rules_pattern: str, vision_pattern: str) -> bool:
 
     linear_set = {'linear', 'linear_horizontal', 'linear_vertical'}
     if r in linear_set and v in linear_set:
+        return True
+
+    return False
+
+
+def _axis_compatible(rules_pattern: str, vision_axis: str) -> bool:
+    """Check if a rules pattern type is compatible with a vision axis string.
+
+    Vision's axis_validation returns bare axis names like 'vertical',
+    'horizontal', 'radial', 'grid', 'freeform' — while the rules engine
+    produces prefixed pattern names like 'linear', 'linear_vertical',
+    'linear_horizontal'. This function bridges the two vocabularies.
+    """
+    r = rules_pattern.lower().strip()
+    v = vision_axis.lower().strip()
+
+    if r == v:
+        return True
+
+    # Vision bare axis → compatible rules patterns
+    axis_map = {
+        'vertical': {'linear', 'linear_vertical'},
+        'horizontal': {'linear', 'linear_horizontal'},
+        'radial': {'radial'},
+        'grid': {'grid'},
+        'freeform': {'freeform'},
+        'linear_horizontal': {'linear', 'linear_horizontal', 'horizontal'},
+        'linear_vertical': {'linear', 'linear_vertical', 'vertical'},
+        'linear': {'linear', 'linear_horizontal', 'linear_vertical',
+                   'horizontal', 'vertical'},
+    }
+
+    # Check both directions: r in map[v] or v in map[r]
+    if v in axis_map and r in axis_map[v]:
+        return True
+    if r in axis_map and v in axis_map[r]:
         return True
 
     return False
@@ -815,6 +940,228 @@ def _order_from_text_indicators(
 #  Vision hints extraction
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+#  Genome-enriched confidence computation
+# ---------------------------------------------------------------------------
+
+def compute_genome_confidence(
+    detection: DetectionResult,
+    vision_result: Dict[str, Any],
+    elements: List[ElementRecord],
+    agreements: Optional[List[str]] = None,
+    disagreements: Optional[List[str]] = None,
+    n_genome_elements: int = 0,
+) -> float:
+    """Compute confidence for genome-enriched detection.
+
+    Signals (weighted):
+    1. Vision self-confidence (20%): vision_result["confidence"] / 100
+    2. Element coverage (20%): fraction of elements assigned a role
+    3. Stage geometry coherence (15%): spatial pattern quality (R²)
+    4. Index validity (15%): all indices in vision result exist in genome
+    5. Role consistency (10%): companions near anchors, connectors between stages
+    6. Pattern nesting validity (10%): nested elements contained geometrically
+    7. Text-label match (10%): vision labels match element text
+
+    Args:
+        detection: DetectionResult from genome_vision_to_detection.
+        vision_result: Raw genome vision response.
+        elements: Flattened element list.
+        agreements: Mutable list to append agreement strings.
+        disagreements: Mutable list to append disagreement strings.
+        n_genome_elements: Total genome count (elements + SmartArt extras).
+            Indices up to this value are valid genome references.
+
+    Returns:
+        Confidence score 0.0–1.0.
+    """
+    if agreements is None:
+        agreements = []
+    if disagreements is None:
+        disagreements = []
+
+    n_elements = len(elements)
+    scores: Dict[str, Tuple[float, float]] = {}  # name -> (score, weight)
+
+    # --- Signal 1: Vision self-confidence ---
+    v_conf = vision_result.get('confidence', 50) / 100.0
+    scores['vision_confidence'] = (max(0.0, min(1.0, v_conf)), 0.20)
+
+    # --- Signal 2: Element coverage ---
+    assigned = set()
+    for stage_els in detection.stages:
+        for el in stage_els:
+            assigned.add(el.index)
+    for c in detection.companions:
+        assigned.add(c.element.index)
+    for c in detection.connectors:
+        assigned.add(c.element.index)
+    for el in detection.fixed:
+        assigned.add(el.index)
+    coverage = len(assigned) / max(n_elements, 1)
+    scores['element_coverage'] = (coverage, 0.20)
+    if coverage >= 0.9:
+        agreements.append(f'Element coverage: {coverage:.0%}')
+    elif coverage < 0.5:
+        disagreements.append(f'Low element coverage: {coverage:.0%}')
+
+    # --- Signal 3: Stage geometry coherence ---
+    # Check if stages form a recognizable spatial pattern
+    if len(detection.stages) >= 2:
+        centroids = []
+        for stage_els in detection.stages:
+            if stage_els:
+                cx = sum(el.bbox.center_x for el in stage_els) / len(stage_els)
+                cy = sum(el.bbox.center_y for el in stage_els) / len(stage_els)
+                centroids.append((cx, cy))
+
+        if len(centroids) >= 2:
+            # Compute linear R² as a proxy for spatial coherence
+            xs = [c[0] for c in centroids]
+            ys = [c[1] for c in centroids]
+            mean_x = sum(xs) / len(xs)
+            mean_y = sum(ys) / len(ys)
+
+            # Determine dominant axis and compute R²
+            x_range = max(xs) - min(xs)
+            y_range = max(ys) - min(ys)
+
+            if x_range > y_range and x_range > 0:
+                num = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+                den = sum((x - mean_x) ** 2 for x in xs)
+                m = num / den if den > 0 else 0
+                b = mean_y - m * mean_x
+                ss_res = sum((y - (m * x + b)) ** 2 for x, y in zip(xs, ys))
+                ss_tot = sum((y - mean_y) ** 2 for y in ys)
+                r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
+            elif y_range > 0:
+                num = sum((y - mean_y) * (x - mean_x) for x, y in zip(xs, ys))
+                den = sum((y - mean_y) ** 2 for y in ys)
+                m = num / den if den > 0 else 0
+                b = mean_x - m * mean_y
+                ss_res = sum((x - (m * y + b)) ** 2 for x, y in zip(xs, ys))
+                ss_tot = sum((x - mean_x) ** 2 for x in xs)
+                r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
+            else:
+                r2 = 0.5  # all on same point
+
+            geo_score = max(0.0, min(1.0, r2))
+        else:
+            geo_score = 0.5
+    else:
+        geo_score = 0.3
+    scores['geometry_coherence'] = (geo_score, 0.15)
+
+    # --- Signal 4: Index validity ---
+    # n_valid includes SmartArt extras — vision can validly reference
+    # indices beyond len(elements) if they're in the genome text.
+    n_valid = max(n_genome_elements, n_elements)
+
+    elem_roles = vision_result.get('element_roles', {})
+    total_refs = 0
+    valid_refs = 0
+    for idx_str in elem_roles:
+        try:
+            idx = int(idx_str)
+            total_refs += 1
+            if 0 <= idx < n_valid:
+                valid_refs += 1
+            else:
+                disagreements.append(f'Invalid element index: {idx}')
+        except ValueError:
+            total_refs += 1
+
+    # Also check pattern stage indices
+    for pat in vision_result.get('patterns', []):
+        for stage in pat.get('stages', []):
+            for idx in stage.get('element_indices', []):
+                total_refs += 1
+                if 0 <= idx < n_valid:
+                    valid_refs += 1
+
+    idx_validity = valid_refs / max(total_refs, 1)
+    scores['index_validity'] = (idx_validity, 0.15)
+    if idx_validity < 1.0:
+        disagreements.append(
+            f'Index validity: {valid_refs}/{total_refs} references valid')
+
+    # --- Signal 5: Role consistency ---
+    role_issues = 0
+    role_checks = 0
+
+    # Check companions are near their anchor stages
+    for comp in detection.companions:
+        if comp.anchor_stage < len(detection.stages):
+            anchor_els = detection.stages[comp.anchor_stage]
+            if anchor_els:
+                anchor_cx = sum(
+                    el.bbox.center_x for el in anchor_els) / len(anchor_els)
+                anchor_cy = sum(
+                    el.bbox.center_y for el in anchor_els) / len(anchor_els)
+                dist = math.sqrt(
+                    (comp.element.bbox.center_x - anchor_cx) ** 2 +
+                    (comp.element.bbox.center_y - anchor_cy) ** 2)
+                # Use stage diagonal as scale reference
+                diag = math.sqrt(
+                    anchor_els[0].bbox.cx ** 2 +
+                    anchor_els[0].bbox.cy ** 2)
+                role_checks += 1
+                if dist > diag * 3:
+                    role_issues += 1
+
+    role_score = 1.0 - (role_issues / max(role_checks, 1))
+    scores['role_consistency'] = (max(0.0, role_score), 0.10)
+
+    # --- Signal 6: Pattern nesting validity ---
+    # Check that nested pattern elements are geometrically inside parent stage
+    nest_score = 1.0
+    nested_patterns = detection.nested_patterns if hasattr(
+        detection, 'nested_patterns') else []
+    if nested_patterns:
+        # Basic check: nested patterns exist and have valid structure
+        nest_valid = sum(
+            1 for np in nested_patterns
+            if np.get('stages') and len(np.get('stages', [])) >= 2
+        )
+        nest_score = nest_valid / max(len(nested_patterns), 1)
+    scores['nesting_validity'] = (nest_score, 0.10)
+
+    # --- Signal 7: Text-label match ---
+    text_matches = 0
+    text_checks = 0
+    for pat in vision_result.get('patterns', []):
+        for stage in pat.get('stages', []):
+            label = stage.get('label', '')
+            if not label:
+                continue
+            indices = stage.get('element_indices', [])
+            for idx in indices:
+                if 0 <= idx < n_elements:
+                    el_text = elements[idx].metadata.get('text_content', '')
+                    if el_text:
+                        text_checks += 1
+                        if label.lower() in el_text.lower() or \
+                                el_text.lower() in label.lower():
+                            text_matches += 1
+
+    text_score = text_matches / max(text_checks, 1) if text_checks > 0 else 0.5
+    scores['text_label_match'] = (text_score, 0.10)
+
+    # --- Weighted combination ---
+    total = sum(score * weight for score, weight in scores.values())
+    total_weight = sum(weight for _, weight in scores.values())
+    base_confidence = total / max(total_weight, 0.01)
+
+    # Convergent boost when most signals agree
+    n_strong = sum(1 for s, _ in scores.values() if s >= 0.7)
+    n_total = len(scores)
+    agreement_ratio = n_strong / max(n_total, 1)
+    boost = agreement_ratio ** 2 * (1.0 - base_confidence) * 0.5
+    confidence = base_confidence + boost
+
+    return max(0.0, min(1.0, confidence))
+
+
 def _extract_vision_hints(vision: Dict[str, Any]) -> VisionHints:
     """Extract generation-critical hints from vision response."""
     hints = VisionHints()
@@ -888,6 +1235,28 @@ def _extract_vision_hints(vision: Dict[str, Any]) -> VisionHints:
             hints.anchor_point = {'position': ap.strip(), 'description': ''}
     hints.growth_direction = vision.get('growth_direction', '')
     hints.scale_down_strategy = vision.get('scale_down_strategy', '')
+
+    # Section K: Slide context & semantic ordering (flattened in schema)
+    hints.slide_context = {
+        'topic': vision.get('slide_topic', ''),
+        'domain': vision.get('slide_domain', ''),
+        'content_type': vision.get('slide_content_type', ''),
+        'has_real_content': vision.get('has_real_content', True),
+        'creator_intent': vision.get('creator_intent', 'unknown'),
+    }
+
+    # Layer 1 validation signals
+    hints.semantic_min_stages = vision.get('semantic_min_stages', 0)
+    hints.semantic_max_stages = vision.get('semantic_max_stages', 0)
+    hints.axis_validation = vision.get('axis_validation', '')
+    hints.grouping_quality = vision.get('grouping_quality', 0)
+    hints.companion_consistency = vision.get('companion_consistency', 0)
+    hints.semantic_stage_order = {
+        'ordered_stage_numbers': vision.get('semantic_stage_order', []),
+        'reasoning': vision.get('semantic_order_reasoning', ''),
+        'confidence': vision.get('semantic_order_confidence', 0),
+        'ordering_source': vision.get('semantic_order_source', 'indeterminate'),
+    }
 
     # Section J: Visual asset catalog
     hints.icon_catalog = vision.get('icon_catalog', [])

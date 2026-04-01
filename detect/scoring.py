@@ -456,9 +456,91 @@ _PATTERN_MODELS = [
 #  Scoring and selection (Rule 4: one path, all scored)
 # ---------------------------------------------------------------------------
 
+def _vision_corroboration(candidate: CandidateGrouping,
+                          elements: List[ElementRecord],
+                          vision_stage_bboxes: Optional[List[BBox]],
+                          ) -> float:
+    """Compute how well a candidate's stages align with vision's stage regions.
+
+    Returns 0.0–1.0: the mean overlap ratio between each candidate stage
+    and its best-matching vision region. Higher = vision agrees with this
+    grouping. When vision data is absent, returns 0.0 (which produces
+    zero variance across candidates → zero weight → naturally drops out).
+
+    This is the key fusion signal: geometric scoring evaluates spatial
+    quality, vision corroboration evaluates semantic plausibility.
+    Both contribute through the same variance-weighted framework.
+    """
+    if not vision_stage_bboxes:
+        return 0.0
+
+    el_map = {el.index: el for el in elements}
+    cand_bboxes = _stage_bboxes(candidate, elements)
+
+    if not cand_bboxes or not vision_stage_bboxes:
+        return 0.0
+
+    # For each candidate stage, find the vision region with maximum overlap
+    overlap_ratios = []
+    matched_vision = set()
+
+    for cb in cand_bboxes:
+        if cb.area <= 0:
+            continue
+        best_overlap = 0.0
+        best_vi = -1
+        for vi, vb in enumerate(vision_stage_bboxes):
+            if vb.area <= 0:
+                continue
+            overlap = cb.overlap_area(vb)
+            # Overlap ratio relative to the smaller box (Jaccard-like)
+            min_area = min(cb.area, vb.area)
+            ratio = overlap / min_area if min_area > 0 else 0.0
+            if ratio > best_overlap:
+                best_overlap = ratio
+                best_vi = vi
+        overlap_ratios.append(best_overlap)
+        if best_vi >= 0:
+            matched_vision.add(best_vi)
+
+    if not overlap_ratios:
+        return 0.0
+
+    # Score combines three signals:
+    # 1. Mean overlap quality (how well stages match vision regions)
+    mean_overlap = sum(overlap_ratios) / len(overlap_ratios)
+    # 2. Coverage: what fraction of vision regions were matched?
+    coverage = len(matched_vision) / len(vision_stage_bboxes)
+    # 3. Count agreement: does this candidate have the same number of
+    #    stages as vision? A candidate with 5 stages matching 5 vision
+    #    regions should score much higher than one with 3 matching 3-of-5.
+    #    This is the key signal that lets vision's stage count influence
+    #    the final selection.
+    n_cand_stages = len([s for s in candidate.stage_indices if s])
+    n_vision_stages = len(vision_stage_bboxes)
+    if n_vision_stages > 0:
+        count_ratio = min(n_cand_stages, n_vision_stages) / max(n_cand_stages, n_vision_stages)
+    else:
+        count_ratio = 0.0
+
+    # Geometric mean of all three signals
+    product = mean_overlap * coverage * count_ratio
+    if product > 0:
+        return product ** (1.0 / 3.0)
+    return 0.0
+
+
 def score_and_select(candidates: List[CandidateGrouping],
                      elements: List[ElementRecord],
-                     slide_w: int, slide_h: int
+                     slide_w: int, slide_h: int,
+                     vision_stage_bboxes: Optional[List[BBox]] = None,
+                     vision_stage_count: int = 0,
+                     vision_semantic_min: int = 0,
+                     vision_semantic_max: int = 0,
+                     vision_pattern_type: str = '',
+                     vision_shapes_per_stage: int = 0,
+                     vision_spatial_min: int = 0,
+                     vision_spatial_max: int = 0,
                      ) -> Tuple[Optional[CandidateGrouping],
                                 List[CandidateGrouping]]:
     """Score every candidate × every pattern model, return best.
@@ -469,6 +551,30 @@ def score_and_select(candidates: List[CandidateGrouping],
         candidates: From generate_candidates().
         elements: Flat element list from flatten step.
         slide_w, slide_h: Slide dimensions.
+        vision_stage_bboxes: Optional stage bounding boxes from independent
+            vision analysis. When provided, vision corroboration becomes the
+            7th scoring signal. When absent, this signal is 0.0 for all
+            candidates → zero variance → zero weight → naturally drops out
+            of the variance-weighted scoring (Rule 12 compliant).
+        vision_stage_count: Stage count from vision (0 = not available).
+            When provided, stage-count agreement becomes the 8th signal.
+        vision_semantic_min: Minimum meaningful stage count from vision (0 = N/A).
+            Candidates below this are penalized (9th signal).
+        vision_semantic_max: Maximum meaningful stage count from vision (0 = N/A).
+            Candidates above this are penalized (10th signal).
+        vision_pattern_type: Pattern type from vision ('radial', 'grid', etc.).
+            When provided, pattern type agreement becomes the 11th signal.
+            Candidates whose best-fit pattern matches vision get 1.0,
+            partial matches 0.5, mismatches 0.0. When absent, signal is
+            0.0 for all → zero variance → drops out.
+        vision_shapes_per_stage: Elements per stage from vision (0 = N/A).
+            When provided, candidates whose average elements-per-stage
+            match vision get 1.0 (12th signal). Helps distinguish
+            composite stages (3 shapes each) from simple ones (1 each).
+        vision_spatial_min: Physical layout minimum stages (0 = N/A).
+            Candidates below this spatial bound are penalized (13th signal).
+        vision_spatial_max: Physical layout maximum stages (0 = N/A).
+            Candidates above this spatial bound are penalized (14th signal).
 
     Returns:
         (best_candidate, top_alternatives) — best has pattern_type/score filled in.
@@ -559,18 +665,108 @@ def score_and_select(candidates: List[CandidateGrouping],
         # dominant structural fingerprint? A candidate where all stages
         # have the same structure is more likely correct than one mixing
         # different element types. Data-derived from the candidate itself.
+        #
+        # Exception: vision candidates. Vision already confirmed these are
+        # visually similar stages. Re-penalizing for structural diversity
+        # (e.g., different custom shapes in a tapering pyramid) undermines
+        # fusion. Vision candidates get homogeneity from vision's confidence.
         from .candidates import _structural_fingerprint
-        stage_fps = []
-        for stage in cand.stage_indices:
-            for idx in stage:
-                if idx in el_map:
-                    stage_fps.append(_structural_fingerprint(el_map[idx]))
-                    break  # one representative per stage
-        if stage_fps:
-            dominant_count = Counter(stage_fps).most_common(1)[0][1]
-            homogeneity = dominant_count / len(stage_fps)
+        if cand.similarity_type == 'vision_semantic':
+            # Vision's confidence IS the homogeneity signal
+            homogeneity = cand.similarity_score
         else:
-            homogeneity = 0.0
+            stage_fps = []
+            for stage in cand.stage_indices:
+                for idx in stage:
+                    if idx in el_map:
+                        stage_fps.append(_structural_fingerprint(el_map[idx]))
+                        break  # one representative per stage
+            if stage_fps:
+                dominant_count = Counter(stage_fps).most_common(1)[0][1]
+                homogeneity = dominant_count / len(stage_fps)
+            else:
+                homogeneity = 0.0
+
+        # Vision corroboration: how well do this candidate's stages
+        # align with what vision independently identified?
+        vision_corr = _vision_corroboration(cand, elements, vision_stage_bboxes)
+
+        # Vision stage-count agreement: does this candidate match
+        # what vision independently counted? This is the most reliable
+        # vision signal — Gemini's stage count is accurate even when
+        # its bbox positions are imprecise. When vision_stage_count is 0,
+        # this signal is 0 for all candidates → zero variance → drops out.
+        if vision_stage_count > 0:
+            n_cand = len(cand.stage_indices)
+            count_agreement = min(n_cand, vision_stage_count) / max(n_cand, vision_stage_count)
+        else:
+            count_agreement = 0.0
+
+        # Semantic capacity signals: penalize candidates whose stage count
+        # falls outside the meaningful range identified by vision.
+        # When vision_semantic_min/max is 0, signal is 1.0 for all candidates
+        # → zero variance → zero weight → naturally drops out.
+        n_cand_stages = len(cand.stage_indices)
+        if vision_semantic_min > 0 and n_cand_stages < vision_semantic_min:
+            sem_min_score = max(0.0, 1.0 - (vision_semantic_min - n_cand_stages) / vision_semantic_min)
+        else:
+            sem_min_score = 1.0  # at or above minimum → no penalty
+
+        if vision_semantic_max > 0 and n_cand_stages > vision_semantic_max:
+            sem_max_score = max(0.0, 1.0 - (n_cand_stages - vision_semantic_max) / n_cand_stages)
+        else:
+            sem_max_score = 1.0  # at or below maximum → no penalty
+
+        # Vision pattern agreement: does this candidate's best-fit pattern
+        # match what vision independently assessed? When vision is absent,
+        # signal is 0.0 for all → zero variance → drops out.
+        if vision_pattern_type:
+            vp = vision_pattern_type.lower()
+            bp = best_pattern_name.lower()
+            # Compatible pairs (vision may say 'radial', rules model says 'radial')
+            _linear_set = {'linear', 'linear_horizontal', 'linear_vertical'}
+            if bp == vp:
+                pattern_agreement = 1.0
+            elif bp in _linear_set and vp in _linear_set:
+                pattern_agreement = 1.0
+            elif (bp in _linear_set and vp in ('horizontal', 'vertical')) or \
+                 (vp in _linear_set and bp in ('horizontal', 'vertical')):
+                pattern_agreement = 1.0
+            elif bp == 'freeform' or vp == 'unknown':
+                pattern_agreement = 0.3  # neutral — freeform is a fallback
+            else:
+                pattern_agreement = 0.0
+        else:
+            pattern_agreement = 0.0
+
+        # Shapes-per-stage agreement: does this candidate's average element
+        # count per stage match what vision independently observed?
+        # Helps distinguish "3 composite stages with 5 sub-elements" from
+        # "5 simple stages with 1 element each". When vision_shapes_per_stage
+        # is 0, signal is 0.0 for all → zero variance → drops out.
+        if vision_shapes_per_stage > 0:
+            total_els = sum(len(stage) for stage in cand.stage_indices)
+            n_cand_s = len(cand.stage_indices)
+            avg_els = total_els / max(n_cand_s, 1)
+            # Ratio comparison: 1.0 when equal, decays toward 0 with divergence
+            shapes_agreement = min(avg_els, vision_shapes_per_stage) / max(avg_els, vision_shapes_per_stage)
+        else:
+            shapes_agreement = 0.0
+
+        # Spatial capacity signals: penalize candidates whose stage count
+        # falls outside the physical layout bounds identified by vision.
+        # These are distinct from semantic min/max — spatial bounds reflect
+        # how many stages the layout can physically accommodate, while
+        # semantic bounds reflect content meaning.
+        if vision_spatial_min > 0 and n_cand_stages < vision_spatial_min:
+            spatial_min_score = max(0.0, 1.0 - (vision_spatial_min - n_cand_stages) / vision_spatial_min)
+        else:
+            spatial_min_score = 1.0  # at or above minimum → no penalty
+
+        if vision_spatial_max > 0 and n_cand_stages > vision_spatial_max:
+            spatial_max_score = max(0.0, 1.0 - (n_cand_stages - vision_spatial_max) / n_cand_stages)
+        else:
+            spatial_max_score = 1.0  # at or below maximum → no penalty
 
         component_data.append({
             'cand': cand,
@@ -583,6 +779,14 @@ def score_and_select(candidates: List[CandidateGrouping],
                 coverage,                # 3: coverage
                 size_prog_bonus,         # 4: size progression
                 homogeneity,             # 5: stage homogeneity
+                vision_corr,             # 6: vision corroboration
+                count_agreement,         # 7: vision stage-count agreement
+                sem_min_score,           # 8: semantic min capacity
+                sem_max_score,           # 9: semantic max capacity
+                pattern_agreement,       # 10: vision pattern type agreement
+                shapes_agreement,        # 11: shapes-per-stage agreement
+                spatial_min_score,       # 12: spatial min capacity
+                spatial_max_score,       # 13: spatial max capacity
             ],
         })
 
@@ -598,7 +802,7 @@ def score_and_select(candidates: List[CandidateGrouping],
     # weights to prevent any single signal from dominating. The blend
     # ratio is data-derived: more candidates → more reliable variance
     # estimates → less regularization needed.
-    n_components = 6
+    n_components = 14
     uniform_weight = 1.0 / n_components
 
     variances = []

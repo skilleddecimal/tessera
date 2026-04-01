@@ -127,6 +127,17 @@ class DetectionResult:
     alternatives: List[CandidateGrouping]  # top candidates for user review
     all_elements: List[ElementRecord] = field(default_factory=list)
 
+    # Nested patterns (populated by genome-enriched detection)
+    nested_patterns: List[Dict[str, Any]] = field(default_factory=list)
+
+    # Stage progression model (populated post-detection)
+    progression: Dict[str, Any] = field(default_factory=dict)
+    # {stage_order, flow_direction, progression_confidence, signal_details}
+
+    # Slide theme model (populated post-detection)
+    theme: Dict[str, Any] = field(default_factory=dict)
+    # {palette, stage_colors, color_progression, background_color, ...}
+
     @classmethod
     def empty(cls, elements: List[ElementRecord]) -> DetectionResult:
         """No stages detected — everything is fixed."""
@@ -219,6 +230,19 @@ class VisionHints:
     # {position, description}
     growth_direction: str = ""  # append_right, append_clockwise, etc.
     scale_down_strategy: str = ""  # remove_last, remove_first, etc.
+
+    # Section K: Slide context & semantic ordering
+    slide_context: Dict[str, Any] = field(default_factory=dict)
+    # {topic, domain, content_type, has_real_content, creator_intent}
+    semantic_stage_order: Dict[str, Any] = field(default_factory=dict)
+    # {ordered_stage_numbers, reasoning, confidence, ordering_source}
+
+    # Layer 1: Validation signals (impact scoring + confidence)
+    semantic_min_stages: int = 0  # minimum meaningful stage count
+    semantic_max_stages: int = 0  # maximum coherent stage count
+    axis_validation: str = ""     # vision's independent axis assessment
+    grouping_quality: int = 0     # 1-10: visual stage distinctness
+    companion_consistency: int = 0  # 1-10: companion pattern consistency
 
     # Section J: Visual asset catalog
     icon_catalog: List[Dict[str, Any]] = field(default_factory=list)

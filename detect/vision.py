@@ -1,14 +1,19 @@
-"""Vision AI validation layer for detection results.
+"""Vision AI layer for independent semantic analysis.
 
 Uses Gemini 2.5 to provide semantic context that geometric rules cannot:
 - Stage ordering / reading direction
 - Flow direction (clockwise, L→R, top→down)
-- Element role validation (stage vs callout vs decorative vs title)
-- Pattern type confirmation
+- Element role classification (stage vs callout vs decorative vs title)
+- Pattern type identification
 - Max/min stage capacity estimation
-- Confidence adjustment (agree → boost, disagree → lower)
+- Composite stage identification (3D constructions)
 
-The vision layer enriches and validates — it does not replace the rules engine.
+True fusion architecture: vision runs INDEPENDENTLY (no rules context),
+then its outputs feed into the standard pipeline:
+1. Vision candidate injection (candidates.py)
+2. Vision corroboration signal (scoring.py)
+3. Vision-informed role classification (roles.py)
+4. Vision generation hints (vision_reconcile.py)
 """
 
 from __future__ import annotations
@@ -72,27 +77,56 @@ def pptx_slide_to_image(pptx_path: str, slide_index: int = 0) -> Optional[bytes]
 #  Vision analysis schema
 # ---------------------------------------------------------------------------
 
+# Lean detection schema — minimal state count for Gemini constraint limits.
+# Generation hints (scale_rules, icon_catalog, style_variables, etc.) live in
+# VISION_SCHEMA_GENERATION, requested in a separate call when needed.
 VISION_SCHEMA = {
     "type": "object",
     "properties": {
-        # --- Section A: Core detection validation (existing) ---
+        # --- Creator message (answered first) ---
+        "creator_intent": {
+            "type": "string",
+            "description": "What is the creator trying to communicate with this slide? Describe the purpose in your own words."
+        },
+        "slide_message": {
+            "type": "string",
+            "description": "In one sentence, what message does this slide convey to the audience? What are the distinct ideas, steps, items, or concepts being presented?"
+        },
+        "slide_topic": {
+            "type": "string",
+            "description": "Subject/topic of the slide"
+        },
+        "slide_domain": {
+            "type": "string",
+            "description": "Domain: business, technology, education, marketing, science, or generic"
+        },
+        "slide_content_type": {
+            "type": "string",
+            "description": "Information type: process_flow, cycle, hierarchy, comparison, timeline, relationship, data_display, or generic_placeholder"
+        },
+        "has_real_content": {
+            "type": "boolean",
+            "description": "True if the slide has real meaningful text, False if placeholder/lorem ipsum"
+        },
+
+        # --- Core detection (derived from message) ---
         "infographic_detected": {
             "type": "boolean",
             "description": "Is there a recognizable infographic/diagram on this slide?"
         },
         "layout_description": {
             "type": "string",
-            "description": "Brief description of what you see (1-2 sentences)"
+            "description": "Brief description of the visual layout (1-2 sentences)"
         },
         "stage_count": {
             "type": "integer",
-            "description": "Number of repeating stages/steps visible"
+            "description": "How many distinct ideas, steps, or items is the creator presenting? Each one is a stage."
         },
         "pattern_type": {
             "type": "string",
             "enum": ["linear_horizontal", "linear_vertical", "radial",
                      "grid", "freeform", "unknown"],
-            "description": "Spatial arrangement pattern of the stages"
+            "description": "Spatial arrangement of the stages"
         },
         "flow_direction": {
             "type": "string",
@@ -101,495 +135,146 @@ VISION_SCHEMA = {
                      "center_outward", "unknown"],
             "description": "Reading/flow direction of the stages"
         },
-        "stage_order_description": {
-            "type": "string",
-            "description": "Describe where stage 1 starts and how stages progress"
-        },
-        "main_elements": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "role": {
-                        "type": "string",
-                        "enum": ["stage", "title", "subtitle", "callout",
-                                 "connector", "icon", "number_indicator",
-                                 "decorative", "background", "description_box",
-                                 "separator", "label"]
-                    },
-                    "description": {"type": "string"},
-                    "approximate_position": {
-                        "type": "string",
-                        "enum": ["top_left", "top_center", "top_right",
-                                 "center_left", "center", "center_right",
-                                 "bottom_left", "bottom_center", "bottom_right"]
-                    },
-                    "stage_association": {
-                        "type": "integer",
-                        "description": "Which stage (1-based) this is associated with, 0 if global/none"
-                    }
-                },
-                "required": ["role", "description", "approximate_position"]
-            },
-            "description": "All visible elements and their roles"
-        },
-        "min_stages": {
-            "type": "integer",
-            "description": "Minimum stages this layout could support while remaining visually coherent"
-        },
-        "max_stages": {
-            "type": "integer",
-            "description": "Maximum stages before the layout becomes too crowded"
-        },
-        "visual_characteristics": {
-            "type": "object",
-            "properties": {
-                "has_3d_effects": {"type": "boolean"},
-                "has_gradients": {"type": "boolean"},
-                "has_shadows": {"type": "boolean"},
-                "has_icons": {"type": "boolean"},
-                "has_numbers": {"type": "boolean"},
-                "has_connectors": {"type": "boolean"},
-                "color_scheme": {
-                    "type": "string",
-                    "description": "Brief description of color usage"
-                }
-            }
-        },
-        "rules_validation": {
-            "type": "object",
-            "properties": {
-                "stage_count_matches": {"type": "boolean"},
-                "pattern_type_matches": {"type": "boolean"},
-                "stage_identification_correct": {"type": "boolean"},
-                "concerns": {
-                    "type": "string",
-                    "description": "Any disagreements with the rules engine output, or 'none'"
-                }
-            },
-            "description": "Cross-validation against the rules engine detection"
-        },
-
-        # --- Section B: Detection-critical fields (NEW) ---
-        "stage_composition": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "stage_n": {
-                        "type": "integer",
-                        "description": "Stage number (1-based)"
-                    },
-                    "components": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "role": {
-                                    "type": "string",
-                                    "enum": ["primary_shape", "icon", "number",
-                                             "title_text", "body_text",
-                                             "connector_arrow", "decorative_accent"]
-                                },
-                                "shape_description": {
-                                    "type": "string",
-                                    "description": "Visual description of this component"
-                                },
-                                "relative_position": {
-                                    "type": "string",
-                                    "enum": ["inside", "above", "below", "left",
-                                             "right", "overlapping"]
-                                }
-                            },
-                            "required": ["role", "shape_description", "relative_position"]
-                        }
-                    }
-                },
-                "required": ["stage_n", "components"]
-            },
-            "description": "What visual components make up each stage (helps identify composite stages)"
-        },
         "visual_hierarchy": {
             "type": "string",
-            "enum": ["equal", "tapering", "growing",
-                     "emphasized_first", "emphasized_last"],
-            "description": "Are stages equal size or is there intentional size variation?"
+            "description": "Stage size variation: equal, tapering, growing, emphasized_first, or emphasized_last"
         },
-        "symmetry": {
-            "type": "object",
-            "properties": {
-                "type": {
-                    "type": "string",
-                    "enum": ["bilateral", "rotational", "none"]
-                },
-                "axis": {
-                    "type": "string",
-                    "enum": ["vertical", "horizontal", "diagonal", "center", "none"]
-                }
-            },
-            "description": "Symmetry of the layout"
-        },
-        "overlap_intent": {
-            "type": "string",
-            "enum": ["none", "slight_cascade", "layered", "nested"],
-            "description": "Are overlapping elements intentional design or accidental?"
-        },
-
-        # --- Section C: Generation-critical hints (NEW) ---
-        "envelope": {
-            "type": "object",
-            "properties": {
-                "left_pct": {"type": "number"},
-                "top_pct": {"type": "number"},
-                "width_pct": {"type": "number"},
-                "height_pct": {"type": "number"}
-            },
-            "description": "Bounding region where stages live, as percentage of slide (e.g., left_pct=5, top_pct=15, width_pct=55, height_pct=75 means stages occupy the left 55% starting 5% from left edge)"
-        },
-        "whitespace_zones": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "position": {"type": "string"},
-                    "purpose": {"type": "string"}
-                },
-                "required": ["position", "purpose"]
-            },
-            "description": "Intentionally empty areas (e.g., 'center is empty in radial layout', 'right margin for descriptions')"
-        },
-        "design_zones": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "zone": {"type": "string"},
-                    "content_type": {
-                        "type": "string",
-                        "enum": ["diagram", "legend", "title_area",
-                                 "footer", "description_list", "other"]
-                    },
-                    "bounds_pct": {
-                        "type": "object",
-                        "properties": {
-                            "x": {"type": "number"},
-                            "y": {"type": "number"},
-                            "w": {"type": "number"},
-                            "h": {"type": "number"}
-                        }
-                    }
-                },
-                "required": ["zone", "content_type"]
-            },
-            "description": "Distinct functional zones on the slide (e.g., 'left half is diagram, right half is description list')"
-        },
-        "spacing_intent": {
-            "type": "string",
-            "enum": ["tight", "balanced", "generous"],
-            "description": "How much breathing room between stages — tight (minimal gaps), balanced (moderate), generous (lots of whitespace)"
-        },
-        "alignment_rules": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "elements": {
-                        "type": "string",
-                        "description": "Which elements share this alignment (e.g., 'all stage icons', 'description text boxes')"
-                    },
-                    "axis": {
-                        "type": "string",
-                        "enum": ["x", "y"]
-                    },
-                    "type": {
-                        "type": "string",
-                        "enum": ["left_edge", "center", "right_edge",
-                                 "top_edge", "bottom_edge"]
-                    }
-                },
-                "required": ["elements", "axis", "type"]
-            },
-            "description": "Visible alignment patterns (e.g., 'all icons are horizontally centered within their stage')"
-        },
-        "sequential_content": {
-            "type": "object",
-            "properties": {
-                "type": {
-                    "type": "string",
-                    "enum": ["numbers", "letters", "roman", "none"]
-                },
-                "start_value": {"type": "string"},
-                "pattern": {
-                    "type": "string",
-                    "description": "Format pattern (e.g., '01, 02, 03', 'Step 1, Step 2', 'A, B, C')"
-                }
-            },
-            "description": "Sequential numbering/lettering visible on stages"
-        },
-        "color_progression": {
-            "type": "object",
-            "properties": {
-                "type": {
-                    "type": "string",
-                    "enum": ["fixed", "darkening", "lightening",
-                             "hue_rotation", "palette_cycle", "gradient_blend"]
-                },
-                "description": {
-                    "type": "string",
-                    "description": "Describe the color pattern (e.g., 'rainbow from red to purple', 'all stages same blue')"
-                }
-            },
-            "description": "How colors change across stages"
-        },
-        "decorative_behavior": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "description": {"type": "string"},
-                    "behavior": {
-                        "type": "string",
-                        "enum": ["preserve_once", "replicate_between_stages",
-                                 "scale_with_group"]
-                    }
-                },
-                "required": ["description", "behavior"]
-            },
-            "description": "How decorative elements should behave when scaling (e.g., background ring = preserve_once, dots between stages = replicate_between_stages)"
-        },
-        "reading_path_cues": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "cue_type": {
-                        "type": "string",
-                        "enum": ["arrow", "number", "color_gradient",
-                                 "connecting_line", "size_progression"]
-                    },
-                    "description": {"type": "string"}
-                },
-                "required": ["cue_type", "description"]
-            },
-            "description": "Visual cues that guide the reader through the stages"
-        },
-        "stage_visual_weight": {
-            "type": "object",
-            "properties": {
-                "distribution": {
-                    "type": "string",
-                    "enum": ["equal", "progressive", "emphasized"]
-                },
-                "emphasis_position": {
-                    "type": "string",
-                    "enum": ["first", "last", "center", "none"]
-                }
-            },
-            "description": "Visual weight/importance distribution across stages"
-        },
-
-        # --- Section D: Enhanced confidence validation (NEW) ---
-        "detection_quality_score": {
-            "type": "integer",
-            "description": "1-10: How well did the rules engine detect the infographic? 10=perfect, 1=completely wrong"
-        },
-        "missed_elements": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "description": {"type": "string"},
-                    "role": {
-                        "type": "string",
-                        "enum": ["stage", "companion", "connector", "decorative"]
-                    },
-                    "approximate_position": {"type": "string"},
-                    "stage_association": {
-                        "type": "integer",
-                        "description": "Stage number (1-based), 0 if none"
-                    }
-                },
-                "required": ["description", "role"]
-            },
-            "description": "Elements visible in the image that the rules engine appears to have missed or misclassified"
-        },
-        "misclassified_elements": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "description": {"type": "string"},
-                    "rules_classification": {
-                        "type": "string",
-                        "description": "What the rules engine classified it as"
-                    },
-                    "correct_classification": {
-                        "type": "string",
-                        "description": "What it should be classified as"
-                    }
-                },
-                "required": ["description", "rules_classification", "correct_classification"]
-            },
-            "description": "Elements the rules engine classified incorrectly"
-        },
-        "pattern_confidence": {
-            "type": "integer",
-            "description": "1-10: How confident are you about the pattern type? 10=certain, 1=unclear"
-        },
-
-        # --- Section E: Construction technique & text content (NEW) ---
         "construction_technique": {
             "type": "string",
-            "enum": ["flat_2d", "layered_3d", "gradient_3d", "shadow_3d",
-                     "isometric", "nested", "stacked", "unknown"],
-            "description": "How are the stage shapes constructed? flat_2d=single flat shape, layered_3d=multiple overlapping shapes creating 3D look, gradient_3d=3D via gradients only, shadow_3d=3D via shadow shapes behind main shape, isometric=isometric projection, nested=shapes inside other shapes, stacked=shapes stacked on top"
+            "description": "How stages are visually constructed: flat_2d, layered_3d, gradient_3d, shadow_3d, isometric, nested, stacked, or unknown"
         },
         "shapes_per_stage": {
             "type": "integer",
-            "description": "How many distinct shapes/polygons make up ONE visual stage? 1=simple, 2+=composite (e.g., 2 for a 3D shape with front and side face)"
+            "description": "Distinct shapes/polygons making up ONE stage (1=simple, 2+=composite)"
         },
-        "stage_text_content": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "stage_n": {
-                        "type": "integer",
-                        "description": "Stage number (1-based)"
-                    },
-                    "visible_text": {
-                        "type": "string",
-                        "description": "ALL text visible on/in this stage shape (numbers, labels, descriptions)"
-                    },
-                    "stage_indicator": {
-                        "type": "string",
-                        "description": "Any numbering or ordering indicator (e.g., '01', 'Step 1', 'A')"
-                    }
-                },
-                "required": ["stage_n", "visible_text"]
-            },
-            "description": "The actual text content visible on each stage — critical for ordering and semantic understanding"
+        "min_stages": {
+            "type": "integer",
+            "description": "Minimum stages this layout could spatially support"
         },
-        "stage_start_cue": {
-            "type": "string",
-            "description": "What visual cue marks where stage 1 begins? (e.g., 'Number 01 label at top-left', 'Arrow pointing to first shape', 'Largest shape at top')"
+        "max_stages": {
+            "type": "integer",
+            "description": "Maximum stages before layout becomes too crowded"
+        },
+        "pattern_confidence": {
+            "type": "integer",
+            "description": "1-10: confidence in the pattern type"
+        },
+        "detection_quality_score": {
+            "type": "integer",
+            "description": "1-10: overall detection quality"
         },
 
-        # --- Section F: Element-to-stage spatial mapping (NEW) ---
+        # --- Stage spatial mapping ---
         "stage_regions": {
             "type": "array",
             "items": {
                 "type": "object",
                 "properties": {
                     "stage_n": {"type": "integer"},
-                    "x_pct": {"type": "number", "description": "Left edge as % of slide width"},
-                    "y_pct": {"type": "number", "description": "Top edge as % of slide height"},
-                    "w_pct": {"type": "number", "description": "Width as % of slide width"},
-                    "h_pct": {"type": "number", "description": "Height as % of slide height"}
+                    "x_pct": {"type": "number"},
+                    "y_pct": {"type": "number"},
+                    "w_pct": {"type": "number"},
+                    "h_pct": {"type": "number"}
                 },
                 "required": ["stage_n", "x_pct", "y_pct", "w_pct", "h_pct"]
             },
-            "description": "Bounding box of each VISUAL stage as percentage of slide. Include ALL shapes forming the stage."
+            "description": "Bounding box of each stage as % of slide (x_pct=left edge, y_pct=top edge, w_pct=width, h_pct=height). The box should encompass all visual elements that form that stage."
         },
 
-        # --- Section G: Companion relationship map (NEW) ---
+        # --- Stage text content ---
+        "stage_text_content": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "stage_n": {"type": "integer"},
+                    "visible_text": {"type": "string"},
+                    "stage_indicator": {"type": "string"},
+                    "stage_role": {"type": "string"}
+                },
+                "required": ["stage_n", "visible_text"]
+            },
+            "description": "Text visible on or associated with each stage. stage_role = what this stage represents in the creator's message."
+        },
+
+        # --- Element map ---
         "companion_map": {
             "type": "array",
             "items": {
                 "type": "object",
                 "properties": {
                     "element_description": {"type": "string"},
-                    "role": {"type": "string", "description": "label, icon, connector_arrow, description_box, number_indicator, decorative_accent, separator, background_shape, or frame"},
-                    "anchor_stage_n": {"type": "integer", "description": "Stage number (1-based), 0 if global"},
-                    "spatial_relation": {"type": "string", "description": "inside, above, below, left, right, overlapping, between, or surrounding"}
+                    "role": {"type": "string"},
+                    "anchor_stage_n": {"type": "integer"},
+                    "spatial_relation": {"type": "string"},
+                    "criticality": {"type": "string"}
                 },
-                "required": ["element_description", "role", "anchor_stage_n", "spatial_relation"]
+                "required": ["element_description", "role", "anchor_stage_n"]
             },
-            "description": "Map every non-stage element to its anchor stage and spatial relationship."
+            "description": "Every visual element that is NOT a stage. Describe each element's purpose in your own words (role). anchor_stage_n: 1-based stage number it relates to, 0 if it relates to the slide as a whole. spatial_relation: where it sits relative to its anchor (inside/above/below/left/right/overlapping/between/surrounding). criticality: essential (removing breaks comprehension), important (enhances understanding), decorative (purely visual)."
         },
 
-        # --- Section H: Scale behavior (NEW) ---
-        "scale_rules": {
+        # --- Semantic ordering ---
+        "semantic_stage_order": {
             "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "element_type": {"type": "string", "description": "e.g. stage_shape, stage_label, stage_icon, connector, title, background, separator"},
-                    "behavior": {"type": "string", "description": "replicate_per_stage, replicate_between_stages, preserve_once, scale_with_group, or omit_if_crowded"},
-                    "example": {"type": "string"}
-                },
-                "required": ["element_type", "behavior", "example"]
-            },
-            "description": "How each element type behaves when stage count changes."
+            "items": {"type": "integer"},
+            "description": "Stage numbers (1-based) in correct LOGICAL order based on the creator's intended reading sequence"
+        },
+        "semantic_order_reasoning": {
+            "type": "string",
+            "description": "Why this is the correct logical order"
+        },
+        "semantic_order_confidence": {
+            "type": "integer",
+            "description": "1-10: confidence in semantic ordering"
+        },
+        "semantic_order_source": {
+            "type": "string",
+            "description": "What determined ordering: domain_knowledge, explicit_numbering, temporal_sequence, causal_chain, spatial_only, or indeterminate"
         },
 
-        # --- Section I: Anchor & growth direction (NEW) ---
+        # --- Validation signals ---
+        "semantic_min_stages": {
+            "type": "integer",
+            "description": "Minimum stages where the CONTENT still makes sense. Think meaning, not space."
+        },
+        "semantic_max_stages": {
+            "type": "integer",
+            "description": "Maximum stages before content becomes incoherent or diluted. Think meaning, not space."
+        },
+        "axis_validation": {
+            "type": "string",
+            "description": "Your independent assessment of the layout axis: horizontal, vertical, radial, grid, or freeform"
+        },
+        "grouping_quality": {
+            "type": "integer",
+            "description": "1-10: how clearly can a viewer distinguish the individual stages? 10=perfectly clear, 1=ambiguous"
+        },
+        "companion_consistency": {
+            "type": "integer",
+            "description": "1-10: do all stages have a consistent visual pattern? 10=every stage looks the same structurally, 1=stages are visually inconsistent"
+        },
+
+        # --- Generation hints ---
         "anchor_point": {
             "type": "string",
-            "description": "Position that stays fixed during scaling + explanation. Format: 'position: explanation' (e.g., 'top_center: top of layout stays fixed, new stages added below')"
+            "description": "What stays fixed during scaling (e.g. top_center, center, left_edge)"
         },
         "growth_direction": {
             "type": "string",
-            "description": "Where new stages are added: append_right, append_left, append_bottom, append_top, append_clockwise, append_counterclockwise, insert_between, extend_outward, or extend_inward"
-        },
-        "scale_down_strategy": {
-            "type": "string",
-            "description": "How to remove stages: remove_last, remove_first, remove_from_end, remove_from_middle, or shrink_evenly"
-        },
-
-        # --- Section J: Visual asset catalog (NEW) ---
-        "icon_catalog": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "stage_n": {"type": "integer", "description": "Stage (1-based), 0 if global"},
-                    "icon_description": {"type": "string", "description": "What the icon depicts"},
-                    "style_and_position": {"type": "string", "description": "Style (flat_solid/outlined/gradient/3d/line_art), position relative to stage (inside/above/below/left/right), approximate size (tiny/small/medium/large), colors"}
-                },
-                "required": ["stage_n", "icon_description", "style_and_position"]
-            },
-            "description": "Catalog of all icons visible — template for generating matching icons on new stages"
-        },
-        "picture_catalog": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "stage_n": {"type": "integer", "description": "Stage (1-based), 0 if global"},
-                    "picture_description": {"type": "string"},
-                    "type_and_position": {"type": "string", "description": "Content type (photo/illustration/logo/decorative), position, approximate size"}
-                },
-                "required": ["stage_n", "picture_description", "type_and_position"]
-            },
-            "description": "Catalog of all pictures/images — template for future image generation"
-        },
-        "style_variables": {
-            "type": "object",
-            "properties": {
-                "primary_colors": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Main colors used (hex or descriptive)"
-                },
-                "icon_style_consistent": {"type": "boolean"},
-                "shape_style": {"type": "string", "description": "Describe stage shape styling"},
-                "text_style": {"type": "string", "description": "Describe text formatting"},
-                "corner_radius": {"type": "string", "description": "none, slight, medium, or fully_rounded"}
-            },
-            "description": "Style variables defining the visual language"
+            "description": "Where new stages would be added: append_right, append_left, append_bottom, append_top, append_clockwise, append_counterclockwise, or extend_outward"
         }
     },
     "required": [
+        "creator_intent", "slide_message",
         "infographic_detected", "layout_description", "stage_count",
-        "pattern_type", "flow_direction", "main_elements",
-        "min_stages", "max_stages", "rules_validation",
-        "stage_composition", "visual_hierarchy", "detection_quality_score",
-        "pattern_confidence", "construction_technique", "shapes_per_stage",
-        "stage_text_content", "stage_start_cue",
-        "stage_regions", "companion_map", "scale_rules",
-        "anchor_point", "growth_direction", "scale_down_strategy",
-        "icon_catalog", "style_variables"
+        "pattern_type", "flow_direction", "shapes_per_stage",
+        "min_stages", "max_stages", "pattern_confidence",
+        "stage_regions", "stage_text_content",
+        "slide_topic", "has_real_content",
+        "semantic_stage_order", "semantic_order_confidence",
+        "semantic_min_stages", "semantic_max_stages",
+        "grouping_quality", "creator_intent"
     ]
 }
 
@@ -619,12 +304,330 @@ def _load_api_key() -> str:
     raise RuntimeError('GOOGLE_API_KEY not found in environment or .env file')
 
 
+_ANALYSIS_PROMPT = """Look at this PowerPoint slide image.
+
+STEP 1 — UNDERSTAND THE MESSAGE (do this first):
+What is the creator trying to communicate? What is the purpose of this slide?
+List the distinct ideas, steps, items, or concepts being presented.
+Each distinct idea the creator is communicating IS a stage — regardless of what
+visual form it takes (it could be a shape, an arrow, a text label, a section
+of a diagram, a row in a table, or any other visual element).
+
+STEP 2 — COUNT THE STAGES:
+Based on the distinct ideas you identified in Step 1, how many stages are there?
+Do NOT count based on which shapes look the most prominent or which elements
+are the largest. Count based on how many separate ideas/steps/items the
+creator is presenting. If a shape or text labels an idea, that idea is a stage.
+
+STEP 3 — MAP THE LAYOUT:
+For each stage, identify WHERE it is on the slide (stage_regions as % of slide).
+Determine the spatial pattern and flow direction.
+If a 3D shape is built from multiple overlapping polygons, that is ONE stage.
+
+STEP 4 — READ THE TEXT:
+For each stage, read the exact text visible on or near it (stage_text_content).
+Describe each stage's role in the creator's message (stage_role).
+
+STEP 5 — MAP NON-STAGE ELEMENTS:
+For every visual element that is NOT a stage, describe what it is and what
+purpose it serves in the creator's message (companion_map). Use your own words
+for the role — describe the element's purpose, not a category.
+Identify which stage it relates to (anchor_stage_n, 1-based, 0 if global).
+Rate criticality: essential (removing breaks comprehension), important
+(enhances understanding), or decorative (purely visual).
+
+STEP 6 — SEMANTIC ORDERING:
+Determine the correct reading order of the stages based on the creator's
+intended message flow. Use domain knowledge for natural sequences.
+If placeholder text, set semantic_order_confidence low.
+
+STEP 7 — VALIDATION:
+Rate grouping_quality (1-10): how clearly can a viewer distinguish individual stages?
+Rate companion_consistency (1-10): do stages have a consistent visual pattern?
+Estimate min/max stages the layout could spatially support.
+Estimate semantic min/max (how many stages make sense for this content).
+Assess the layout axis independently (axis_validation).
+Determine construction technique (flat_2d, layered_3d, etc.) and shapes per stage.
+
+Return structured JSON matching the schema."""
+
+
+def analyze_slide_independent(
+    image_bytes: bytes,
+    model: str = 'gemini-2.5-flash',
+    provider: str = 'auto',
+) -> Dict[str, Any]:
+    """Analyze slide image INDEPENDENTLY — no rules context.
+
+    This is the true fusion entry point. Vision sees ONLY the image and
+    forms its own conclusions about stages, pattern, roles, and structure.
+    No rules summary is provided — eliminating confirmation bias.
+
+    Uses the multi-provider fallback chain (Gemini → Claude → GPT-4o)
+    to ensure vision never fails due to a single provider's outage or
+    rate limit.
+
+    The output feeds into three pipeline integration points:
+    1. stage_regions → inject_vision_candidate() in candidates.py
+    2. stage_count + pattern_type → corroboration signal in scoring.py
+    3. companion_map → vision_companion_map in roles.py classify_roles()
+
+    Args:
+        image_bytes: PNG image of the slide.
+        model: Model to use (provider-specific, used when provider forced).
+        provider: 'auto' for fallback chain, or force 'gemini'/'claude'/'gpt4o'.
+
+    Returns:
+        Parsed JSON response from the vision model. Includes '_provider'
+        key indicating which provider succeeded.
+    """
+    from .vision_providers import analyze_with_fallback
+
+    result, provider_name = analyze_with_fallback(
+        image_bytes=image_bytes,
+        schema=VISION_SCHEMA,
+        prompt=_ANALYSIS_PROMPT,
+        preferred_provider=provider,
+    )
+
+    # Tag which provider responded (for audit trail)
+    result['_provider'] = provider_name
+    return result
+
+
+# ---------------------------------------------------------------------------
+#  Layer 3: Generation hints — separate optional call
+# ---------------------------------------------------------------------------
+
+VISION_SCHEMA_GENERATION = {
+    "type": "object",
+    "properties": {
+        "stage_dependencies": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "stage_n": {"type": "integer"},
+                    "is_atomic": {"type": "boolean"},
+                    "split_into": {"type": "string"},
+                    "merge_with": {"type": "string"}
+                },
+                "required": ["stage_n", "is_atomic"]
+            },
+            "description": "Per-stage: is this stage atomic (can't be split) or can it be split/merged?"
+        },
+        "optimal_add_positions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "after_stage_n": {"type": "integer"},
+                    "suggested_content": {"type": "string"},
+                    "reasoning": {"type": "string"}
+                },
+                "required": ["after_stage_n"]
+            },
+            "description": "Best places to insert new stages (by priority)"
+        },
+        "optimal_remove_positions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "stage_n": {"type": "integer"},
+                    "expendability": {"type": "integer"},
+                    "reasoning": {"type": "string"}
+                },
+                "required": ["stage_n", "expendability"]
+            },
+            "description": "Most expendable stages for removal (expendability 1-10, 10=most expendable)"
+        },
+        "companion_scale_behavior": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "element_description": {"type": "string"},
+                    "behavior": {"type": "string"},
+                    "priority": {"type": "integer"}
+                },
+                "required": ["element_description", "behavior"]
+            },
+            "description": "Per-companion: behavior=replicate_per_stage/preserve_once/omit_if_crowded. priority=1-10 (10=keep at all costs)"
+        },
+        "spatial_density": {
+            "type": "integer",
+            "description": "1-10: how tightly packed is the current layout? 10=very dense, 1=lots of empty space"
+        },
+        "whitespace_available": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "position": {"type": "string"},
+                    "x_pct": {"type": "number"},
+                    "y_pct": {"type": "number"},
+                    "w_pct": {"type": "number"},
+                    "h_pct": {"type": "number"}
+                },
+                "required": ["position"]
+            },
+            "description": "Usable empty regions on the slide"
+        },
+        "layout_restructure_threshold": {
+            "type": "integer",
+            "description": "Stage count at which the layout would need to restructure (e.g. switch from 1 row to 2 rows)"
+        },
+        "envelope": {
+            "type": "object",
+            "properties": {
+                "x_pct": {"type": "number"},
+                "y_pct": {"type": "number"},
+                "w_pct": {"type": "number"},
+                "h_pct": {"type": "number"}
+            },
+            "description": "Bounding region where stages live (% of slide). Excludes title/footer areas."
+        },
+        "spacing_intent": {
+            "type": "string",
+            "description": "tight, balanced, or generous — how the creator spaced elements"
+        },
+        "sequential_content": {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string"},
+                "start_value": {"type": "string"},
+                "pattern": {"type": "string"}
+            },
+            "description": "Numbering/lettering: type=numbers/letters/roman/none, start_value='01'/'A', pattern='01,02,03'"
+        },
+        "color_progression": {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string"},
+                "description": {"type": "string"}
+            },
+            "description": "Color pattern: type=fixed/darkening/lightening/hue_rotation/palette_cycle, description of the progression"
+        },
+        "decorative_behavior": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "element_description": {"type": "string"},
+                    "behavior": {"type": "string"}
+                },
+                "required": ["element_description", "behavior"]
+            },
+            "description": "Per decorative element: behavior=preserve_once/replicate_between_stages/scale_with_group/omit_if_crowded"
+        },
+        "alignment_rules": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "elements": {"type": "string"},
+                    "axis": {"type": "string"},
+                    "type": {"type": "string"}
+                },
+                "required": ["elements", "axis", "type"]
+            },
+            "description": "Alignment patterns: e.g. all icons center-aligned horizontally, all labels left-aligned"
+        }
+    },
+    "required": [
+        "stage_dependencies", "optimal_add_positions",
+        "optimal_remove_positions", "companion_scale_behavior",
+        "spatial_density", "envelope", "spacing_intent"
+    ]
+}
+
+
+_GENERATION_HINTS_PROMPT = """Analyze this PowerPoint slide image for SCALING INTELLIGENCE.
+
+A detection system has already identified {stage_count} stages in a {pattern_type} pattern.
+Detection summary: {detection_summary}
+
+Your job is to answer: HOW should this slide change when stages are added or removed?
+
+STAGE DEPENDENCIES:
+1. For each stage, is it atomic (can't be meaningfully split) or composite (could be split into sub-stages)?
+2. Which stages could be merged when reducing count?
+
+OPTIMAL SCALING POSITIONS:
+3. Where is the best place to INSERT a new stage? (after which existing stage?)
+4. Which stage is most EXPENDABLE if we need to remove one?
+
+COMPANION BEHAVIOR:
+5. For each non-stage element (icons, labels, connectors), should it: replicate_per_stage, preserve_once, or omit_if_crowded?
+
+LAYOUT INTELLIGENCE:
+6. How tightly packed is the current layout? (spatial_density 1-10)
+7. Where is usable whitespace?
+8. At what stage count would the layout need restructuring (e.g. 1 row → 2 rows)?
+9. What is the stage envelope (bounding region excluding title/footer)?
+
+DESIGN PATTERNS:
+10. Spacing intent: tight, balanced, or generous?
+11. Sequential content pattern (numbering/lettering)?
+12. Color progression across stages?
+13. Decorative element behavior on scaling?
+14. Alignment rules (what's snapped to what)?
+
+Return structured JSON matching the schema."""
+
+
+def analyze_slide_generation_hints(
+    image_bytes: bytes,
+    detection_summary: str,
+    stage_count: int = 0,
+    pattern_type: str = 'unknown',
+    provider: str = 'auto',
+) -> Dict[str, Any]:
+    """Second-pass vision call for generation intelligence.
+
+    Called during LEARNING, not detection. Provides scaling guidance
+    that the generation engine consumes. Uses the same multi-provider
+    fallback as the detection call.
+
+    Args:
+        image_bytes: PNG image of the slide.
+        detection_summary: Brief text summary of what detection found.
+        stage_count: Number of detected stages.
+        pattern_type: Detected pattern type.
+        provider: 'auto' for fallback chain, or force a provider.
+
+    Returns:
+        Parsed JSON response with generation hints.
+    """
+    from .vision_providers import analyze_with_fallback
+
+    prompt = _GENERATION_HINTS_PROMPT.format(
+        stage_count=stage_count,
+        pattern_type=pattern_type,
+        detection_summary=detection_summary,
+    )
+
+    result, provider_name = analyze_with_fallback(
+        image_bytes=image_bytes,
+        schema=VISION_SCHEMA_GENERATION,
+        prompt=prompt,
+        preferred_provider=provider,
+    )
+
+    result['_provider'] = provider_name
+    return result
+
+
 def analyze_slide_with_vision(
     image_bytes: bytes,
     rules_result: DetectionResult,
     model: str = 'gemini-2.5-flash',
 ) -> Dict[str, Any]:
-    """Send slide image + rules detection to Gemini for semantic validation.
+    """Send slide image + rules detection to Gemini for cross-validation.
+
+    DEPRECATED for fusion pipeline — use analyze_slide_independent() instead.
+    Retained for the --vision (post-hoc reconciliation) mode.
 
     Args:
         image_bytes: PNG image of the slide.
@@ -801,12 +804,19 @@ def vision_report(enriched: EnrichedDetectionResult) -> str:
         '',
         f'Layout: {v.get("layout_description", "N/A")}',
         f'Infographic detected: {v.get("infographic_detected", "N/A")}',
+        f'Vision provider: {v.get("_provider", "N/A")}',
         f'Stage count (vision): {v.get("stage_count", "N/A")}',
         f'Pattern (vision): {v.get("pattern_type", "N/A")}',
         f'Flow direction: {v.get("flow_direction", "N/A")}',
+        f'Axis validation: {v.get("axis_validation", "N/A")}',
         f'Stage order: {v.get("stage_order_description", "N/A")}',
-        f'Min stages: {v.get("min_stages", "N/A")}',
-        f'Max stages: {v.get("max_stages", "N/A")}',
+        f'Min stages (spatial): {v.get("min_stages", "N/A")}',
+        f'Max stages (spatial): {v.get("max_stages", "N/A")}',
+        f'Semantic min stages: {v.get("semantic_min_stages", "N/A")}',
+        f'Semantic max stages: {v.get("semantic_max_stages", "N/A")}',
+        f'Grouping quality: {v.get("grouping_quality", "N/A")}/10',
+        f'Companion consistency: {v.get("companion_consistency", "N/A")}/10',
+        f'Creator intent: {v.get("creator_intent", "N/A")}',
         '',
         f'Detection quality (vision): {v.get("detection_quality_score", "N/A")}/10',
         f'Pattern confidence (vision): {v.get("pattern_confidence", "N/A")}/10',
@@ -872,6 +882,27 @@ def vision_report(enriched: EnrichedDetectionResult) -> str:
             ind = st.get('stage_indicator', '')
             ind_str = f' [{ind}]' if ind else ''
             lines.append(f'  Stage {sn}: "{txt}"{ind_str}')
+        lines.append('')
+
+    # Slide context & semantic ordering (flattened fields)
+    topic = v.get('slide_topic', '')
+    if topic:
+        lines.append('Slide context:')
+        lines.append(f'  Topic: {topic}')
+        lines.append(f'  Domain: {v.get("slide_domain", "?")}')
+        lines.append(f'  Content type: {v.get("slide_content_type", "?")}')
+        lines.append(f'  Real content: {v.get("has_real_content", "?")}')
+        lines.append('')
+
+    sem_order = v.get('semantic_stage_order', [])
+    if sem_order:
+        lines.append('Semantic stage order:')
+        lines.append(f'  Order: {sem_order}')
+        lines.append(f'  Source: {v.get("semantic_order_source", "?")}')
+        lines.append(f'  Confidence: {v.get("semantic_order_confidence", 0)}/10')
+        reasoning = v.get('semantic_order_reasoning', '')
+        if reasoning:
+            lines.append(f'  Reasoning: {reasoning}')
         lines.append('')
 
     # Envelope & design zones
@@ -1060,3 +1091,195 @@ def vision_report(enriched: EnrichedDetectionResult) -> str:
 
     lines.append('=' * 60)
     return '\n'.join(lines)
+
+
+# ---------------------------------------------------------------------------
+#  Genome-enriched vision: schema, prompt, and entry point
+# ---------------------------------------------------------------------------
+
+GENOME_NESTING_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'creator_intent': {
+            'type': 'string',
+            'description': 'What is the creator trying to communicate?',
+        },
+        'slide_message': {
+            'type': 'string',
+            'description': 'The message flow in one sentence',
+        },
+        'confidence': {
+            'type': 'integer',
+            'description': '1-100 confidence in the analysis',
+        },
+        'patterns': {
+            'type': 'array',
+            'items': {
+                'type': 'object',
+                'properties': {
+                    'name': {
+                        'type': 'string',
+                        'description': 'Descriptive name for this pattern',
+                    },
+                    'type': {
+                        'type': 'string',
+                        'description': (
+                            'linear_horizontal, linear_vertical, '
+                            'radial, grid, freeform'
+                        ),
+                    },
+                    'stage_count': {'type': 'integer'},
+                    'nested_inside': {
+                        'type': 'string',
+                        'description': (
+                            'Pattern name and stage number this is '
+                            'nested inside, or "top-level"'
+                        ),
+                    },
+                    'reading_order': {
+                        'type': 'array',
+                        'items': {'type': 'integer'},
+                        'description': (
+                            'Stage numbers in creator intended reading order'
+                        ),
+                    },
+                    'stages': {
+                        'type': 'array',
+                        'items': {
+                            'type': 'object',
+                            'properties': {
+                                'stage_n': {'type': 'integer'},
+                                'element_indices': {
+                                    'type': 'array',
+                                    'items': {'type': 'integer'},
+                                    'description': (
+                                        'ONLY structural shape indices that '
+                                        'form this stage body — not text '
+                                        'labels, icons, or descriptions'
+                                    ),
+                                },
+                                'label': {'type': 'string'},
+                            },
+                            'required': [
+                                'stage_n', 'element_indices', 'label',
+                            ],
+                        },
+                    },
+                },
+                'required': [
+                    'name', 'type', 'stage_count', 'stages', 'nested_inside',
+                ],
+            },
+        },
+        'element_roles': {
+            'type': 'object',
+            'additionalProperties': {
+                'type': 'object',
+                'properties': {
+                    'role': {
+                        'type': 'string',
+                        'description': (
+                            'stage (structural shape), companion (text/icon '
+                            'anchored to a stage), connector (between stages), '
+                            'or fixed (global/unanchored)'
+                        ),
+                    },
+                    'pattern': {
+                        'type': 'string',
+                        'description': 'Which pattern this belongs to',
+                    },
+                    'stage_n': {
+                        'type': 'integer',
+                        'description': 'Stage number (for stage/companion)',
+                    },
+                    'purpose': {
+                        'type': 'string',
+                        'description': 'Brief description of element purpose',
+                    },
+                },
+                'required': ['role', 'purpose'],
+            },
+        },
+    },
+    'required': [
+        'creator_intent', 'slide_message', 'confidence',
+        'patterns', 'element_roles',
+    ],
+}
+
+
+def _build_genome_nesting_prompt(genome_text: str) -> str:
+    """Build the genome-enriched nesting analysis prompt."""
+    return f"""Look at this PowerPoint slide image. Here is the complete element genome:
+
+{genome_text}
+
+QUESTION 1 — PATTERN NESTING:
+How many distinct infographic patterns exist on this slide? How are they nested?
+A pattern is a set of visually similar elements arranged in a recognizable spatial layout.
+One pattern can be NESTED INSIDE a stage of another pattern.
+List each pattern with its type, stage count, and which elements form its stages.
+
+IMPORTANT: In the stages array, ONLY include the structural shape elements that define
+the stage's visual body — NOT the text labels, icons, descriptions, or decorative elements
+that accompany it. Those go in element_roles as companions.
+
+QUESTION 2 — ELEMENT MAPPING:
+For each numbered element, assign its role. Be precise about the distinction:
+
+  - "stage" — The STRUCTURAL SHAPE that forms the stage's visual body. This is the
+    primary colored shape (e.g., a chevron, funnel segment, circle, rectangle) that
+    would exist even without any text or icons. Each stage typically has 1-3 structural
+    shapes. Look at fill_type=solid with significant area.
+
+  - "companion" — An element ANCHORED TO a specific stage but not part of its structure.
+    This includes: text labels (fill_type=none with text), description text boxes, icons
+    (pic elements or tiny custGeom shapes), bullet points, number badges, callout boxes.
+    Set stage_n to the stage number this companion belongs to.
+
+  - "connector" — An element positioned BETWEEN two stages that visually links them:
+    arrows, lines, bridges. Often cxnSp elements.
+
+  - "fixed" — Global elements not anchored to any specific stage: slide title, subtitle,
+    background shapes, logos, decorative borders, buttons, category labels.
+
+HINTS for distinguishing stage vs companion:
+  - fill_type=none + text → almost always a companion (text label/callout)
+  - [tiny] elements → almost always companions (bullet dots, icons) or decorators
+  - pic elements → companions (icons/images anchored to a stage)
+  - Large solid-filled shapes with no text → likely stage structural shapes
+  - Repeated small shapes at consistent offsets from stages → companions
+
+QUESTION 3 — READING ORDER:
+For each pattern, list its stages in the creator's intended reading order.
+
+CRITICAL: Use ONLY the element indices from the genome. Do NOT invent new elements."""
+
+
+def analyze_slide_with_genome(
+    image_bytes: bytes,
+    genome_text: str,
+) -> Tuple[dict, str]:
+    """Analyze a slide using genome-enriched vision.
+
+    Sends the slide image alongside the full element genome inventory.
+    Vision returns element indices (not bounding-box percentages),
+    eliminating spatial overlap matching.
+
+    Args:
+        image_bytes: PNG bytes of the rendered slide.
+        genome_text: Element genome text from build_genome_text().
+
+    Returns:
+        (vision_result, provider_name)
+
+    Raises:
+        AllProvidersFailedError if all providers fail.
+    """
+    from .vision_providers import analyze_with_fallback
+
+    prompt = _build_genome_nesting_prompt(genome_text)
+    result, provider = analyze_with_fallback(
+        image_bytes, GENOME_NESTING_SCHEMA, prompt)
+    result['_provider'] = provider
+    return result, provider
