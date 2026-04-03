@@ -420,7 +420,7 @@ def detect_slide_genome(
     elements, genome_text, smartart_extra = build_genome_for_slide(
         sp_tree, slide_w, slide_h, slide)
 
-    if len(elements) < 2:
+    if len(elements) + len(smartart_extra) < 2:
         result = DetectionResult.empty(elements)
         return EnrichedDetectionResult.without_vision(result)
 
@@ -462,7 +462,7 @@ def detect_slide_genome(
     all_elements = list(elements) + list(smartart_extra)
     n_genome = len(all_elements)
     try:
-        detection = genome_vision_to_detection(
+        detection, anomalies = genome_vision_to_detection(
             vision_result, all_elements, slide_w, slide_h,
             n_genome_elements=n_genome)
     except Exception as exc:
@@ -470,11 +470,45 @@ def detect_slide_genome(
         return detect_slide_fused(
             sp_tree, slide_w, slide_h, pptx_path, slide_num)
 
-    # --- Step 5: Compute genome confidence ---
-    from .vision_reconcile import compute_genome_confidence
-
+    # --- Step 4b: Revalidation loop ---
+    # When anomalies are detected, send targeted questions back to vision
+    # instead of silently overriding. When no anomalies, trust vision.
     agreements = [f'Vision provider: {vision_provider}']
     disagreements = []
+
+    if anomalies:
+        from .revalidate import build_revalidation_prompt, apply_revalidation
+        agreements.append(
+            f'{len(anomalies)} anomalies detected, requesting revalidation')
+
+        reval_prompt = build_revalidation_prompt(
+            anomalies, vision_result, genome_text)
+        if reval_prompt:
+            try:
+                from .vision import revalidate_with_vision
+                corrections = revalidate_with_vision(
+                    image_bytes, reval_prompt)
+                if corrections:
+                    detection.stages, detection.companions, \
+                        detection.connectors, detection.fixed = \
+                        apply_revalidation(
+                            detection.stages, detection.companions,
+                            detection.connectors, detection.fixed,
+                            anomalies, corrections, all_elements)
+                    agreements.append(
+                        f'Applied {len([c for c in corrections if c.get("action") == "correct"])} '
+                        f'corrections from revalidation')
+                else:
+                    agreements.append(
+                        'Revalidation returned no corrections')
+            except Exception as exc:
+                disagreements.append(
+                    f'Revalidation failed: {exc}')
+    else:
+        agreements.append('No anomalies detected, trusting vision output')
+
+    # --- Step 5: Compute genome confidence ---
+    from .vision_reconcile import compute_genome_confidence
 
     adjusted_confidence = compute_genome_confidence(
         detection, vision_result, all_elements,

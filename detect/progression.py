@@ -120,10 +120,14 @@ def compute_stage_progression(
     # Semantic ordering from vision (domain knowledge) is the strongest
     # signal when confident — "Qualify Leads" before "Present" regardless
     # of spatial arrangement.
-    if semantic_order is not None and semantic_conf >= 0.6:
+    # Accept semantic ordering when it's better than chance (> 0.5).
+    # Accept text ordering only when it's clearly confident (> 0.5 and
+    # stronger than the vote winner). These are natural thresholds:
+    # 0.5 = better than random.
+    if semantic_order is not None and semantic_conf > 0.5:
         best_order = semantic_order
         progression_confidence = max(progression_confidence, semantic_conf)
-    elif text_order is not None and text_conf >= 0.8:
+    elif text_order is not None and text_conf > 0.5:
         best_order = text_order
         progression_confidence = max(progression_confidence, text_conf)
 
@@ -217,9 +221,7 @@ def _semantic_ordering_signal(
     if has_real is False:
         if intent in sequential_intents:
             # Creator designed this as a sequential layout — the structure
-            # itself implies ordering even with placeholder text. The
-            # intent (cycle, process, hierarchy) carries ordering meaning
-            # independent of whether text is "Lorem ipsum" or real content.
+            # itself implies ordering even with placeholder text.
             norm_conf *= 0.7
         else:
             norm_conf *= 0.3  # heavy discount for placeholder text

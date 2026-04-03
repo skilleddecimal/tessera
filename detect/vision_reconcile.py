@@ -249,30 +249,14 @@ def _compute_final_confidence(
         corr_score += 0.5
     corr_checks += 1
 
-    # Content type corroboration: vision's semantic content classification
-    # implies pattern expectations. Agreement strengthens confidence.
-    # This is corroborating evidence, not a hard constraint (Rule 4).
+    # Content type corroboration: vision reports slide_content_type as
+    # free-form text. We use it as a soft signal — if vision provided
+    # one, it counts as a corroboration check regardless of value.
+    # No type-name-to-pattern affinity map (Rule 11: no type knowledge).
     content_type = vision.get('slide_content_type', '')
     if content_type and content_type != 'generic_placeholder':
-        _content_pattern_affinity = {
-            'process_flow': {'linear', 'linear_horizontal', 'linear_vertical'},
-            'cycle': {'radial'},
-            'hierarchy': {'linear', 'linear_vertical'},
-            'timeline': {'linear', 'linear_horizontal'},
-            'comparison': {'grid', 'linear_horizontal'},
-            'relationship': {'radial', 'grid', 'freeform'},
-            'data_display': {'grid'},
-        }
-        expected = _content_pattern_affinity.get(content_type, set())
-        if expected and final_pattern in expected:
-            agreements.append(
-                f'Content type ({content_type}) confirms {final_pattern} pattern')
-            corr_score += 1.0
-        elif expected:
-            # Mismatch — not a hard penalty, just no corroboration
-            corr_score += 0.2
-        else:
-            corr_score += 0.3  # unknown content type → neutral
+        # Content type present — mild positive signal (vision engaged)
+        corr_score += 0.5
         corr_checks += 1
 
     # Stage text count cross-validation: if vision reports text content

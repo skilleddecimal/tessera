@@ -1283,3 +1283,75 @@ def analyze_slide_with_genome(
         image_bytes, GENOME_NESTING_SCHEMA, prompt)
     result['_provider'] = provider
     return result, provider
+
+
+# ---------------------------------------------------------------------------
+#  Revalidation — targeted Pass 2 for flagged anomalies
+# ---------------------------------------------------------------------------
+
+_REVALIDATION_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'corrections': {
+            'type': 'array',
+            'items': {
+                'type': 'object',
+                'properties': {
+                    'anomaly_index': {
+                        'type': 'integer',
+                        'description': '1-based index of the anomaly being addressed',
+                    },
+                    'action': {
+                        'type': 'string',
+                        'description': '"confirm" (original is correct) or "correct" (change needed)',
+                    },
+                    'justification': {
+                        'type': 'string',
+                        'description': 'Brief explanation',
+                    },
+                    'corrected_role': {
+                        'type': 'object',
+                        'description': 'Only if action=correct. Updated role info.',
+                        'properties': {
+                            'role': {'type': 'string'},
+                            'element_index': {'type': 'integer'},
+                            'stage_n': {'type': 'integer'},
+                        },
+                    },
+                },
+                'required': ['anomaly_index', 'action', 'justification'],
+            },
+        },
+    },
+    'required': ['corrections'],
+}
+
+
+def revalidate_with_vision(
+    image_bytes: bytes,
+    revalidation_prompt: str,
+) -> List[Dict[str, Any]]:
+    """Send targeted revalidation questions to vision.
+
+    Uses the same provider chain as the initial analysis but with a
+    focused prompt that only asks about flagged anomalies.
+
+    Args:
+        image_bytes: PNG bytes of the rendered slide (same as Pass 1).
+        revalidation_prompt: Targeted prompt from build_revalidation_prompt().
+
+    Returns:
+        List of correction dicts from vision's response.
+        Empty list if revalidation fails or returns no corrections.
+    """
+    from .vision_providers import analyze_with_fallback
+
+    try:
+        result, provider = analyze_with_fallback(
+            image_bytes, _REVALIDATION_SCHEMA, revalidation_prompt)
+        corrections = result.get('corrections', [])
+        print(f'Revalidation via {provider}: {len(corrections)} responses')
+        return corrections
+    except Exception as exc:
+        print(f'Revalidation failed: {exc}')
+        return []
