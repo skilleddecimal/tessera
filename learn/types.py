@@ -124,5 +124,10 @@ class TemplateSpec:
     detection_confidence: float = 0.0
     vision_purposes: Dict[int, str] = field(default_factory=dict)
 
-    # --- Nested patterns (opaque for now) ---
+    # --- Nested patterns ---
     nested_patterns: List[Dict[str, Any]] = field(default_factory=list)
+
+    # Nested templates: parent_stage_index → TemplateSpec for the nested
+    # infographic contained within that stage. Populated by recursive
+    # learn_template calls.
+    nested_templates: Dict[int, 'TemplateSpec'] = field(default_factory=dict)

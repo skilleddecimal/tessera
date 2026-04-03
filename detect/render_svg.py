@@ -233,12 +233,23 @@ def _custgeom_to_svg_path(xml_el: Any, bbox: BBox, scale: float,
     return ' '.join(svg_parts) if svg_parts else None
 
 
-def _preset_to_svg(preset: str, bbox: BBox, scale: float) -> str:
+def _preset_to_svg(preset: str, bbox: BBox, scale: float,
+                   adj_params: dict = None) -> str:
     """Convert a preset geometry name to SVG element string.
 
     Returns raw SVG element (rect, ellipse, polygon, or path).
     Uses bounding box for positioning. Returns '' if unknown preset.
+    adj_params: Optional OOXML adjustment parameters for arc angles etc.
+        Accepts either dict {name: value} or list [{name, fmla, value}, ...].
     """
+    # Normalize adj_params: flatten.py stores as list of dicts,
+    # genome.py stores as dict keyed by name. Convert to dict.
+    if isinstance(adj_params, list):
+        adj_params = {
+            p['name']: p.get('value', 0) for p in adj_params
+            if isinstance(p, dict) and 'name' in p and p.get('value') is not None
+        }
+
     x = bbox.x * scale
     y = bbox.y * scale
     w = bbox.cx * scale
@@ -347,6 +358,107 @@ def _preset_to_svg(preset: str, bbox: BBox, scale: float) -> str:
                f'{x + w - skew:.1f},{y + h:.1f} {x:.1f},{y + h:.1f}')
         return f'<polygon points="{pts}" {{style}}/>'
 
+    if preset in ('circularArrow', 'blockArc'):
+        # Thick arc shape — draw as annular sector
+        cx_c = x + w / 2
+        cy_c = y + h / 2
+        rx_o, ry_o = w / 2, h / 2
+        # Inner radius from adj params or default 70% of outer.
+        # For circularArrow, adj2 controls arrowhead angle (not inner radius),
+        # so use adj1 for inner radius when available, else default to 0.7.
+        inner_frac = 0.7
+        if adj_params and 'adj1' in adj_params and preset == 'blockArc':
+            inner_frac = min(adj_params['adj1'] / 100000.0, 0.95)
+            inner_frac = max(inner_frac, 0.3)
+        elif adj_params and 'adj5' in adj_params:
+            # Some blockArc variants use adj5 for inner radius
+            inner_frac = min(adj_params['adj5'] / 100000.0, 0.95)
+            inner_frac = max(inner_frac, 0.3)
+        rx_i, ry_i = rx_o * inner_frac, ry_o * inner_frac
+        # Arc angles from adj params.
+        # OOXML: 60000ths of a degree, 0=east, positive=clockwise.
+        # For circularArrow: adj3=START angle, adj4=END angle (NOT sweep).
+        # For blockArc: adj3=start, adj4=end as well.
+        if adj_params and 'adj3' in adj_params and 'adj4' in adj_params:
+            start_deg = adj_params['adj3'] / 60000.0
+            end_deg = adj_params['adj4'] / 60000.0
+            # Compute shortest arc between start and end
+            sweep_deg = (end_deg - start_deg) % 360
+            if sweep_deg > 180:
+                sweep_deg = sweep_deg - 360
+            start_rad = math.radians(start_deg)
+            end_rad = math.radians(start_deg + sweep_deg)
+        else:
+            # Default arc: top half
+            start_rad = -math.pi / 2
+            end_rad = math.pi / 2
+        sweep = end_rad - start_rad
+        large_arc = 1 if abs(sweep) > math.pi else 0
+        sweep_dir = 1 if sweep > 0 else 0
+        # Outer arc
+        ox1 = cx_c + rx_o * math.cos(start_rad)
+        oy1 = cy_c + ry_o * math.sin(start_rad)
+        ox2 = cx_c + rx_o * math.cos(end_rad)
+        oy2 = cy_c + ry_o * math.sin(end_rad)
+        # Inner arc (reverse direction)
+        ix1 = cx_c + rx_i * math.cos(end_rad)
+        iy1 = cy_c + ry_i * math.sin(end_rad)
+        ix2 = cx_c + rx_i * math.cos(start_rad)
+        iy2 = cy_c + ry_i * math.sin(start_rad)
+        d = (f'M{ox1:.1f},{oy1:.1f} '
+             f'A{rx_o:.1f},{ry_o:.1f} 0 {large_arc},{sweep_dir} {ox2:.1f},{oy2:.1f} '
+             f'L{ix1:.1f},{iy1:.1f} '
+             f'A{rx_i:.1f},{ry_i:.1f} 0 {large_arc},{1 - sweep_dir} {ix2:.1f},{iy2:.1f} Z')
+        svg = f'<path d="{d}" {{style}}/>'
+        if preset == 'circularArrow':
+            # Add arrowhead at the end of the outer arc
+            arr_size = min(w, h) * 0.06
+            # Arrowhead direction: perpendicular to arc tangent at endpoint
+            tangent_angle = end_rad + math.pi / 2 * (1 if sweep > 0 else -1)
+            ax = ox2 + arr_size * math.cos(tangent_angle)
+            ay = oy2 + arr_size * math.sin(tangent_angle)
+            p1x = ox2 + arr_size * math.cos(end_rad + math.pi * 0.3)
+            p1y = oy2 + arr_size * math.sin(end_rad + math.pi * 0.3)
+            p2x = ox2 + arr_size * math.cos(end_rad - math.pi * 0.3)
+            p2y = oy2 + arr_size * math.sin(end_rad - math.pi * 0.3)
+            arrow = (f'<polygon points="{p1x:.1f},{p1y:.1f} '
+                     f'{ax:.1f},{ay:.1f} '
+                     f'{p2x:.1f},{p2y:.1f}" {{style}}/>')
+            svg = f'<g>{svg}{arrow}</g>'
+        return svg
+
+    if preset in ('pie', 'chord'):
+        # Pie/chord — filled sector of an ellipse
+        cx_c = x + w / 2
+        cy_c = y + h / 2
+        rx_r, ry_r = w / 2, h / 2
+        start_rad = -math.pi / 3
+        end_rad = math.pi / 3
+        sx = cx_c + rx_r * math.cos(start_rad)
+        sy = cy_c + ry_r * math.sin(start_rad)
+        ex = cx_c + rx_r * math.cos(end_rad)
+        ey = cy_c + ry_r * math.sin(end_rad)
+        if preset == 'pie':
+            d = (f'M{cx_c:.1f},{cy_c:.1f} L{sx:.1f},{sy:.1f} '
+                 f'A{rx_r:.1f},{ry_r:.1f} 0 0,1 {ex:.1f},{ey:.1f} Z')
+        else:  # chord
+            d = (f'M{sx:.1f},{sy:.1f} '
+                 f'A{rx_r:.1f},{ry_r:.1f} 0 0,1 {ex:.1f},{ey:.1f} Z')
+        return f'<path d="{d}" {{style}}/>'
+
+    if preset == 'arc':
+        # Simple arc stroke (no fill)
+        cx_c = x + w / 2
+        cy_c = y + h / 2
+        rx_r, ry_r = w / 2, h / 2
+        sx = cx_c + rx_r * math.cos(-math.pi / 2)
+        sy = cy_c + ry_r * math.sin(-math.pi / 2)
+        ex = cx_c + rx_r * math.cos(math.pi / 2)
+        ey = cy_c + ry_r * math.sin(math.pi / 2)
+        d = (f'M{sx:.1f},{sy:.1f} '
+             f'A{rx_r:.1f},{ry_r:.1f} 0 1,1 {ex:.1f},{ey:.1f}')
+        return f'<path d="{d}" fill="none" {{style}}/>'
+
     if preset in ('straightConnector1', 'line'):
         return (f'<line x1="{x:.1f}" y1="{y:.1f}" '
                 f'x2="{x + w:.1f}" y2="{y + h:.1f}" {{style}}/>')
@@ -361,6 +473,192 @@ def _preset_to_svg(preset: str, bbox: BBox, scale: float) -> str:
         rx = min(w / 2, h / 2)
         return (f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" '
                 f'rx="{rx:.1f}" {{style}}/>')
+
+    if preset == 'plaque':
+        # Rounded rectangle with concave (inward) corners
+        r = min(w, h) * 0.17
+        d = (f'M{x + r:.1f},{y:.1f} '
+             f'L{x + w - r:.1f},{y:.1f} '
+             f'A{r:.1f},{r:.1f} 0 0,0 {x + w:.1f},{y + r:.1f} '
+             f'L{x + w:.1f},{y + h - r:.1f} '
+             f'A{r:.1f},{r:.1f} 0 0,0 {x + w - r:.1f},{y + h:.1f} '
+             f'L{x + r:.1f},{y + h:.1f} '
+             f'A{r:.1f},{r:.1f} 0 0,0 {x:.1f},{y + h - r:.1f} '
+             f'L{x:.1f},{y + r:.1f} '
+             f'A{r:.1f},{r:.1f} 0 0,0 {x + r:.1f},{y:.1f} Z')
+        return f'<path d="{d}" {{style}}/>'
+
+    if preset == 'curvedDownArrow':
+        # OOXML curvedDownArrow: wide convex arch at top, narrowing to
+        # a shaft, with arrowhead at the bottom.
+        # adj1: head height, adj2: head width, adj3: shaft width
+        # All are ratios of ss = min(w/2, h/2)
+        a1_raw = 25000
+        a2_raw = 50000
+        a3_raw = 25000
+        if adj_params:
+            a1_raw = adj_params.get('adj1', 25000)
+            a2_raw = adj_params.get('adj2', 50000)
+            a3_raw = adj_params.get('adj3', 25000)
+        ss = min(w / 2, h / 2)
+        th = ss * a1_raw / 100000   # arrow head height
+        aw = ss * a2_raw / 100000   # arrow head width
+        ah = ss * a3_raw / 100000   # shaft half-width
+        cx_c = x + w / 2
+        # Curve radius (from OOXML guide: hR = hd2 - (aw+th)/4)
+        hR = h / 2 - (aw + th) / 4
+        hR = max(hR, h * 0.2)
+        # The arch top: convex curve spanning full width
+        # Arc from (x, y+h/2) to (x+w, y+h/2), curving UPWARD
+        arch_y = y + h / 2
+        # Shaft dimensions
+        shaft_w = ah * 2
+        shaft_left = cx_c - shaft_w / 2
+        shaft_right = cx_c + shaft_w / 2
+        # Arrowhead
+        head_w = max(shaft_w * 1.5, aw)
+        head_top = y + h - th
+        head_tip = y + h
+        d = (f'M{x:.1f},{arch_y:.1f} '
+             # Convex arch upward (counter-clockwise sweep = curves up)
+             f'A{w / 2:.1f},{hR:.1f} 0 0,0 {x + w:.1f},{arch_y:.1f} '
+             # Right side down to shaft
+             f'L{shaft_right:.1f},{arch_y:.1f} '
+             f'L{shaft_right:.1f},{head_top:.1f} '
+             # Arrowhead
+             f'L{cx_c + head_w / 2:.1f},{head_top:.1f} '
+             f'L{cx_c:.1f},{head_tip:.1f} '
+             f'L{cx_c - head_w / 2:.1f},{head_top:.1f} '
+             # Left side back up
+             f'L{shaft_left:.1f},{head_top:.1f} '
+             f'L{shaft_left:.1f},{arch_y:.1f} Z')
+        return f'<path d="{d}" {{style}}/>'
+
+    if preset == 'curvedUpArrow':
+        # Mirror of curvedDownArrow — arch at bottom, arrowhead at top
+        a1_raw = 25000
+        a2_raw = 50000
+        a3_raw = 25000
+        if adj_params:
+            a1_raw = adj_params.get('adj1', 25000)
+            a2_raw = adj_params.get('adj2', 50000)
+            a3_raw = adj_params.get('adj3', 25000)
+        ss = min(w / 2, h / 2)
+        th = ss * a1_raw / 100000
+        aw = ss * a2_raw / 100000
+        ah = ss * a3_raw / 100000
+        cx_c = x + w / 2
+        hR = max(h / 2 - (aw + th) / 4, h * 0.2)
+        arch_y = y + h / 2
+        shaft_w = ah * 2
+        shaft_left = cx_c - shaft_w / 2
+        shaft_right = cx_c + shaft_w / 2
+        head_w = max(shaft_w * 1.5, aw)
+        head_bottom = y + th
+        d = (f'M{x:.1f},{arch_y:.1f} '
+             f'A{w / 2:.1f},{hR:.1f} 0 0,1 {x + w:.1f},{arch_y:.1f} '
+             f'L{shaft_right:.1f},{arch_y:.1f} '
+             f'L{shaft_right:.1f},{head_bottom:.1f} '
+             f'L{cx_c + head_w / 2:.1f},{head_bottom:.1f} '
+             f'L{cx_c:.1f},{y:.1f} '
+             f'L{cx_c - head_w / 2:.1f},{head_bottom:.1f} '
+             f'L{shaft_left:.1f},{head_bottom:.1f} '
+             f'L{shaft_left:.1f},{arch_y:.1f} Z')
+        return f'<path d="{d}" {{style}}/>'
+
+    if preset == 'curvedRightArrow':
+        # Arch on left, arrowhead pointing right
+        a1_raw = 25000
+        a2_raw = 50000
+        a3_raw = 25000
+        if adj_params:
+            a1_raw = adj_params.get('adj1', 25000)
+            a2_raw = adj_params.get('adj2', 50000)
+            a3_raw = adj_params.get('adj3', 25000)
+        ss = min(w / 2, h / 2)
+        th = ss * a1_raw / 100000
+        aw = ss * a2_raw / 100000
+        ah = ss * a3_raw / 100000
+        cy_c = y + h / 2
+        wR = max(w / 2 - (aw + th) / 4, w * 0.2)
+        arch_x = x + w / 2
+        shaft_h = ah * 2
+        shaft_top = cy_c - shaft_h / 2
+        shaft_bot = cy_c + shaft_h / 2
+        head_h = max(shaft_h * 1.5, aw)
+        head_left = x + w - th
+        d = (f'M{arch_x:.1f},{y:.1f} '
+             f'A{wR:.1f},{h / 2:.1f} 0 0,0 {arch_x:.1f},{y + h:.1f} '
+             f'L{arch_x:.1f},{shaft_bot:.1f} '
+             f'L{head_left:.1f},{shaft_bot:.1f} '
+             f'L{head_left:.1f},{cy_c + head_h / 2:.1f} '
+             f'L{x + w:.1f},{cy_c:.1f} '
+             f'L{head_left:.1f},{cy_c - head_h / 2:.1f} '
+             f'L{head_left:.1f},{shaft_top:.1f} '
+             f'L{arch_x:.1f},{shaft_top:.1f} Z')
+        return f'<path d="{d}" {{style}}/>'
+
+    if preset == 'curvedLeftArrow':
+        # Arch on right, arrowhead pointing left
+        a1_raw = 25000
+        a2_raw = 50000
+        a3_raw = 25000
+        if adj_params:
+            a1_raw = adj_params.get('adj1', 25000)
+            a2_raw = adj_params.get('adj2', 50000)
+            a3_raw = adj_params.get('adj3', 25000)
+        ss = min(w / 2, h / 2)
+        th = ss * a1_raw / 100000
+        aw = ss * a2_raw / 100000
+        ah = ss * a3_raw / 100000
+        cy_c = y + h / 2
+        wR = max(w / 2 - (aw + th) / 4, w * 0.2)
+        arch_x = x + w / 2
+        shaft_h = ah * 2
+        shaft_top = cy_c - shaft_h / 2
+        shaft_bot = cy_c + shaft_h / 2
+        head_h = max(shaft_h * 1.5, aw)
+        head_right = x + th
+        d = (f'M{arch_x:.1f},{y:.1f} '
+             f'A{wR:.1f},{h / 2:.1f} 0 0,1 {arch_x:.1f},{y + h:.1f} '
+             f'L{arch_x:.1f},{shaft_bot:.1f} '
+             f'L{head_right:.1f},{shaft_bot:.1f} '
+             f'L{head_right:.1f},{cy_c + head_h / 2:.1f} '
+             f'L{x:.1f},{cy_c:.1f} '
+             f'L{head_right:.1f},{cy_c - head_h / 2:.1f} '
+             f'L{head_right:.1f},{shaft_top:.1f} '
+             f'L{arch_x:.1f},{shaft_top:.1f} Z')
+        return f'<path d="{d}" {{style}}/>'
+
+    if preset == 'downArrow':
+        shaft_w = w * 0.4
+        shaft_left = x + (w - shaft_w) / 2
+        shaft_right = shaft_left + shaft_w
+        head_y = y + h * 0.6
+        pts = (f'{shaft_left:.1f},{y:.1f} {shaft_right:.1f},{y:.1f} '
+               f'{shaft_right:.1f},{head_y:.1f} {x + w:.1f},{head_y:.1f} '
+               f'{x + w / 2:.1f},{y + h:.1f} {x:.1f},{head_y:.1f} '
+               f'{shaft_left:.1f},{head_y:.1f}')
+        return f'<polygon points="{pts}" {{style}}/>'
+
+    if preset == 'upArrow':
+        shaft_w = w * 0.4
+        shaft_left = x + (w - shaft_w) / 2
+        shaft_right = shaft_left + shaft_w
+        head_y = y + h * 0.4
+        pts = (f'{x + w / 2:.1f},{y:.1f} {x + w:.1f},{head_y:.1f} '
+               f'{shaft_right:.1f},{head_y:.1f} {shaft_right:.1f},{y + h:.1f} '
+               f'{shaft_left:.1f},{y + h:.1f} {shaft_left:.1f},{head_y:.1f} '
+               f'{x:.1f},{head_y:.1f}')
+        return f'<polygon points="{pts}" {{style}}/>'
+
+    if preset == 'homePlate':
+        # Pentagon arrow (like chevron but flat on left)
+        notch = w * 0.2
+        pts = (f'{x:.1f},{y:.1f} {x + w - notch:.1f},{y:.1f} '
+               f'{x + w:.1f},{y + h / 2:.1f} {x + w - notch:.1f},{y + h:.1f} '
+               f'{x:.1f},{y + h:.1f}')
+        return f'<polygon points="{pts}" {{style}}/>'
 
     # Unknown preset — fall back to rect with dashed outline
     return f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" {{style}}/>'
@@ -626,9 +924,15 @@ def _render_text_block(el: ElementRecord, scale: float) -> List[str]:
         f'text-anchor="{alignment}" '
         f'dominant-baseline="auto">']
 
+    need_newline = False
     for run in runs:
         text = run.get('text', '')
         if not text:
+            continue
+
+        # Handle paragraph break markers
+        if text == '\n':
+            need_newline = True
             continue
 
         font = run.get('font_family', 'Segoe UI')
@@ -653,8 +957,15 @@ def _render_text_block(el: ElementRecord, scale: float) -> List[str]:
             style_parts.append('text-decoration:underline')
 
         style = ';'.join(style_parts)
-        text_parts.append(
-            f'<tspan style="{style}">{xml_escape(text)}</tspan>')
+        # For new paragraph, add dy offset and reset x position
+        if need_newline:
+            text_parts.append(
+                f'<tspan x="{tx:.1f}" dy="{line_h:.1f}" '
+                f'style="{style}">{xml_escape(text)}</tspan>')
+            need_newline = False
+        else:
+            text_parts.append(
+                f'<tspan style="{style}">{xml_escape(text)}</tspan>')
 
     text_parts.append('</text>')
 
@@ -1129,8 +1440,9 @@ def render_rich_svg(result: DetectionResult, slide_w: int, slide_h: int,
     role_fill_opacity_mult = 0.5 if has_slide_image else 1.0
 
     # --- Layer 1: Original shapes with real fills, outlines, shadows ---
+    # Sort by element index (XML document order) for correct z-layering
     parts.append('<!-- Layer 1: Original shape fills (gradients, outlines, shadows) -->')
-    for el in result.all_elements:
+    for el in sorted(result.all_elements, key=lambda e: e.index):
         svg_shape = _get_shape_svg(el, scale)
         if svg_shape:
             fill_style = _build_shape_fill_style(
@@ -1343,8 +1655,14 @@ def _get_shape_svg(el: ElementRecord, scale: float) -> Optional[str]:
     has_transform = abs(rot) > 0.01 or flip_h or flip_v
 
     if has_transform:
-        cx = (el.bbox.x + el.bbox.cx / 2) * scale
-        cy = (el.bbox.y + el.bbox.cy / 2) * scale
+        # Use container_bbox for rotation center of SmartArt arc shapes
+        container = el.metadata.get('container_bbox') if el.metadata.get('smartart') else None
+        if container:
+            cx = (container[0] + container[2] / 2) * scale
+            cy = (container[1] + container[3] / 2) * scale
+        else:
+            cx = (el.bbox.x + el.bbox.cx / 2) * scale
+            cy = (el.bbox.y + el.bbox.cy / 2) * scale
         transforms = []
         if flip_h or flip_v:
             sx = -1 if flip_h else 1
@@ -1369,10 +1687,19 @@ def _get_shape_svg_inner(el: ElementRecord, scale: float) -> Optional[str]:
         if path_d:
             return f'<path d="{path_d}" {{style}}/>'
 
-    # Try preset geometry
+    # Try preset geometry — use container_bbox for arc-based SmartArt shapes
+    # whose detection bbox is a small representative point (5% of container)
     preset = el.metadata.get('preset_geom', '')
     if preset:
-        svg = _preset_to_svg(preset, el.bbox, scale)
+        render_bbox = el.bbox
+        container = el.metadata.get('container_bbox')
+        if container and el.metadata.get('smartart'):
+            # container_bbox is (x, y, w, h) in EMU — use for rendering
+            from detect.types import BBox
+            render_bbox = BBox(x=container[0], y=container[1],
+                               cx=container[2], cy=container[3])
+        svg = _preset_to_svg(preset, render_bbox, scale,
+                             adj_params=el.metadata.get('adjustment_params'))
         if svg:
             return svg
 

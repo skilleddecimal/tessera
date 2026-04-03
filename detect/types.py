@@ -130,6 +130,11 @@ class DetectionResult:
     # Nested patterns (populated by genome-enriched detection)
     nested_patterns: List[Dict[str, Any]] = field(default_factory=list)
 
+    # Nested detections: parent_stage_index → DetectionResult for the
+    # nested pattern contained within that stage. Populated by
+    # genome_convert when vision reports nested patterns.
+    nested_detections: Dict[int, 'DetectionResult'] = field(default_factory=dict)
+
     # Stage progression model (populated post-detection)
     progression: Dict[str, Any] = field(default_factory=dict)
     # {stage_order, flow_direction, progression_confidence, signal_details}

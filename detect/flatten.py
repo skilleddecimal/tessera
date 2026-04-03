@@ -165,8 +165,8 @@ def _compose_transform(parent: _Transform, child_bbox: BBox,
 
     new_bbox = BBox(x=new_x, y=new_y, cx=max(new_cx, 0), cy=max(new_cy, 0))
 
-    # Rotation composes additively
-    new_rot = child_rot + parent.rotation
+    # Rotation composes additively, normalized to [0, 360)
+    new_rot = (child_rot + parent.rotation) % 360.0
     # Flips compose via XOR
     new_flip_h = child_flip_h ^ parent.flip_h
     new_flip_v = child_flip_v ^ parent.flip_v
@@ -218,6 +218,11 @@ def _extract_metadata(el: Any, tag: str) -> Dict[str, Any]:
     # Text presence and content
     meta['has_text'] = _has_text(el)
     meta['text_content'] = _extract_text(el)
+
+    # Placeholder type (if applicable)
+    ph_type = el.get('_ph_type', '') if hasattr(el, 'get') else ''
+    if ph_type:
+        meta['placeholder_type'] = ph_type
 
     # Fill color (actual RGB value, not just type)
     meta['fill_color'] = _extract_fill_color(el)
@@ -327,22 +332,27 @@ def _has_text(el: Any) -> bool:
 
 
 def _extract_text(el: Any) -> str:
-    """Extract concatenated text content from an element.
+    """Extract text content preserving paragraph boundaries.
 
-    Reads all a:t runs, joining with spaces. Used for stage ordering
-    signals (numbers like "01", "Step 1") and theme context.
+    Groups a:t runs by their parent a:p paragraph, joining runs within
+    a paragraph with spaces and paragraphs with newlines. This preserves
+    bulleted list structure and multi-paragraph text.
     """
     P, A = NS['p'], NS['a']
-    parts = []
     for ns in (P, A):
         tx_body = el.find(f'{{{ns}}}txBody')
         if tx_body is not None:
-            for r in tx_body.iter(f'{{{A}}}t'):
-                if r.text and r.text.strip():
-                    parts.append(r.text.strip())
-            if parts:
-                break
-    return ' '.join(parts)
+            paragraphs = []
+            for p in tx_body.findall(f'{{{A}}}p'):
+                runs = []
+                for t in p.iter(f'{{{A}}}t'):
+                    if t.text and t.text.strip():
+                        runs.append(t.text.strip())
+                if runs:
+                    paragraphs.append(' '.join(runs))
+            if paragraphs:
+                return '\n'.join(paragraphs)
+    return ''
 
 
 def _extract_fill_color(el: Any) -> Optional[str]:
@@ -1115,6 +1125,75 @@ def _extract_image_fill(el: Any) -> Optional[Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+#  Placeholder support
+# ---------------------------------------------------------------------------
+
+def _is_text_placeholder(el: Any) -> bool:
+    """Check if element is a placeholder shape with actual text content."""
+    P = NS['p']
+    nv_sp_pr = el.find(f'{{{P}}}nvSpPr')
+    if nv_sp_pr is None:
+        return False
+    nv_pr = nv_sp_pr.find(f'{{{P}}}nvPr')
+    if nv_pr is None:
+        return False
+    ph = nv_pr.find(f'{{{P}}}ph')
+    if ph is None:
+        return False
+    # Only include if it has actual text
+    return _has_text(el)
+
+
+def _placeholder_fallback_xfrm(el: Any, slide_w: int, slide_h: int
+                                ) -> Optional[_Transform]:
+    """Create a fallback transform for placeholder shapes without xfrm.
+
+    Uses placeholder type to estimate position. These shapes inherit
+    their actual position from the slide layout, which we approximate.
+    """
+    P = NS['p']
+    nv_pr = el.find(f'{{{P}}}nvSpPr/{{{P}}}nvPr')
+    if nv_pr is None:
+        return None
+    ph = nv_pr.find(f'{{{P}}}ph')
+    if ph is None:
+        return None
+
+    ph_type = ph.get('type', '')
+    ph_idx = ph.get('idx', '')
+
+    # Store placeholder info for metadata
+    el.set('_ph_type', ph_type)
+    el.set('_ph_idx', ph_idx)
+
+    # Approximate positions based on common OOXML placeholder conventions
+    margin_x = int(slide_w * 0.04)
+    if ph_type in ('title', 'ctrTitle'):
+        # Title: top area, full width minus margins
+        return _Transform(
+            off_x=margin_x,
+            off_y=int(slide_h * 0.02),
+            ext_cx=slide_w - 2 * margin_x,
+            ext_cy=int(slide_h * 0.13),
+        )
+    elif ph_type in ('subTitle', 'body'):
+        return _Transform(
+            off_x=margin_x,
+            off_y=int(slide_h * 0.16),
+            ext_cx=slide_w - 2 * margin_x,
+            ext_cy=int(slide_h * 0.7),
+        )
+    else:
+        # Generic: use top strip as reasonable default
+        return _Transform(
+            off_x=margin_x,
+            off_y=int(slide_h * 0.02),
+            ext_cx=slide_w - 2 * margin_x,
+            ext_cy=int(slide_h * 0.1),
+        )
+
+
+# ---------------------------------------------------------------------------
 #  Main flattener
 # ---------------------------------------------------------------------------
 
@@ -1147,8 +1226,12 @@ def flatten_elements(sp_tree: Any, slide_w: int, slide_h: int
             if tag in _LEAF_TAGS:
                 xf = _read_transform(child, tag)
                 if xf is None:
-                    # Element without transform — skip (malformed)
-                    continue
+                    # Check if this is a text-bearing placeholder (title, subtitle)
+                    # that inherits position from slide layout
+                    if tag == 'sp' and _is_text_placeholder(child):
+                        xf = _placeholder_fallback_xfrm(child, slide_w, slide_h)
+                    if xf is None:
+                        continue
 
                 # Start with element's own position/size
                 bbox = BBox(x=xf.off_x, y=xf.off_y,

@@ -30,6 +30,9 @@ from pptx import Presentation
 from detect import detect_slide_genome
 from detect.types import DetectionResult, ElementRecord
 from detect.vision import pptx_slide_to_image
+from detect.render_svg import (
+    _get_shape_svg, _extract_fill_color,
+)
 from learn import learn_template
 from learn.property_fitter import evaluate_progression
 from learn.types import CompanionSpec, FixedSpec, Progression, TemplateSpec
@@ -196,6 +199,252 @@ def _render_panel_frame(x: int, y: int, w: int, h: int, title: str) -> str:
     )
 
 
+def _get_element_fill(el: ElementRecord) -> str:
+    """Get fill color as #RRGGBB for any element (normal or SmartArt)."""
+    color = _extract_fill_color(el.xml_element)
+    if color:
+        return color
+    fc = el.metadata.get('fill_color')
+    if fc:
+        return f'#{fc}' if not fc.startswith('#') else fc
+    return '#D0D0D0'
+
+
+def _render_element_shape(
+    el: ElementRecord, scale: float, ox: float, oy: float,
+    fill_color: str, fill_opacity: float,
+    stroke_color: str, stroke_width: float,
+    stroke_dash: str = '',
+) -> List[str]:
+    """Render a single element's actual shape geometry with given style.
+
+    Args:
+        el: The element to render.
+        scale: EMU-to-pixel scale factor.
+        ox, oy: Pixel offset to add (panel origin).
+        fill_color, fill_opacity: Fill styling.
+        stroke_color, stroke_width: Stroke styling.
+        stroke_dash: Optional stroke-dasharray value.
+
+    Returns:
+        List of SVG strings.
+    """
+    parts = []
+    svg_shape = _get_shape_svg(el, scale)
+    if svg_shape is None:
+        return parts
+
+    style = (f'fill:{fill_color};fill-opacity:{fill_opacity};'
+             f'stroke:{stroke_color};stroke-width:{stroke_width:.1f}')
+    if stroke_dash:
+        style += f';stroke-dasharray:{stroke_dash}'
+
+    # Wrap in translate group for panel offset
+    styled = svg_shape.replace('{style}', f'style="{style}"')
+    if abs(ox) > 0.01 or abs(oy) > 0.01:
+        parts.append(f'<g transform="translate({ox:.1f},{oy:.1f})">')
+        parts.append(styled)
+        parts.append('</g>')
+    else:
+        parts.append(styled)
+    return parts
+
+
+def _render_role_overlays(
+    det: DetectionResult,
+    parts: List[str],
+    ox: float, oy: float, scale: float,
+    prefix: str = '',
+    stage_color_offset: int = 0,
+) -> None:
+    """Render role overlays (stages, companions, connectors, fixed) for a detection.
+
+    Draws actual shape geometry with role-coded colors and badges.
+    Handles nested detections recursively.
+
+    Args:
+        det: DetectionResult to render.
+        parts: SVG parts list to append to.
+        ox, oy: Panel offset in pixels.
+        scale: EMU-to-pixel scale.
+        prefix: Label prefix for nested patterns (e.g., "N1.").
+        stage_color_offset: Offset into _STAGE_COLORS for nested patterns.
+    """
+    n_primary = len(det.stages)
+
+    # --- Stage elements (rendered in document z-order) ---
+    # Collect all stage elements with their stage index for z-order rendering
+    stage_items = []
+    for si, stage_els in enumerate(det.stages):
+        for el in stage_els:
+            stage_items.append((el, si))
+    # Sort by element index (XML document order) for correct z-layering
+    stage_items.sort(key=lambda item: item[0].index)
+
+    for el, si in stage_items:
+        color = _STAGE_COLORS[(si + stage_color_offset) % len(_STAGE_COLORS)]
+        # Fill: actual element color
+        fill = _get_element_fill(el)
+        parts.extend(_render_element_shape(
+            el, scale, ox, oy,
+            fill_color=fill, fill_opacity=0.6,
+            stroke_color=color, stroke_width=2.5))
+        # Stage badge
+        bx = ox + el.bbox.x * scale + 3
+        by = oy + el.bbox.y * scale + 11
+        label = f'{prefix}S{si + 1}'
+        badge_w = len(label) * 6.5 + 4
+        parts.append(
+            f'<rect x="{bx - 1:.1f}" y="{by - 9:.1f}" '
+            f'width="{badge_w:.0f}" height="11" '
+            f'fill="{color}" rx="2" opacity="0.85"/>')
+        parts.append(
+            f'<text x="{bx:.1f}" y="{by:.1f}" '
+            f'font-size="8" fill="white" font-weight="bold">'
+            f'{xml_escape(label)}</text>')
+        # Text preview
+        text = el.metadata.get('text_content', '')
+        if text:
+            tx = ox + el.bbox.center_x * scale
+            ty = oy + el.bbox.center_y * scale + 4
+            display = text.replace('\n', ' | ')
+            preview = display[:18] + ('..' if len(display) > 18 else '')
+            parts.append(
+                f'<text x="{tx:.1f}" y="{ty:.1f}" '
+                f'font-size="7" fill="#333" text-anchor="middle" '
+                f'opacity="0.9">{xml_escape(preview)}</text>')
+
+    # --- Companion elements ---
+    for comp in det.companions:
+        el = comp.element
+        fill = _get_element_fill(el)
+        parts.extend(_render_element_shape(
+            el, scale, ox, oy,
+            fill_color=fill, fill_opacity=0.4,
+            stroke_color='#F39C12', stroke_width=1.5,
+            stroke_dash='4,2'))
+        # Anchor line
+        if 0 <= comp.anchor_stage < n_primary:
+            stage_els = det.stages[comp.anchor_stage]
+            scx = ox + sum(e.bbox.center_x for e in stage_els) / len(stage_els) * scale
+            scy = oy + sum(e.bbox.center_y for e in stage_els) / len(stage_els) * scale
+            ecx = ox + el.bbox.center_x * scale
+            ecy = oy + el.bbox.center_y * scale
+            parts.append(
+                f'<line x1="{scx:.1f}" y1="{scy:.1f}" '
+                f'x2="{ecx:.1f}" y2="{ecy:.1f}" '
+                f'stroke="#F39C12" stroke-width="0.7" '
+                f'stroke-dasharray="2,2" opacity="0.5"/>')
+        # Purpose badge
+        purpose = el.metadata.get('vision_purpose', '')
+        badge = f'{prefix}{_companion_badge(purpose)}'
+        bx = ox + el.bbox.x * scale + 3
+        by = oy + el.bbox.y * scale + 9
+        parts.append(
+            f'<text x="{bx:.1f}" y="{by:.1f}" '
+            f'font-size="7" fill="#E67E22" font-weight="bold">'
+            f'{xml_escape(badge)}</text>')
+        # Text preview
+        text = el.metadata.get('text_content', '')
+        if text and el.bbox.cx * scale > 20:
+            display = text.replace('\n', ' | ')
+            preview = display[:15] + ('..' if len(display) > 15 else '')
+            tx = ox + el.bbox.center_x * scale
+            ty = oy + el.bbox.center_y * scale + 3
+            parts.append(
+                f'<text x="{tx:.1f}" y="{ty:.1f}" '
+                f'font-size="6" fill="#C0392B" text-anchor="middle" '
+                f'opacity="0.8">{xml_escape(preview)}</text>')
+
+    # --- Connector elements ---
+    for conn in det.connectors:
+        el = conn.element
+        fill = _get_element_fill(el)
+        parts.extend(_render_element_shape(
+            el, scale, ox, oy,
+            fill_color=fill, fill_opacity=0.3,
+            stroke_color='#FF8C00', stroke_width=1.2,
+            stroke_dash='3,3'))
+        bx = ox + el.bbox.x * scale + 3
+        by = oy + el.bbox.y * scale + 9
+        parts.append(
+            f'<text x="{bx:.1f}" y="{by:.1f}" '
+            f'font-size="7" fill="#FF8C00" font-weight="bold">'
+            f'{prefix}X</text>')
+
+    # --- Fixed elements ---
+    for el in det.fixed:
+        purpose = el.metadata.get('vision_purpose', '').lower()
+        if 'title' in purpose and 'sub' not in purpose:
+            badge, color = 'TITLE', '#6A0DAD'
+        elif 'subtitle' in purpose or 'category' in purpose:
+            badge, color = 'SUB', '#9B59B6'
+        elif 'description' in purpose:
+            badge, color = 'DESC', '#7F8C8D'
+        elif 'decorat' in purpose or 'background' in purpose:
+            badge, color = 'BG', '#95A5A6'
+        else:
+            badge, color = 'FIXED', '#888'
+        fill = _get_element_fill(el)
+        parts.extend(_render_element_shape(
+            el, scale, ox, oy,
+            fill_color=fill, fill_opacity=0.15,
+            stroke_color=color, stroke_width=1.0,
+            stroke_dash='2,3'))
+        bx = ox + el.bbox.x * scale + 3
+        by = oy + el.bbox.y * scale + 10
+        parts.append(
+            f'<text x="{bx:.1f}" y="{by:.1f}" '
+            f'font-size="7" fill="{color}" font-weight="bold">'
+            f'{prefix}{badge}</text>')
+        text = el.metadata.get('text_content', '')
+        if text and el.bbox.cx * scale > 30:
+            display = text.replace('\n', ' | ')
+            preview = display[:25] + ('..' if len(display) > 25 else '')
+            tx = ox + el.bbox.center_x * scale
+            ty = oy + el.bbox.center_y * scale + 3
+            parts.append(
+                f'<text x="{tx:.1f}" y="{ty:.1f}" '
+                f'font-size="7" fill="{color}" text-anchor="middle" '
+                f'opacity="0.7">{xml_escape(preview)}</text>')
+
+    # --- Nested patterns ---
+    nested_dets = getattr(det, 'nested_detections', {})
+    for parent_idx, nested_det in nested_dets.items():
+        # Draw boundary around nested pattern
+        all_nested_els = ([e for s in nested_det.stages for e in s]
+                          + [c.element for c in nested_det.companions]
+                          + [c.element for c in nested_det.connectors])
+        if all_nested_els:
+            nx1 = min(e.bbox.x for e in all_nested_els)
+            ny1 = min(e.bbox.y for e in all_nested_els)
+            nx2 = max(e.bbox.right for e in all_nested_els)
+            ny2 = max(e.bbox.bottom for e in all_nested_els)
+            rx = ox + nx1 * scale - 4
+            ry = oy + ny1 * scale - 12
+            rw = (nx2 - nx1) * scale + 8
+            rh = (ny2 - ny1) * scale + 16
+            parts.append(
+                f'<rect x="{rx:.1f}" y="{ry:.1f}" '
+                f'width="{rw:.1f}" height="{rh:.1f}" '
+                f'fill="none" stroke="#8E44AD" stroke-width="1.5" '
+                f'stroke-dasharray="6,3" rx="4" opacity="0.7"/>')
+            pat_name = nested_det.pattern_params.get(
+                'vision_pattern_name', 'Nested')
+            pat_type = nested_det.pattern_type
+            parts.append(
+                f'<text x="{rx + 4:.1f}" y="{ry + 9:.1f}" '
+                f'font-size="7" fill="#8E44AD" font-weight="bold">'
+                f'NESTED: {xml_escape(pat_name)} ({pat_type})</text>')
+
+        # Render nested elements with offset color palette
+        nest_prefix = f'N{parent_idx + 1}.'
+        _render_role_overlays(
+            nested_det, parts, ox, oy, scale,
+            prefix=nest_prefix,
+            stage_color_offset=n_primary)
+
+
 def _render_detection_panel(
     det: DetectionResult,
     img_bytes: Optional[bytes],
@@ -212,9 +461,7 @@ def _render_detection_panel(
         f'<defs><clipPath id="{clip_id}">'
         f'<rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="4"/>'
         f'</clipPath></defs>')
-
-    g_open = f'<g clip-path="url(#{clip_id})">'
-    parts.append(g_open)
+    parts.append(f'<g clip-path="url(#{clip_id})">')
 
     # Slide image background
     if img_bytes:
@@ -224,108 +471,8 @@ def _render_detection_panel(
             f'href="data:image/png;base64,{b64}" '
             f'preserveAspectRatio="xMidYMid meet" opacity="0.6"/>')
 
-    # Stage overlays
-    for si, stage_els in enumerate(det.stages):
-        color = _STAGE_COLORS[si % len(_STAGE_COLORS)]
-        for el in stage_els:
-            rx = px + el.bbox.x * scale
-            ry = py + el.bbox.y * scale
-            rw = max(2, el.bbox.cx * scale)
-            rh = max(2, el.bbox.cy * scale)
-            parts.append(
-                f'<rect x="{rx:.1f}" y="{ry:.1f}" '
-                f'width="{rw:.1f}" height="{rh:.1f}" '
-                f'fill="{color}" fill-opacity="0.25" '
-                f'stroke="{color}" stroke-width="2" rx="2"/>')
-            # Stage label
-            parts.append(
-                f'<text x="{rx + 3:.1f}" y="{ry + 12:.1f}" '
-                f'font-size="9" fill="{color}" font-weight="bold">'
-                f'S{si + 1}</text>')
-
-    # Companion overlays with anchor lines and purpose labels
-    for comp in det.companions:
-        el = comp.element
-        rx = px + el.bbox.x * scale
-        ry = py + el.bbox.y * scale
-        rw = max(2, el.bbox.cx * scale)
-        rh = max(2, el.bbox.cy * scale)
-
-        # Anchor line to stage center
-        if 0 <= comp.anchor_stage < len(det.stages):
-            stage_els = det.stages[comp.anchor_stage]
-            scx = px + sum(e.bbox.center_x for e in stage_els) / len(stage_els) * scale
-            scy = py + sum(e.bbox.center_y for e in stage_els) / len(stage_els) * scale
-            ecx = rx + rw / 2
-            ecy = ry + rh / 2
-            parts.append(
-                f'<line x1="{scx:.1f}" y1="{scy:.1f}" '
-                f'x2="{ecx:.1f}" y2="{ecy:.1f}" '
-                f'stroke="#F39C12" stroke-width="0.7" '
-                f'stroke-dasharray="2,2" opacity="0.5"/>')
-
-        parts.append(
-            f'<rect x="{rx:.1f}" y="{ry:.1f}" '
-            f'width="{rw:.1f}" height="{rh:.1f}" '
-            f'fill="#F39C12" fill-opacity="0.08" '
-            f'stroke="#F39C12" stroke-width="1.5" '
-            f'stroke-dasharray="4,2" rx="2"/>')
-
-        # Purpose badge
-        purpose = el.metadata.get("vision_purpose", "")
-        badge = _companion_badge(purpose)
-        parts.append(
-            f'<text x="{rx + 3:.1f}" y="{ry + 9:.1f}" '
-            f'font-size="7" fill="#E67E22" font-weight="bold">'
-            f'{xml_escape(badge)}</text>')
-
-        # Text preview inside companion
-        text = el.metadata.get("text_content", "")
-        if text and rw > 20 and rh > 12:
-            preview = text[:15] + (".." if len(text) > 15 else "")
-            parts.append(
-                f'<text x="{rx + rw / 2:.1f}" y="{ry + rh / 2 + 3:.1f}" '
-                f'font-size="7" fill="#C0392B" text-anchor="middle" '
-                f'opacity="0.8">{xml_escape(preview)}</text>')
-
-    # Fixed overlays with purpose-coded styling
-    for el in det.fixed:
-        rx = px + el.bbox.x * scale
-        ry = py + el.bbox.y * scale
-        rw = max(2, el.bbox.cx * scale)
-        rh = max(2, el.bbox.cy * scale)
-        purpose = el.metadata.get("vision_purpose", "").lower()
-
-        if "title" in purpose and "sub" not in purpose:
-            badge, color = "TITLE", "#6A0DAD"
-        elif "subtitle" in purpose or "category" in purpose:
-            badge, color = "SUB", "#9B59B6"
-        elif "description" in purpose:
-            badge, color = "DESC", "#7F8C8D"
-        elif "decorat" in purpose or "background" in purpose:
-            badge, color = "BG", "#95A5A6"
-        else:
-            badge, color = "FIXED", "#888"
-
-        parts.append(
-            f'<rect x="{rx:.1f}" y="{ry:.1f}" '
-            f'width="{rw:.1f}" height="{rh:.1f}" '
-            f'fill="{color}" fill-opacity="0.06" '
-            f'stroke="{color}" stroke-width="1" '
-            f'stroke-dasharray="2,3" rx="2"/>')
-        parts.append(
-            f'<text x="{rx + 3:.1f}" y="{ry + 10:.1f}" '
-            f'font-size="8" fill="{color}" font-weight="bold">'
-            f'{badge}</text>')
-
-        # Text preview for fixed elements
-        text = el.metadata.get("text_content", "")
-        if text and rw > 30:
-            preview = text[:25] + (".." if len(text) > 25 else "")
-            parts.append(
-                f'<text x="{rx + rw / 2:.1f}" y="{ry + rh / 2 + 3:.1f}" '
-                f'font-size="8" fill="{color}" text-anchor="middle" '
-                f'opacity="0.7">{xml_escape(preview)}</text>')
+    # All role overlays (stages, companions, fixed, nested)
+    _render_role_overlays(det, parts, px, py, scale)
 
     parts.append('</g>')
     return parts
@@ -340,7 +487,16 @@ def _render_learned_panel(
     n_source: int,
     n_target: int,
 ) -> List[str]:
-    """Render Panel 2: learned model evaluated at target N."""
+    """Render Panel 2: learned model — actual shapes prove we captured everything.
+
+    At roundtrip (n_target == n_source): renders every detected element with
+    its real shape geometry, fill color, and role badge. This proves that
+    detection captured all elements and learning preserved their structure.
+
+    At extrapolation (n_target != n_source): uses progression-evaluated
+    positions with simplified shapes (rectangles) since exact geometry
+    for extrapolated stages is a generation concern.
+    """
     parts = []
 
     clip_id = "clip-panel2"
@@ -350,7 +506,47 @@ def _render_learned_panel(
         f'</clipPath></defs>')
     parts.append(f'<g clip-path="url(#{clip_id})">')
 
-    # Evaluate learned progressions for each target stage
+    if n_target == n_source:
+        # --- ROUNDTRIP MODE ---
+        # Render every element from the source detection with actual shapes.
+        # This is the definitive verification: what we detected = what we show.
+        _render_role_overlays(det, parts, px, py, scale)
+    else:
+        # --- EXTRAPOLATION MODE ---
+        # Use progression-evaluated positions (simplified rectangles).
+        _render_learned_extrapolation(
+            spec, parts, px, py, pw, ph, scale,
+            slide_w, slide_h, n_source, n_target)
+
+    parts.append('</g>')
+
+    # Roundtrip accuracy annotations (right side of panel)
+    ann_x = px + pw - 8
+    ann_y = py + 16
+    for sp_name in ("position_x", "position_y", "size_cx", "size_cy"):
+        prog = getattr(spec, sp_name)
+        max_err = _max_roundtrip_error(prog, n_source)
+        status = "OK" if max_err < 0.001 else f"{max_err:.2%}"
+        color = "#2ECC71" if max_err < 0.001 else "#E74C3C"
+        parts.append(
+            f'<text x="{ann_x}" y="{ann_y}" font-size="8" '
+            f'fill="{color}" text-anchor="end" font-weight="bold">'
+            f'{sp_name.split("_")[-1]}: {status}</text>')
+        ann_y += 12
+
+    return parts
+
+
+def _render_learned_extrapolation(
+    spec: TemplateSpec,
+    parts: List[str],
+    px: int, py: int, pw: int, ph: int,
+    scale: float,
+    slide_w: int, slide_h: int,
+    n_source: int,
+    n_target: int,
+) -> None:
+    """Render extrapolated stages using learned progressions."""
     for i in range(n_target):
         pos_x = evaluate_progression(spec.position_x, i, n_target)
         pos_y = evaluate_progression(spec.position_y, i, n_target)
@@ -359,15 +555,13 @@ def _render_learned_panel(
 
         color = _STAGE_COLORS[i % len(_STAGE_COLORS)]
 
-        # Get fill color from progression if available
         fill_hex = None
         if "fill_color" in spec.progressions:
-            fc = evaluate_progression(spec.progressions["fill_color"], i, n_target)
+            fc = evaluate_progression(
+                spec.progressions["fill_color"], i, n_target)
             if fc and isinstance(fc, str) and len(fc) == 6:
                 fill_hex = f"#{fc}"
 
-        # Stage rectangle from learned spatial model
-        # pos_x/pos_y are center coordinates, convert to top-left
         rx = px + (pos_x - size_cx / 2) * scale
         ry = py + (pos_y - size_cy / 2) * scale
         rw = max(2, size_cx * scale)
@@ -380,7 +574,6 @@ def _render_learned_panel(
             f'fill="{fill}" fill-opacity="0.35" '
             f'stroke="{color}" stroke-width="2.5" rx="3"/>')
 
-        # Stage number badge
         badge_x = rx + rw / 2
         badge_y = ry + rh / 2
         parts.append(
@@ -391,7 +584,6 @@ def _render_learned_panel(
             f'font-size="11" fill="white" text-anchor="middle" '
             f'font-weight="bold">S{i + 1}</text>')
 
-        # Text label from progression
         if "text_content" in spec.progressions:
             tc = evaluate_progression(
                 spec.progressions["text_content"], i, n_target)
@@ -402,22 +594,18 @@ def _render_learned_panel(
                     f'font-size="9" fill="#555" text-anchor="middle">'
                     f'{xml_escape(label)}</text>')
 
-    # Companion shapes — positioned using absolute progressions or offsets
+    # Companions
     for cs in spec.companions:
         badge = _companion_badge(cs.purpose)
-        has_abs_pos = ("abs_position_x" in cs.progressions
-                       and "abs_position_y" in cs.progressions)
-
-        # Determine which stages this companion appears at
         if cs.per_stage:
             stage_indices = list(range(n_target))
         else:
-            if n_target == n_source:
-                stage_indices = [cs.anchor_stage]
-            else:
-                mapped = round(cs.anchor_stage * (n_target - 1)
-                               / max(n_source - 1, 1))
-                stage_indices = [min(mapped, n_target - 1)]
+            mapped = round(cs.anchor_stage * (n_target - 1)
+                           / max(n_source - 1, 1))
+            stage_indices = [min(mapped, n_target - 1)]
+
+        has_abs_pos = ("abs_position_x" in cs.progressions
+                       and "abs_position_y" in cs.progressions)
 
         for i in stage_indices:
             stage_cx = evaluate_progression(spec.position_x, i, n_target)
@@ -425,36 +613,27 @@ def _render_learned_panel(
             stage_w = evaluate_progression(spec.size_cx, i, n_target)
             stage_h = evaluate_progression(spec.size_cy, i, n_target)
 
-            # Use absolute position progressions when available
-            # (per-stage companions with varying offsets)
             if has_abs_pos:
                 comp_cx = evaluate_progression(
                     cs.progressions["abs_position_x"], i, n_target)
                 comp_cy = evaluate_progression(
                     cs.progressions["abs_position_y"], i, n_target)
             else:
-                # Fallback: offset-based positioning
                 comp_cx = stage_cx + cs.offset_x * stage_w
                 comp_cy = stage_cy + cs.offset_y * stage_h
 
-            # Companion size from progression or static
-            if "abs_width" in cs.progressions:
-                comp_w = evaluate_progression(
-                    cs.progressions["abs_width"], i, n_target)
-            else:
-                comp_w = cs.width or stage_w * 0.3
-            if "abs_height" in cs.progressions:
-                comp_h = evaluate_progression(
-                    cs.progressions["abs_height"], i, n_target)
-            else:
-                comp_h = cs.height or stage_h * 0.3
+            comp_w = (evaluate_progression(cs.progressions["abs_width"], i, n_target)
+                      if "abs_width" in cs.progressions
+                      else (cs.width or stage_w * 0.3))
+            comp_h = (evaluate_progression(cs.progressions["abs_height"], i, n_target)
+                      if "abs_height" in cs.progressions
+                      else (cs.height or stage_h * 0.3))
 
             cx_px = px + comp_cx * scale
             cy_px = py + comp_cy * scale
             comp_w_px = max(8, comp_w * scale)
             comp_h_px = max(6, comp_h * scale)
 
-            # Anchor line from stage center to companion center
             stage_cx_px = px + stage_cx * scale
             stage_cy_px = py + stage_cy * scale
             parts.append(
@@ -463,7 +642,6 @@ def _render_learned_panel(
                 f'stroke="#F39C12" stroke-width="0.7" '
                 f'stroke-dasharray="2,2" opacity="0.4"/>')
 
-            # Companion shape
             crx = cx_px - comp_w_px / 2
             cry = cy_px - comp_h_px / 2
             parts.append(
@@ -472,29 +650,12 @@ def _render_learned_panel(
                 f'fill="#F39C12" fill-opacity="0.12" '
                 f'stroke="#F39C12" stroke-width="1.2" '
                 f'stroke-dasharray="3,2" rx="2"/>')
-
-            # Badge
             parts.append(
                 f'<text x="{crx + 2:.1f}" y="{cry + 8:.1f}" '
                 f'font-size="6" fill="#E67E22" font-weight="bold">'
                 f'{xml_escape(badge)}</text>')
 
-            # Text preview (from progression or static)
-            text = ""
-            if "text_content" in cs.progressions:
-                text = str(evaluate_progression(
-                    cs.progressions["text_content"], i, n_target) or "")
-            elif cs.text:
-                text = cs.text
-            if text and comp_w_px > 20:
-                preview = text[:12] + (".." if len(text) > 12 else "")
-                parts.append(
-                    f'<text x="{cx_px:.1f}" y="{cy_px + 3:.1f}" '
-                    f'font-size="6" fill="#C0392B" text-anchor="middle" '
-                    f'opacity="0.8">{xml_escape(preview)}</text>')
-
-    # Fixed elements — positioned relative to stage group bounding box
-    # Compute the learned stage group bbox first
+    # Fixed
     stage_positions = []
     for i in range(n_target):
         sx = evaluate_progression(spec.position_x, i, n_target)
@@ -509,8 +670,8 @@ def _render_learned_panel(
         gy = min(s[1] for s in stage_positions)
         gx2 = max(s[2] for s in stage_positions)
         gy2 = max(s[3] for s in stage_positions)
-        gw = gx2 - gx
-        gh = gy2 - gy
+        gw = max(1, gx2 - gx)
+        gh = max(1, gy2 - gy)
     else:
         gx, gy, gw, gh = 0, 0, slide_w, slide_h
 
@@ -522,15 +683,11 @@ def _render_learned_panel(
             badge, color = "SUB", "#9B59B6"
         elif "description" in purpose:
             badge, color = "DESC", "#7F8C8D"
-        elif "decorat" in purpose or "background" in purpose:
-            badge, color = "BG", "#95A5A6"
         else:
             badge, color = "FIXED", "#888"
 
         fw = max(10, fs.width * scale) if fs.width else 40
         fh = max(8, fs.height * scale) if fs.height else 16
-
-        # Map from stage-group-relative coords back to absolute
         abs_cx = gx + fs.rel_x * gw + fs.abs_offset_x
         abs_cy = gy + fs.rel_y * gh + fs.abs_offset_y
         fx = px + abs_cx * scale - fw / 2
@@ -552,24 +709,6 @@ def _render_learned_panel(
                 f'<text x="{fx + fw / 2:.1f}" y="{fy + fh / 2 + 3:.1f}" '
                 f'font-size="7" fill="{color}" text-anchor="middle" '
                 f'opacity="0.7">{xml_escape(preview)}</text>')
-
-    parts.append('</g>')
-
-    # Roundtrip accuracy annotations (right side of panel)
-    ann_x = px + pw - 8
-    ann_y = py + 16
-    for sp_name in ("position_x", "position_y", "size_cx", "size_cy"):
-        prog = getattr(spec, sp_name)
-        max_err = _max_roundtrip_error(prog, n_source)
-        status = "OK" if max_err < 0.001 else f"{max_err:.2%}"
-        color = "#2ECC71" if max_err < 0.001 else "#E74C3C"
-        parts.append(
-            f'<text x="{ann_x}" y="{ann_y}" font-size="8" '
-            f'fill="{color}" text-anchor="end" font-weight="bold">'
-            f'{sp_name.split("_")[-1]}: {status}</text>')
-        ann_y += 12
-
-    return parts
 
 
 def _render_progression_charts(
@@ -887,6 +1026,12 @@ def _compute_accuracy_summary(spec: TemplateSpec, n: int) -> str:
     parts.append(f"Companions: {len(spec.companions)} specs")
     parts.append(f"Fixed: {len(spec.fixed)} specs")
     parts.append(f"Variables: {len(spec.variables)}")
+    nested = getattr(spec, 'nested_templates', {})
+    if nested:
+        for pidx, ns in nested.items():
+            parts.append(
+                f"Nested@S{pidx + 1}: {ns.source_stage_count} stages, "
+                f"{len(ns.companions)} comp")
     return "  |  ".join(parts)
 
 

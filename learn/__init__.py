@@ -104,6 +104,16 @@ def learn_template(
     spec.detection_confidence = detection.confidence
     spec.nested_patterns = getattr(detection, "nested_patterns", [])
 
+    # --- 7. Nested pattern learning ---
+    # Each nested detection gets the same learn_template treatment,
+    # producing a self-sufficient TemplateSpec for that nested pattern.
+    nested_dets = getattr(detection, "nested_detections", {})
+    for parent_stage_idx, nested_det in nested_dets.items():
+        if len(nested_det.stages) >= 2:
+            nested_spec = learn_template(
+                nested_det, elements, slide_w, slide_h, enriched)
+            spec.nested_templates[parent_stage_idx] = nested_spec
+
     # Vision purposes map
     for el in elements:
         purpose = el.metadata.get("vision_purpose", "")

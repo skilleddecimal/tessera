@@ -29,6 +29,93 @@ from typing import Any, Dict, List, Optional, Tuple
 from .types import BBox, ElementRecord
 from .flatten import flatten_elements, NS
 
+import math
+
+
+# ---------------------------------------------------------------------------
+#  Arc visual bbox computation
+# ---------------------------------------------------------------------------
+
+def _arc_visual_bbox(
+    x: int, y: int, w: int, h: int,
+    adj_params: dict, preset: str,
+) -> tuple:
+    """Compute a representative bbox at an arc shape's visual center.
+
+    SmartArt arc-based presets (circularArrow, blockArc, pie, chord, arc)
+    share the same container bounding box but differ by adjustment params.
+    This function computes a small bbox at each arc's visual midpoint so
+    spatial pattern detection sees unique positions.
+
+    OOXML angle convention:
+    - Units: 60000ths of a degree (e.g., 5400000 = 90 degrees)
+    - 0 degrees = 3 o'clock (east)
+    - Positive = clockwise
+
+    Args:
+        x, y, w, h: Container bounding box in EMU.
+        adj_params: Dict of adjustment params. Uses adj3 (start angle)
+            and adj4 (arc span) when available.
+        preset: Preset geometry name.
+
+    Returns:
+        (arc_x, arc_y, arc_w, arc_h) — a small bbox centered at the
+        arc's visual midpoint.
+    """
+    # Extract angles — adj3 = start angle, adj4 = END angle (not sweep)
+    start_angle_emu = adj_params.get('adj3', 0)
+    end_angle_emu = adj_params.get('adj4', 0)
+
+    # Convert from 60000ths of a degree to degrees
+    start_deg = start_angle_emu / 60000.0
+    end_deg = end_angle_emu / 60000.0
+
+    # Compute shortest arc between start and end
+    sweep_deg = (end_deg - start_deg) % 360
+    if sweep_deg > 180:
+        sweep_deg = sweep_deg - 360
+
+    # If sweep is negligible, estimate from the preset's typical arc span
+    if abs(sweep_deg) < 1.0:
+        sweep_deg = 60.0  # reasonable default for 6-stage cycles
+
+    # Arc midpoint angle (OOXML: 0=east, positive=clockwise)
+    mid_deg = start_deg + sweep_deg / 2.0
+    mid_rad = math.radians(mid_deg)
+
+    # Container center and radii
+    cx = x + w / 2.0
+    cy = y + h / 2.0
+    rx = w / 2.0
+    ry = h / 2.0
+
+    # For blockArc/circularArrow, the visual center is between
+    # inner and outer radii. adj1 typically controls the outer radius
+    # ratio, adj2 controls inner radius. Use ~70% of radius as the
+    # midpoint between inner and outer arcs.
+    radius_fraction = 0.7
+    if 'adj1' in adj_params and 'adj2' in adj_params:
+        # adj1 and adj2 are typically in 0-100000 range (percentage * 1000)
+        outer_frac = min(adj_params['adj1'] / 100000.0, 1.0)
+        inner_frac = min(adj_params['adj2'] / 100000.0, 1.0)
+        if outer_frac > 0 and inner_frac > 0:
+            radius_fraction = (outer_frac + inner_frac) / 2.0
+        elif outer_frac > 0:
+            radius_fraction = outer_frac * 0.7
+
+    # Visual center point on the arc
+    # OOXML: cos for x (0=east), sin for y (positive=down=clockwise)
+    arc_cx = cx + rx * radius_fraction * math.cos(mid_rad)
+    arc_cy = cy + ry * radius_fraction * math.sin(mid_rad)
+
+    # Create a small representative bbox (5% of container size)
+    rep_w = max(int(w * 0.05), 1)
+    rep_h = max(int(h * 0.05), 1)
+    arc_x = int(arc_cx - rep_w / 2)
+    arc_y = int(arc_cy - rep_h / 2)
+
+    return arc_x, arc_y, rep_w, rep_h
+
 
 # ---------------------------------------------------------------------------
 #  SmartArt genome extraction
@@ -76,6 +163,22 @@ def extract_smartart_genome(
         'tx1': '000000', 'tx2': '44546A', 'bg1': 'FFFFFF', 'bg2': 'E7E6E6',
     }
 
+    # Build a mapping from diagram relationship to owning graphicFrame bbox.
+    # SmartArt internal shapes use diagram-relative coordinates; we need
+    # to add the owning graphicFrame's (x, y) offset to convert to slide-space.
+    _rel_to_frame_offset: Dict[str, Tuple[int, int]] = {}
+    for el in elements:
+        meta = el.metadata
+        if meta.get('frame_type') == 'smartart':
+            # The graphicFrame's slide-space bbox gives us the offset
+            _rel_to_frame_offset[id(el)] = (el.bbox.x, el.bbox.y)
+
+    # We need to match each diagramDrawing rel to its graphicFrame.
+    # Walk slide rels and find graphicFrame elements that reference diagrams.
+    smartart_frames = [el for el in elements
+                       if el.metadata.get('frame_type') == 'smartart']
+    frame_idx = 0  # Track which SmartArt frame we're processing
+
     for rel in slide.part.rels.values():
         try:
             if 'diagramDrawing' not in str(getattr(rel, 'reltype', '')):
@@ -85,31 +188,126 @@ def extract_smartart_genome(
             tree = etree.fromstring(drawing_part.blob)
             idx_base = len(elements) + len(extra)
 
+            # Get the owning graphicFrame's offset and extent for coordinate
+            # conversion. SmartArt diagram drawing may use a different
+            # coordinate space than the graphicFrame's slide-space extent.
+            frame_off_x, frame_off_y = 0, 0
+            frame_ext_cx, frame_ext_cy = 0, 0
+            if frame_idx < len(smartart_frames):
+                frame = smartart_frames[frame_idx]
+                frame_off_x = frame.bbox.x
+                frame_off_y = frame.bbox.y
+                frame_ext_cx = frame.bbox.cx
+                frame_ext_cy = frame.bbox.cy
+                frame_idx += 1
+
+            # First pass: collect all raw shape positions to compute
+            # the diagram drawing's internal bounding box for scaling.
+            raw_shapes = []
             for sp in tree.iter(f'{{{DSP}}}sp'):
                 xfrm = sp.find(f'{{{DSP}}}spPr/{{{A}}}xfrm')
                 if xfrm is None:
                     xfrm = sp.find(f'.//{{{A}}}xfrm')
                 if xfrm is None:
                     continue
-
                 off = xfrm.find(f'{{{A}}}off')
                 ext = xfrm.find(f'{{{A}}}ext')
                 if off is None or ext is None:
                     continue
+                rx = int(off.get('x', 0))
+                ry = int(off.get('y', 0))
+                rw = int(ext.get('cx', 0))
+                rh = int(ext.get('cy', 0))
+                if rw <= 0 or rh <= 0:
+                    continue
+                raw_shapes.append((sp, rx, ry, rw, rh))
 
-                x = int(off.get('x', 0))
-                y = int(off.get('y', 0))
-                w = int(ext.get('cx', 0))
-                h = int(ext.get('cy', 0))
+            if not raw_shapes:
+                continue
+
+            # Compute diagram drawing's internal bounding box
+            diag_min_x = min(s[1] for s in raw_shapes)
+            diag_min_y = min(s[2] for s in raw_shapes)
+            diag_max_x = max(s[1] + s[3] for s in raw_shapes)
+            diag_max_y = max(s[2] + s[4] for s in raw_shapes)
+            diag_w = diag_max_x - diag_min_x
+            diag_h = diag_max_y - diag_min_y
+
+            # Scale factor from diagram space to slide space.
+            # Use uniform scaling (same factor for both axes) to
+            # preserve aspect ratio. Center the shapes within the
+            # graphicFrame if the frame is larger in one dimension.
+            scale = 1.0
+            offset_x_extra = 0
+            offset_y_extra = 0
+            if frame_ext_cx > 0 and frame_ext_cy > 0 and diag_w > 0 and diag_h > 0:
+                sx = frame_ext_cx / diag_w
+                sy = frame_ext_cy / diag_h
+                scale = min(sx, sy)
+                # Center in the larger dimension
+                scaled_w = diag_w * scale
+                scaled_h = diag_h * scale
+                offset_x_extra = int((frame_ext_cx - scaled_w) / 2)
+                offset_y_extra = int((frame_ext_cy - scaled_h) / 2)
+
+            for sp, raw_x, raw_y, raw_w, raw_h in raw_shapes:
+                xfrm = sp.find(f'{{{DSP}}}spPr/{{{A}}}xfrm')
+                if xfrm is None:
+                    xfrm = sp.find(f'.//{{{A}}}xfrm')
+
+                # Apply uniform coordinate space scaling + centering
+                x = int((raw_x - diag_min_x) * scale) + frame_off_x + offset_x_extra
+                y = int((raw_y - diag_min_y) * scale) + frame_off_y + offset_y_extra
+                w = int(raw_w * scale)
+                h = int(raw_h * scale)
                 if w <= 0 or h <= 0:
                     continue
 
-                # Text
-                texts = []
-                for t in sp.iter(f'{{{A}}}t'):
-                    if t.text:
-                        texts.append(t.text.strip())
-                text = ' '.join(texts)
+                # Text — preserve paragraph boundaries and runs
+                paragraphs = []
+                text_runs = []
+                for p in sp.iter(f'{{{A}}}p'):
+                    p_texts = []
+                    for r in p.iter(f'{{{A}}}r'):
+                        t_el = r.find(f'{{{A}}}t')
+                        if t_el is not None and t_el.text and t_el.text.strip():
+                            t_text = t_el.text.strip()
+                            p_texts.append(t_text)
+                            # Extract run properties
+                            rPr = r.find(f'{{{A}}}rPr')
+                            run_info: Dict[str, Any] = {'text': t_text}
+                            if rPr is not None:
+                                sz = rPr.get('sz')
+                                if sz:
+                                    run_info['font_size_pt'] = int(sz) / 100.0
+                                if rPr.get('b') in ('1', 'true'):
+                                    run_info['bold'] = True
+                                if rPr.get('i') in ('1', 'true'):
+                                    run_info['italic'] = True
+                                if rPr.get('u') and rPr.get('u') != 'none':
+                                    run_info['underline'] = True
+                                # Font color
+                                sf = rPr.find(f'{{{A}}}solidFill')
+                                if sf is not None:
+                                    srgb = sf.find(f'{{{A}}}srgbClr')
+                                    if srgb is not None:
+                                        run_info['color'] = srgb.get('val', '333333')
+                                    else:
+                                        scm = sf.find(f'{{{A}}}schemeClr')
+                                        if scm is not None:
+                                            run_info['color'] = _SCHEME_DEFAULTS.get(
+                                                scm.get('val', ''), '333333')
+                                # Font family
+                                latin = rPr.find(f'{{{A}}}latin')
+                                if latin is not None:
+                                    run_info['font_family'] = latin.get('typeface', 'Segoe UI')
+                            text_runs.append(run_info)
+                    if p_texts:
+                        paragraphs.append(' '.join(p_texts))
+                    elif text_runs:
+                        # Paragraph break — add newline marker to last run
+                        text_runs.append({'text': '\n'})
+                text = '\n'.join(paragraphs)
 
                 # Fill color — check srgbClr, then schemeClr
                 fill_color = None
@@ -159,15 +357,41 @@ def extract_smartart_genome(
                 name = cnv.get('name', '') if cnv is not None else ''
                 shape_id = int(cnv.get('id', 0)) if cnv is not None else 0
 
+                # Adjustment params (for arc-based shapes)
+                adj_params = {}
+                if prst is not None:
+                    for gd in prst.findall(f'{{{A}}}avLst/{{{A}}}gd'):
+                        adj_name = gd.get('name', '')
+                        adj_fmla = gd.get('fmla', '')
+                        if adj_fmla.startswith('val '):
+                            try:
+                                adj_params[adj_name] = int(
+                                    adj_fmla.split()[1])
+                            except (ValueError, IndexError):
+                                pass
+
                 # Rotation
                 rot = int(xfrm.get('rot', 0)) / 60000.0
                 flip_h = xfrm.get('flipH', '0') in ('1', 'true')
                 flip_v = xfrm.get('flipV', '0') in ('1', 'true')
 
+                # For arc-based presets (circularArrow, blockArc, pie,
+                # chord), multiple shapes share the same container bbox
+                # but differ by adjustment params (arc start angle).
+                # Compute a representative bbox at the arc's visual
+                # center so each shape gets a unique position for
+                # spatial pattern detection.
+                arc_x, arc_y, arc_w, arc_h = x, y, w, h
+                if (preset in ('circularArrow', 'blockArc', 'pie',
+                                'chord', 'arc')
+                        and 'adj3' in adj_params):
+                    arc_x, arc_y, arc_w, arc_h = _arc_visual_bbox(
+                        x, y, w, h, adj_params, preset)
+
                 idx = idx_base + len(extra)
                 extra.append(ElementRecord(
                     index=idx,
-                    bbox=BBox(x=x, y=y, cx=w, cy=h),
+                    bbox=BBox(x=arc_x, y=arc_y, cx=arc_w, cy=arc_h),
                     rotation=rot,
                     flip_h=flip_h,
                     flip_v=flip_v,
@@ -181,10 +405,13 @@ def extract_smartart_genome(
                         'has_custgeom': has_custgeom,
                         'has_text': bool(text),
                         'text_content': text,
+                        'text_runs': text_runs if text_runs else [],
                         'fill_color': fill_color,
                         'fill_type': fill_type,
                         'path_signature': '',
                         'smartart': True,
+                        'adjustment_params': adj_params,
+                        'container_bbox': (x, y, w, h),
                     },
                 ))
         except Exception:
