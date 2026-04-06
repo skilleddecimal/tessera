@@ -21,7 +21,7 @@ from typing import Optional
 
 from .types import (DetectionResult, ElementRecord, BBox,
                     EnrichedDetectionResult, VisionHints)
-from .flatten import flatten_elements
+from .flatten import flatten_elements, extract_theme_color_map
 from .candidates import generate_candidates, inject_vision_candidate
 from .scoring import score_and_select
 from .roles import classify_roles, reanchor_with_vision
@@ -30,20 +30,22 @@ from .progression import compute_stage_progression
 from .theme import compute_slide_theme
 
 
-def detect_slide(sp_tree, slide_w: int, slide_h: int) -> DetectionResult:
+def detect_slide(sp_tree, slide_w: int, slide_h: int,
+                 theme_map=None) -> DetectionResult:
     """Run full detection pipeline on a slide.
 
     Args:
         sp_tree: lxml element for the slide's spTree.
         slide_w: Slide width in EMU.
         slide_h: Slide height in EMU.
+        theme_map: Optional scheme color -> hex mapping from the PPTX theme.
 
     Returns:
         DetectionResult with stages, companions, connectors, fixed elements,
         pattern info, confidence, and alternatives.
     """
     # Rule 1: Flatten all elements to slide-space
-    elements = flatten_elements(sp_tree, slide_w, slide_h)
+    elements = flatten_elements(sp_tree, slide_w, slide_h, theme_map)
 
     if len(elements) < 2:
         return DetectionResult.empty(elements)
@@ -106,7 +108,10 @@ def detect_slide_enriched(
         EnrichedDetectionResult wrapping the (possibly modified) DetectionResult
         with vision-derived metadata.
     """
-    rules_result = detect_slide(sp_tree, slide_w, slide_h)
+    theme_map = None
+    if pptx_path is not None:
+        theme_map = extract_theme_color_map(str(pptx_path))
+    rules_result = detect_slide(sp_tree, slide_w, slide_h, theme_map)
 
     if pptx_path is None:
         # No PPTX path → can't render image for vision → return bare wrapper
@@ -182,8 +187,13 @@ def detect_slide_fused(
         EnrichedDetectionResult with fused detection, vision hints,
         and full audit trail.
     """
+    # --- Step 0: Extract theme colors ---
+    theme_map = None
+    if pptx_path is not None:
+        theme_map = extract_theme_color_map(str(pptx_path))
+
     # --- Step 1: Flatten elements (shared input for both systems) ---
-    elements = flatten_elements(sp_tree, slide_w, slide_h)
+    elements = flatten_elements(sp_tree, slide_w, slide_h, theme_map)
 
     if len(elements) < 2:
         result = DetectionResult.empty(elements)
@@ -416,9 +426,14 @@ def detect_slide_genome(
     from .vision import pptx_slide_to_image, analyze_slide_with_genome
     from .vision_reconcile import _extract_vision_hints
 
+    # --- Step 0: Extract theme colors (Rule 12: decisions from slide's own data) ---
+    theme_map = None
+    if pptx_path is not None:
+        theme_map = extract_theme_color_map(str(pptx_path))
+
     # --- Step 1: Build genome ---
     elements, genome_text, smartart_extra = build_genome_for_slide(
-        sp_tree, slide_w, slide_h, slide)
+        sp_tree, slide_w, slide_h, slide, theme_map)
 
     if len(elements) + len(smartart_extra) < 2:
         result = DetectionResult.empty(elements)

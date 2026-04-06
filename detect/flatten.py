@@ -12,7 +12,9 @@ reconstruction.
 from __future__ import annotations
 
 import hashlib
+import io
 import math
+import zipfile
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -32,6 +34,54 @@ _LEAF_TAGS = {'sp', 'cxnSp', 'pic', 'graphicFrame'}
 
 # Tags that are group containers
 _GROUP_TAGS = {'grpSp'}
+
+
+# ---------------------------------------------------------------------------
+#  Theme color extraction (Rule 12: decisions from the slide's own data)
+# ---------------------------------------------------------------------------
+
+def extract_theme_color_map(pptx_path: str) -> Dict[str, str]:
+    """Extract scheme color name -> hex color mapping from the PPTX theme.
+
+    Reads the slide's own theme data (Rule 12 compliant).
+    Returns e.g. {'accent1': '00CCF2', 'accent2': '3D95F5', ...}
+    """
+    color_map: Dict[str, str] = {}
+    try:
+        with open(pptx_path, 'rb') as f:
+            pptx_bytes = f.read()
+        with zipfile.ZipFile(io.BytesIO(pptx_bytes), 'r') as zf:
+            theme_paths = [
+                n for n in zf.namelist()
+                if n.startswith('ppt/theme/') and n.endswith('.xml')
+            ]
+            if not theme_paths:
+                return color_map
+
+            A = NS['a']
+            theme_xml = zf.read(theme_paths[0])
+            root = etree.fromstring(theme_xml)
+
+            clr_scheme = root.find(f'.//{{{A}}}clrScheme')
+            if clr_scheme is None:
+                return color_map
+
+            for slot in clr_scheme:
+                slot_name = etree.QName(slot).localname
+                srgb = slot.find(f'{{{A}}}srgbClr')
+                if srgb is not None:
+                    val = srgb.get('val', '')
+                    if val:
+                        color_map[slot_name] = val.upper()
+                    continue
+                sys_clr = slot.find(f'{{{A}}}sysClr')
+                if sys_clr is not None:
+                    val = sys_clr.get('lastClr', '') or sys_clr.get('val', '')
+                    if val:
+                        color_map[slot_name] = val.upper()
+    except Exception:
+        pass
+    return color_map
 
 
 # ---------------------------------------------------------------------------
@@ -178,7 +228,11 @@ def _compose_transform(parent: _Transform, child_bbox: BBox,
 #  Metadata extraction
 # ---------------------------------------------------------------------------
 
-def _extract_metadata(el: Any, tag: str) -> Dict[str, Any]:
+def _extract_metadata(
+    el: Any,
+    tag: str,
+    theme_map: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
     """Extract structural metadata from an element.
 
     Per Rule 8/11: name is stored but NEVER used for detection decisions.
@@ -225,7 +279,7 @@ def _extract_metadata(el: Any, tag: str) -> Dict[str, Any]:
         meta['placeholder_type'] = ph_type
 
     # Fill color (actual RGB value, not just type)
-    meta['fill_color'] = _extract_fill_color(el)
+    meta['fill_color'] = _extract_fill_color(el, theme_map)
 
     # Child counts (for groups)
     if tag == 'grpSp':
@@ -355,12 +409,15 @@ def _extract_text(el: Any) -> str:
     return ''
 
 
-def _extract_fill_color(el: Any) -> Optional[str]:
+def _extract_fill_color(
+    el: Any,
+    theme_map: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
     """Extract the primary fill color as an RGB hex string (e.g. "FF6600").
 
     Handles:
     - solidFill/srgbClr: direct RGB
-    - solidFill/schemeClr: resolve to approximate RGB via common defaults
+    - solidFill/schemeClr: resolve via theme or approximate via defaults
     - gradFill: first gradient stop color
     - No fill / pattern / image: returns None
 
@@ -376,7 +433,7 @@ def _extract_fill_color(el: Any) -> Optional[str]:
         # solidFill
         solid = sp_pr.find(f'{{{A}}}solidFill')
         if solid is not None:
-            return _color_from_fill_child(solid)
+            return _color_from_fill_child(solid, theme_map)
 
         # gradFill — use first stop
         grad = sp_pr.find(f'{{{A}}}gradFill')
@@ -385,15 +442,20 @@ def _extract_fill_color(el: Any) -> Optional[str]:
             if gs_lst is not None:
                 stops = gs_lst.findall(f'{{{A}}}gs')
                 if stops:
-                    return _color_from_fill_child(stops[0])
+                    return _color_from_fill_child(stops[0], theme_map)
 
     return None
 
 
-def _color_from_fill_child(fill_el: Any) -> Optional[str]:
+def _color_from_fill_child(
+    fill_el: Any,
+    theme_map: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
     """Extract RGB hex from a fill element's color child.
 
-    Handles srgbClr (direct hex) and schemeClr (approximate via defaults).
+    Handles srgbClr (direct hex) and schemeClr (resolved from theme or
+    approximated via defaults). Uses the slide's own theme when available
+    (Rule 12 compliant).
     """
     A = NS['a']
 
@@ -402,13 +464,55 @@ def _color_from_fill_child(fill_el: Any) -> Optional[str]:
     if srgb is not None:
         return srgb.get('val', '').upper()
 
-    # Scheme color — approximate with common PowerPoint defaults
+    # Scheme color — resolve from actual theme, fall back to defaults
     scheme = fill_el.find(f'{{{A}}}schemeClr')
     if scheme is not None:
         val = scheme.get('val', '')
-        return _SCHEME_COLOR_DEFAULTS.get(val)
+        # Rule 12: Use the slide's own theme data first
+        if theme_map and val in theme_map:
+            base_hex = theme_map[val]
+        else:
+            base_hex = _SCHEME_COLOR_DEFAULTS.get(val)
+        if base_hex is None:
+            return None
+        # Apply color modifiers (tint, shade) for accurate visual color
+        return _apply_color_modifiers(base_hex, scheme)
 
     return None
+
+
+def _apply_color_modifiers(hex_color: str, scheme_el: Any) -> str:
+    """Apply OOXML color modifiers (tint, shade, lumMod, lumOff) to a base hex.
+
+    These modifiers transform the base scheme color to produce the actual
+    visual color. Without applying them, accent1 with 40% tint would be
+    reported as the raw accent1 color instead of the lightened version.
+    """
+    A = NS['a']
+    r = int(hex_color[0:2], 16)
+    g = int(hex_color[2:4], 16)
+    b = int(hex_color[4:6], 16)
+
+    # Tint: blend towards white
+    tint_el = scheme_el.find(f'{{{A}}}tint')
+    if tint_el is not None:
+        t = int(tint_el.get('val', '100000')) / 100000.0
+        r = int(r * t + 255 * (1 - t))
+        g = int(g * t + 255 * (1 - t))
+        b = int(b * t + 255 * (1 - t))
+
+    # Shade: blend towards black
+    shade_el = scheme_el.find(f'{{{A}}}shade')
+    if shade_el is not None:
+        s = int(shade_el.get('val', '100000')) / 100000.0
+        r = int(r * s)
+        g = int(g * s)
+        b = int(b * s)
+
+    r = max(0, min(255, r))
+    g = max(0, min(255, g))
+    b = max(0, min(255, b))
+    return f'{r:02X}{g:02X}{b:02X}'
 
 
 # Common scheme color approximations (PowerPoint default theme).
@@ -1197,7 +1301,8 @@ def _placeholder_fallback_xfrm(el: Any, slide_w: int, slide_h: int
 #  Main flattener
 # ---------------------------------------------------------------------------
 
-def flatten_elements(sp_tree: Any, slide_w: int, slide_h: int
+def flatten_elements(sp_tree: Any, slide_w: int, slide_h: int,
+                     theme_map: Optional[Dict[str, str]] = None,
                      ) -> List[ElementRecord]:
     """Flatten all slide elements to slide-space bounding boxes.
 
@@ -1210,6 +1315,9 @@ def flatten_elements(sp_tree: Any, slide_w: int, slide_h: int
         sp_tree: The p:spTree lxml element.
         slide_w: Slide width in EMU.
         slide_h: Slide height in EMU.
+        theme_map: Optional scheme color -> hex mapping from the PPTX theme.
+            When provided, scheme colors are resolved to the actual theme
+            values (Rule 12). Falls back to Office defaults when None.
 
     Returns:
         List of ElementRecord sorted by original XML document order.
@@ -1245,7 +1353,7 @@ def flatten_elements(sp_tree: Any, slide_w: int, slide_h: int
                     bbox, rot, flip_h, flip_v = _compose_transform(
                         parent_xf, bbox, rot, flip_h, flip_v)
 
-                meta = _extract_metadata(child, tag)
+                meta = _extract_metadata(child, tag, theme_map)
 
                 result.append(ElementRecord(
                     index=_index[0],

@@ -200,13 +200,17 @@ def _render_panel_frame(x: int, y: int, w: int, h: int, title: str) -> str:
 
 
 def _get_element_fill(el: ElementRecord) -> str:
-    """Get fill color as #RRGGBB for any element (normal or SmartArt)."""
-    color = _extract_fill_color(el.xml_element)
-    if color:
-        return color
+    """Get fill color as #RRGGBB for any element (normal or SmartArt).
+
+    Prefers metadata fill_color (set during detection with actual theme colors)
+    over re-extracting from XML (which may lack theme context).
+    """
     fc = el.metadata.get('fill_color')
     if fc:
         return f'#{fc}' if not fc.startswith('#') else fc
+    color = _extract_fill_color(el.xml_element)
+    if color:
+        return color
     return '#D0D0D0'
 
 
@@ -547,7 +551,13 @@ def _render_learned_extrapolation(
     n_target: int,
 ) -> None:
     """Render extrapolated stages using learned progressions."""
+    has_el_progs = (
+        spec.element_progressions
+        and len(spec.element_progressions) == len(spec.stage_xml_blobs)
+    )
+
     for i in range(n_target):
+        # Stage-level bbox (for badge positioning and fallback)
         pos_x = evaluate_progression(spec.position_x, i, n_target)
         pos_y = evaluate_progression(spec.position_y, i, n_target)
         size_cx = evaluate_progression(spec.size_cx, i, n_target)
@@ -562,20 +572,46 @@ def _render_learned_extrapolation(
             if fc and isinstance(fc, str) and len(fc) == 6:
                 fill_hex = f"#{fc}"
 
-        rx = px + (pos_x - size_cx / 2) * scale
-        ry = py + (pos_y - size_cy / 2) * scale
-        rw = max(2, size_cx * scale)
-        rh = max(2, size_cy * scale)
+        if has_el_progs:
+            # Render each element individually from its own progression
+            for j, el_progs in enumerate(spec.element_progressions):
+                if not el_progs:
+                    continue
+                el_x = evaluate_progression(el_progs['position_x'], i, n_target)
+                el_y = evaluate_progression(el_progs['position_y'], i, n_target)
+                el_w = evaluate_progression(el_progs['size_cx'], i, n_target)
+                el_h = evaluate_progression(el_progs['size_cy'], i, n_target)
+                if any(v is None for v in (el_x, el_y, el_w, el_h)):
+                    continue
 
-        fill = fill_hex or color
-        parts.append(
-            f'<rect x="{rx:.1f}" y="{ry:.1f}" '
-            f'width="{rw:.1f}" height="{rh:.1f}" '
-            f'fill="{fill}" fill-opacity="0.35" '
-            f'stroke="{color}" stroke-width="2.5" rx="3"/>')
+                erx = px + el_x * scale
+                ery = py + el_y * scale
+                erw = max(1, el_w * scale)
+                erh = max(1, el_h * scale)
 
-        badge_x = rx + rw / 2
-        badge_y = ry + rh / 2
+                el_fill = fill_hex or color
+                parts.append(
+                    f'<rect x="{erx:.1f}" y="{ery:.1f}" '
+                    f'width="{erw:.1f}" height="{erh:.1f}" '
+                    f'fill="{el_fill}" fill-opacity="0.3" '
+                    f'stroke="{color}" stroke-width="1" rx="1"/>')
+        else:
+            # Fallback: single rect per stage
+            rx = px + (pos_x - size_cx / 2) * scale
+            ry = py + (pos_y - size_cy / 2) * scale
+            rw = max(2, size_cx * scale)
+            rh = max(2, size_cy * scale)
+
+            fill = fill_hex or color
+            parts.append(
+                f'<rect x="{rx:.1f}" y="{ry:.1f}" '
+                f'width="{rw:.1f}" height="{rh:.1f}" '
+                f'fill="{fill}" fill-opacity="0.35" '
+                f'stroke="{color}" stroke-width="2.5" rx="3"/>')
+
+        # Stage badge at stage bbox center
+        badge_x = px + pos_x * scale
+        badge_y = py + pos_y * scale
         parts.append(
             f'<circle cx="{badge_x:.1f}" cy="{badge_y:.1f}" r="12" '
             f'fill="{color}" opacity="0.85"/>')
@@ -590,7 +626,7 @@ def _render_learned_extrapolation(
             if tc:
                 label = str(tc)[:20]
                 parts.append(
-                    f'<text x="{rx + rw / 2:.1f}" y="{ry + rh + 14:.1f}" '
+                    f'<text x="{badge_x:.1f}" y="{badge_y + 20:.1f}" '
                     f'font-size="9" fill="#555" text-anchor="middle">'
                     f'{xml_escape(label)}</text>')
 

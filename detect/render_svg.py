@@ -41,7 +41,8 @@ _ROLE_STYLES = {
 #  Color extraction from OOXML XML
 # ---------------------------------------------------------------------------
 
-def _extract_fill_color(xml_el: Any) -> Optional[str]:
+def _extract_fill_color(xml_el: Any, theme_map: Optional[Dict[str, str]] = None
+                        ) -> Optional[str]:
     """Extract the primary fill color as #RRGGBB from an OOXML shape element."""
     if xml_el is None:
         return None
@@ -59,7 +60,7 @@ def _extract_fill_color(xml_el: Any) -> Optional[str]:
     # Solid fill
     solid = sp_pr.find(f'{{{A}}}solidFill')
     if solid is not None:
-        return _color_from_fill_element(solid)
+        return _color_from_fill_element(solid, theme_map)
 
     # Gradient fill — use first stop color
     grad = sp_pr.find(f'{{{A}}}gradFill')
@@ -68,12 +69,14 @@ def _extract_fill_color(xml_el: Any) -> Optional[str]:
         if gs_lst is not None:
             first_gs = gs_lst.find(f'{{{A}}}gs')
             if first_gs is not None:
-                return _color_from_fill_element(first_gs)
+                return _color_from_fill_element(first_gs, theme_map)
 
     return None
 
 
-def _color_from_fill_element(el: Any) -> Optional[str]:
+def _color_from_fill_element(el: Any,
+                             theme_map: Optional[Dict[str, str]] = None,
+                             ) -> Optional[str]:
     """Extract color from a fill container (solidFill, gs stop, etc.)."""
     # srgbClr — direct RGB
     srgb = el.find(f'{{{A}}}srgbClr')
@@ -82,10 +85,17 @@ def _color_from_fill_element(el: Any) -> Optional[str]:
         if len(val) == 6:
             return f'#{val}'
 
-    # schemeClr — theme color (approximate with common defaults)
+    # schemeClr — theme color (resolve from actual theme, fall back to defaults)
     scheme = el.find(f'{{{A}}}schemeClr')
     if scheme is not None:
-        return _SCHEME_COLOR_DEFAULTS.get(scheme.get('val', ''), '#888888')
+        val = scheme.get('val', '')
+        if theme_map and val in theme_map:
+            hex_val = theme_map[val]
+        else:
+            hex_val = _SCHEME_COLOR_DEFAULTS_RAW.get(val, '888888')
+        # Apply color modifiers (tint, shade)
+        hex_val = _apply_svg_color_modifiers(hex_val, scheme)
+        return f'#{hex_val}'
 
     # sysClr
     sys_clr = el.find(f'{{{A}}}sysClr')
@@ -95,6 +105,32 @@ def _color_from_fill_element(el: Any) -> Optional[str]:
             return f'#{last}'
 
     return None
+
+
+def _apply_svg_color_modifiers(hex_color: str, scheme_el: Any) -> str:
+    """Apply OOXML tint/shade modifiers for SVG rendering."""
+    r = int(hex_color[0:2], 16)
+    g = int(hex_color[2:4], 16)
+    b = int(hex_color[4:6], 16)
+
+    tint_el = scheme_el.find(f'{{{A}}}tint')
+    if tint_el is not None:
+        t = int(tint_el.get('val', '100000')) / 100000.0
+        r = int(r * t + 255 * (1 - t))
+        g = int(g * t + 255 * (1 - t))
+        b = int(b * t + 255 * (1 - t))
+
+    shade_el = scheme_el.find(f'{{{A}}}shade')
+    if shade_el is not None:
+        s = int(shade_el.get('val', '100000')) / 100000.0
+        r = int(r * s)
+        g = int(g * s)
+        b = int(b * s)
+
+    r = max(0, min(255, r))
+    g = max(0, min(255, g))
+    b = max(0, min(255, b))
+    return f'{r:02X}{g:02X}{b:02X}'
 
 
 def _extract_outline(xml_el: Any) -> Tuple[Optional[str], float]:
@@ -127,12 +163,12 @@ def _extract_outline(xml_el: Any) -> Tuple[Optional[str], float]:
 
 
 # Common scheme color fallbacks (PowerPoint default theme approximations)
-_SCHEME_COLOR_DEFAULTS = {
-    'dk1': '#000000', 'dk2': '#44546A', 'lt1': '#FFFFFF', 'lt2': '#E7E6E6',
-    'accent1': '#4472C4', 'accent2': '#ED7D31', 'accent3': '#A5A5A5',
-    'accent4': '#FFC000', 'accent5': '#5B9BD5', 'accent6': '#70AD47',
-    'hlink': '#0563C1', 'folHlink': '#954F72',
-    'tx1': '#000000', 'tx2': '#44546A', 'bg1': '#FFFFFF', 'bg2': '#E7E6E6',
+_SCHEME_COLOR_DEFAULTS_RAW = {
+    'dk1': '000000', 'dk2': '44546A', 'lt1': 'FFFFFF', 'lt2': 'E7E6E6',
+    'accent1': '4472C4', 'accent2': 'ED7D31', 'accent3': 'A5A5A5',
+    'accent4': 'FFC000', 'accent5': '5B9BD5', 'accent6': '70AD47',
+    'hlink': '0563C1', 'folHlink': '954F72',
+    'tx1': '000000', 'tx2': '44546A', 'bg1': 'FFFFFF', 'bg2': 'E7E6E6',
 }
 
 

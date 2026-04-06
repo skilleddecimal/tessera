@@ -47,6 +47,11 @@ class CompanionSpec:
     text: str = ""   # representative text content
     per_stage: bool = True   # True = one per stage; False = single-instance
     anchor_stage: int = 0    # if single-instance, which stage index
+    z_order: int = 0         # source document order for z-ordering
+    per_stage_z_orders: List[int] = field(default_factory=list)
+    # Per-instance z-orders for per_stage companions: one entry per source
+    # stage, in stage order. Used by assembler to interleave each instance
+    # at its correct depth rather than computing z_offset from a single rep.
 
 
 @dataclass
@@ -56,6 +61,17 @@ class ConnectorSpec:
     from_site: Optional[int] = None
     to_site: Optional[int] = None
     purpose: str = ""
+    z_order: int = 0  # source document order for z-ordering
+    source_instance_count: int = 0
+    # How many instances of this connector exist in the source.
+    # 0 = unknown (backward compat), N-1 = pair connectors, N = per-stage.
+    per_instance_z_orders: List[int] = field(default_factory=list)
+    # Per-instance z-orders: one entry per source instance, in stage order.
+    per_instance_blobs: List[str] = field(default_factory=list)
+    # Per-instance XML blobs: one per source instance, in stage order.
+    # Each instance has its own position/size (e.g., pyramid connectors
+    # get narrower at higher layers). On roundtrip, use blob[i] directly.
+    # On scaling, use closest source instance's blob.
 
 
 @dataclass
@@ -71,6 +87,7 @@ class FixedSpec:
     height: int = 0
     purpose: str = ""  # title, subtitle, background, decorative, etc.
     text: str = ""    # representative text content
+    z_order: int = 0  # source document order for z-ordering
 
 
 @dataclass
@@ -97,13 +114,26 @@ class TemplateSpec:
     stage_element_count: int = 0
     structural_hash: str = ""
 
-    # --- Spatial pattern ---
+    # --- Per-source-stage blobs (Rule 9: preserve actual geometry) ---
+    # One blob list per source stage. Each source stage has its own custom
+    # geometry, fills, and effects. For roundtrip, generation uses the exact
+    # blobs. For extrapolation, the closest source stage's blobs are used.
+    # Falls back to stage_xml_blobs when empty (backward compatibility).
+    source_stage_blobs: List[List[str]] = field(default_factory=list)
+
+    # --- Spatial pattern (stage-level, used for companions/fixed positioning) ---
     pattern_type: str = ""  # linear_horizontal, linear_vertical, radial, grid
     position_x: Progression = field(default_factory=lambda: Progression("position_x", "constant"))
     position_y: Progression = field(default_factory=lambda: Progression("position_y", "constant"))
     size_cx: Progression = field(default_factory=lambda: Progression("size_cx", "constant"))
     size_cy: Progression = field(default_factory=lambda: Progression("size_cy", "constant"))
     rotation: Progression = field(default_factory=lambda: Progression("rotation", "constant"))
+
+    # --- Per-element spatial progressions (Rule 5: learn every varying property) ---
+    # One entry per blob in stage_xml_blobs. Each entry maps property name
+    # (position_x, position_y, size_cx, size_cy) to a fitted Progression
+    # derived from that element's actual values across all source stages.
+    element_progressions: List[Dict[str, Progression]] = field(default_factory=list)
 
     # --- Property progressions (Rule 5) ---
     progressions: Dict[str, Progression] = field(default_factory=dict)
@@ -117,7 +147,20 @@ class TemplateSpec:
     # --- Variable properties ---
     variables: List[VariableProperty] = field(default_factory=list)
 
+    # --- Z-order (document order for faithful reconstruction) ---
+    # Min z-order index per source stage — used by assembler to interleave
+    # generated stage elements with companions/connectors/fixed at the
+    # correct depth.
+    stage_z_orders: List[int] = field(default_factory=list)
+
+    # Per-stage, per-element z-orders: stage_element_z_orders[i][j] is the
+    # source document-order index for element j of stage i. This preserves
+    # the exact interleaving pattern (e.g., 3D overlap in pyramids where
+    # a single stage's elements span multiple z-levels).
+    stage_element_z_orders: List[List[int]] = field(default_factory=list)
+
     # --- Source metadata ---
+    template_source_index: int = 0  # which stage the XML blobs were extracted from
     source_stage_count: int = 0
     slide_width: int = 0
     slide_height: int = 0

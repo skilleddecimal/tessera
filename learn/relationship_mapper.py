@@ -127,6 +127,7 @@ def map_companions(
                 text=comp.element.metadata.get("text_content", ""),
                 per_stage=False,
                 anchor_stage=comp.anchor_stage,
+                z_order=comp.element.index,
             ))
         else:
             specs.append(_build_multi_instance_spec(group))
@@ -152,24 +153,32 @@ def map_connectors(
     if not connectors:
         return []
 
-    # Use the first connector as the template (all connectors between
-    # adjacent stages should be structurally identical)
-    specs = []
-    seen_xml = set()
-
+    # Group connectors by structural similarity, count instances per type.
+    # The instance count tells generation whether to produce N-1 (pair)
+    # or N (per-stage) connectors.
+    hash_to_conns: Dict[int, List[ConnectorRecord]] = {}
     for conn in connectors:
         xml = extract_element_xml(conn.element)
-        # Deduplicate structurally identical connectors
         xml_hash = hash(xml[:200]) if xml else hash(conn.element.index)
-        if xml_hash in seen_xml:
-            continue
-        seen_xml.add(xml_hash)
+        hash_to_conns.setdefault(xml_hash, []).append(conn)
 
+    specs = []
+    for xml_hash, group in hash_to_conns.items():
+        # Sort by element index for consistent ordering
+        group_sorted = sorted(group, key=lambda c: c.element.index)
+        rep = group_sorted[0]
+        xml = extract_element_xml(rep.element)
+        per_z = [c.element.index for c in group_sorted]
+        per_blobs = [extract_element_xml(c.element) for c in group_sorted]
         specs.append(ConnectorSpec(
             xml_blob=xml,
-            from_site=conn.from_site,
-            to_site=conn.to_site,
-            purpose=conn.element.metadata.get("vision_purpose", ""),
+            from_site=rep.from_site,
+            to_site=rep.to_site,
+            purpose=rep.element.metadata.get("vision_purpose", ""),
+            z_order=rep.element.index,
+            source_instance_count=len(group),
+            per_instance_z_orders=per_z,
+            per_instance_blobs=per_blobs,
         ))
 
     return specs
@@ -238,6 +247,7 @@ def map_fixed(
             height=el.bbox.cy,
             purpose=purpose,
             text=el.metadata.get("text_content", ""),
+            z_order=el.index,
         ))
 
     return specs
@@ -392,8 +402,11 @@ def _build_multi_instance_spec(
         progs["adjustment_params"] = fit_property(
             "adjustment_params", adj_list)
 
-    # Use first element for representative size/text
+    # Use first element for representative size/text/z-order
     rep = group_sorted[0].element
+    # Per-instance z-orders: one per source stage, in stage order.
+    # Used by assembler for correct per-instance interleaving.
+    per_z = [c.element.index for c in group_sorted]
     return CompanionSpec(
         xml_blob=extract_element_xml(rep),
         offset_x=avg_ox,
@@ -403,6 +416,8 @@ def _build_multi_instance_spec(
         width=rep.bbox.cx,
         height=rep.bbox.cy,
         text=rep.metadata.get("text_content", ""),
+        z_order=rep.index,
+        per_stage_z_orders=per_z,
     )
 
 

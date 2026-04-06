@@ -124,6 +124,7 @@ def _arc_visual_bbox(
 def extract_smartart_genome(
     slide: Any,
     elements: List[ElementRecord],
+    theme_map: Optional[Dict[str, str]] = None,
 ) -> List[ElementRecord]:
     """Extract SmartArt internal shapes as first-class ElementRecords.
 
@@ -154,14 +155,21 @@ def extract_smartart_genome(
     DSP = 'http://schemas.microsoft.com/office/drawing/2008/diagram'
     A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
 
-    # Scheme color fallbacks for SmartArt shapes
-    _SCHEME_DEFAULTS = {
+    # Scheme color fallbacks for SmartArt shapes — use theme_map first,
+    # fall back to Office defaults when theme is unavailable
+    _SCHEME_FALLBACKS = {
         'dk1': '000000', 'dk2': '44546A', 'lt1': 'FFFFFF', 'lt2': 'E7E6E6',
         'accent1': '4472C4', 'accent2': 'ED7D31', 'accent3': 'A5A5A5',
         'accent4': 'FFC000', 'accent5': '5B9BD5', 'accent6': '70AD47',
         'hlink': '0563C1', 'folHlink': '954F72',
         'tx1': '000000', 'tx2': '44546A', 'bg1': 'FFFFFF', 'bg2': 'E7E6E6',
     }
+
+    def _resolve_scheme(val: str) -> Optional[str]:
+        """Resolve scheme color name to hex using theme_map or fallback."""
+        if theme_map and val in theme_map:
+            return theme_map[val]
+        return _SCHEME_FALLBACKS.get(val)
 
     # Build a mapping from diagram relationship to owning graphicFrame bbox.
     # SmartArt internal shapes use diagram-relative coordinates; we need
@@ -295,8 +303,8 @@ def extract_smartart_genome(
                                     else:
                                         scm = sf.find(f'{{{A}}}schemeClr')
                                         if scm is not None:
-                                            run_info['color'] = _SCHEME_DEFAULTS.get(
-                                                scm.get('val', ''), '333333')
+                                            run_info['color'] = _resolve_scheme(
+                                                scm.get('val', '')) or '333333'
                                 # Font family
                                 latin = rPr.find(f'{{{A}}}latin')
                                 if latin is not None:
@@ -321,7 +329,7 @@ def extract_smartart_genome(
                     else:
                         scheme = solid.find(f'{{{A}}}schemeClr')
                         if scheme is not None:
-                            fill_color = _SCHEME_DEFAULTS.get(
+                            fill_color = _resolve_scheme(
                                 scheme.get('val', ''))
 
                 grad = sp.find(f'.//{{{A}}}gradFill')
@@ -337,7 +345,7 @@ def extract_smartart_genome(
                             else:
                                 scheme = stops[0].find(f'{{{A}}}schemeClr')
                                 if scheme is not None:
-                                    fill_color = _SCHEME_DEFAULTS.get(
+                                    fill_color = _resolve_scheme(
                                         scheme.get('val', ''))
 
                 no_fill = sp.find(f'.//{{{A}}}noFill')
@@ -633,6 +641,7 @@ def build_genome_for_slide(
     slide_w: int,
     slide_h: int,
     slide: Any = None,
+    theme_map: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[ElementRecord], str, List[ElementRecord]]:
     """Build the complete genome for a slide.
 
@@ -644,13 +653,15 @@ def build_genome_for_slide(
         slide_w: Slide width in EMU.
         slide_h: Slide height in EMU.
         slide: python-pptx slide object (for SmartArt extraction). Optional.
+        theme_map: Optional scheme color -> hex mapping from the PPTX theme.
 
     Returns:
         (elements, genome_text, smartart_extra) where elements is the flat
         element list and smartart_extra contains additional SmartArt
         ElementRecords (indices starting after elements).
     """
-    elements = flatten_elements(sp_tree, slide_w, slide_h)
-    smartart_extra = extract_smartart_genome(slide, elements) if slide else []
+    elements = flatten_elements(sp_tree, slide_w, slide_h, theme_map)
+    smartart_extra = extract_smartart_genome(
+        slide, elements, theme_map) if slide else []
     genome_text = build_genome_text(elements, slide_w, slide_h, smartart_extra)
     return elements, genome_text, smartart_extra

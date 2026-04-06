@@ -14,22 +14,23 @@ from detect.types import ElementRecord
 
 def extract_stage_template(
     stages: List[List[ElementRecord]],
-) -> Tuple[List[str], str]:
+) -> Tuple[List[str], str, int]:
     """Extract the clone-ready XML blobs from the representative stage.
 
-    Picks the stage with the most elements (or the first if tied) as
-    the template. Serializes each element's XML to a string.
+    Picks the stage with the median element count as the template.
+    Serializes each element's XML to a string.
 
     Args:
         stages: Ordered stage list from detection.
 
     Returns:
-        (xml_blobs, structural_hash) where xml_blobs is one serialized
-        XML string per element in the template stage, and structural_hash
-        is a fingerprint for roundtrip validation.
+        (xml_blobs, structural_hash, template_source_index) where
+        xml_blobs is one serialized XML string per element,
+        structural_hash is a fingerprint for roundtrip validation,
+        and template_source_index is which stage the blobs came from.
     """
     if not stages:
-        return [], ""
+        return [], "", 0
 
     # Pick the stage with the median element count (most representative)
     # If all equal, pick stage 0 (the "first" in order)
@@ -55,7 +56,31 @@ def extract_stage_template(
         "|".join(hash_parts).encode("utf-8")
     ).hexdigest()[:16]
 
-    return xml_blobs, structural_hash
+    return xml_blobs, structural_hash, template_idx
+
+
+def extract_all_stage_blobs(
+    stages: List[List[ElementRecord]],
+) -> List[List[str]]:
+    """Extract XML blobs from every source stage.
+
+    Each source stage's elements are serialized independently, preserving
+    their unique custom geometry, fills, and effects (Rule 9). Generation
+    uses the closest source stage's blobs for each target stage — this
+    gives exact geometry for roundtrip and the best approximation for
+    extrapolation.
+
+    Args:
+        stages: Ordered stage list from detection.
+
+    Returns:
+        List of blob lists — one inner list per source stage.
+    """
+    all_blobs: List[List[str]] = []
+    for stage in stages:
+        blobs = [_serialize_element_xml(el) for el in stage]
+        all_blobs.append(blobs)
+    return all_blobs
 
 
 def extract_element_xml(el: ElementRecord) -> str:

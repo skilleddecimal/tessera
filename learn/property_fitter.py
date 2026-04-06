@@ -69,9 +69,15 @@ def fit_spatial(
 ) -> Progression:
     """Fit a spatial progression (position or size) that guarantees roundtrip.
 
-    Uses interpolation through original points rather than regression,
-    ensuring that evaluating at the source indices reproduces the exact
-    original values (Rule 10 roundtrip fidelity).
+    Always uses control_points interpolation through original values:
+    - Roundtrip (Rule 10): evaluating at source indices reproduces exact values
+    - Extrapolation: target indices map to source space via
+      t = index * (n_source-1) / (total-1), so all stages distribute
+      within the source envelope — no overflow beyond slide bounds
+
+    Linear fits are NOT used for spatial data because they extrapolate
+    beyond the source range when target_n > source_n, causing stages
+    to overflow the slide.
 
     Args:
         name: Property name (position_x, position_y, size_cx, size_cy).
@@ -86,26 +92,6 @@ def fit_spatial(
                            {"value": values[0] if values else 0},
                            source_values=list(values))
 
-    # Try linear fit first — most common for linear/grid patterns.
-    # Two conditions must hold for roundtrip fidelity (Rule 10):
-    # 1. R² near-perfect (0.9999)
-    # 2. Max residual < 0.05% of value range — catches small-N cases
-    #    where R² is misleadingly high (3 points are almost always linear)
-    prog = _fit_linear(name, values)
-    if prog.r_squared >= 0.9999:
-        val_range = max(values) - min(values)
-        if val_range > 0:
-            max_residual = max(
-                abs(values[i] - (prog.params["intercept"]
-                                 + prog.params["slope"] * i))
-                for i in range(len(values)))
-            if max_residual / val_range < 0.0005:
-                return prog
-        else:
-            return prog  # All same value, linear is fine
-
-    # If linear isn't near-perfect, store as control points
-    # for interpolation (guarantees roundtrip)
     return Progression(
         name, "control_points",
         {"points": list(values), "n_source": n_stages},
