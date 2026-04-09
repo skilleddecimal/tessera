@@ -1,108 +1,148 @@
-# InfographAI — Universal Infographic Pipeline
+# InfographAI — Universal Slide Understanding & Generation
 
 ## Goal
 
-Automatically detect the infographic regardless of how it is built (opaque, 3D, etc), how it is grouped, how it is named, how it is companioned. Then learn it correctly and finally render it with all the original shapes and groups, alignment, rotation — only scaling all to accommodate addition or removal of stages. This needs to be universal across any type, even ones unseen.
+Given any PowerPoint slide, automatically understand its structure — what repeats, what's anchored, what links, what's independent — then allow a user to modify any aspect of it (add/remove repeat units, change text, colors, layout, animations) and produce pixel-perfect output. The system is slide-agnostic: it works on infographics, diagrams, photo layouts, text-heavy slides, and anything else.
 
 ---
 
-## The 13 Rules
+## The Rules
 
-### DETECT
+### UNDERSTAND
 
 #### Rule 1: Unified Element Space
 
 Every element on the slide — sp, grpSp, cxnSp, pic, graphicFrame, regardless of nesting depth — is resolved to a single flat list with slide-space bounding boxes. Group transforms are composed through the full nesting chain (matrix multiplication of offset, scale, rotation, flip at each level). The XML tree is preserved as metadata but all geometric decisions operate on this flat, unified space.
 
-#### Rule 2: Stages are the Grouping that Maximizes Pattern Quality
+#### Rule 2: Relationships, Not Types
 
-The system generates candidate groupings by trying multiple similarity measures — structural fingerprint, area ratio, aspect ratio, child count, preset geometry, custom path signature. For each similarity measure, it clusters elements and scores the resulting spatial pattern (linear fit R², radial fit R², grid fit R², spacing regularity). The grouping with the highest combined similarity × pattern score wins. "Similar" is not predefined — it is whatever produces the strongest spatial pattern on this specific slide.
+The system discovers spatial relationships between elements:
+- **similar_to**: Elements that share structural properties (shape, size, style)
+- **anchored_to**: Elements with consistent spatial offset from another element
+- **links**: Elements positioned between two other elements
+- **contains / contained_by**: Spatial containment relationships
+- **scales_with**: Elements whose properties track another element's bounds
+- **independent**: No spatial relationship to any other element
 
-#### Rule 3: Role Classification by Spatial Relationship
+These relationships are discovered from measurement, not assumed from content.
 
-Once stages are identified, every remaining element is classified by its geometric relationship to the stage set:
+#### Rule 3: Geometry Proposes, Vision Selects
 
-- **Stage-anchored**: Consistent offset from one specific stage across all instances — companion (label, icon, callout)
-- **Inter-stage**: Positioned between two adjacent stages with consistent relative placement — connector or bridge element
-- **Global**: Positioned relative to the bounding box of all stages as a group — fixed (title, background, frame)
-- **Unrelated**: No consistent geometric relationship to any stage — fixed/decorative
-
-Classification uses spatial statistics (offset vectors, overlap ratios, containment), never names, tags, or XML position.
+Geometry exhaustively generates all valid candidate groupings from structural similarity. Vision evaluates which grouping best represents the slide's repeating pattern. This is constrained selection (multiple-choice), not open-ended generation. Vision cannot hallucinate a grouping that is geometrically impossible.
 
 #### Rule 4: Score, Don't Branch
 
-Detection runs one selection algorithm that evaluates all candidate groupings against all pattern models (linear, radial, grid, freeform). Every combination is scored. The highest score wins. There are no if/else strategy chains. There are no fallback paths. If a new pattern type needs support, it is added as a new pattern model to score against — never as a new branch in the selection logic.
+All candidate groupings are evaluated against all pattern models (linear, radial, grid, tree, freeform). Every combination is scored. The highest score wins. There are no if/else strategy chains. There are no fallback paths. If a new pattern type needs support, it is added as a new pattern model to score against.
+
+#### Rule 5: Four Layers of Confidence
+
+1. **Pre-Constrained Vision**: Selects from geometrically valid candidates
+2. **Structural Invariants**: Hard constraints validate the selection — reject and re-query on failure
+3. **Multi-Model Consensus**: Second vision model only when confidence is low or constraints conflict
+4. **Ambiguity Declaration**: When multiple valid interpretations exist, report all options with confidence — never silently guess
+
+### ROLES
+
+Every element is classified into exactly one role:
+
+- **repeat_unit**: Part of a repeating set with a spatial rule. Scalable.
+- **anchor**: Positioned relative to a specific repeat unit (label, icon, description). Per-unit or specific-unit.
+- **link**: Bridges two repeat units (arrow, connector, line).
+- **dependent**: Exists once but adapts when the pattern scales (container, bracket, progress bar).
+- **independent**: Fixed position, doesn't change regardless of pattern (title, subtitle, background, logo, decorator).
+
+A slide with no repeating pattern has zero repeat_units — everything is independent. The system still works for text/color/property modifications.
 
 ### LEARN
 
-#### Rule 5: Learn Every Varying Property
+#### Rule 6: Learn Every Varying Property
 
-For every property across the ordered stage set, measure how it changes:
+For every property across the ordered repeat units, measure how it changes:
+- **Constant**: Same value across all units — store value once
+- **Monotonic progression**: Increases/decreases systematically — store as fitted function
+- **Repeating pattern**: Cycles — store cycle values and period
+- **Irregular**: No detectable pattern — store raw values as control points for interpolation
 
-- **Constant**: Same value across all stages — store value once
-- **Monotonic progression**: Increases or decreases systematically — store as fitted function (linear, geometric, piecewise)
-- **Repeating pattern**: Cycles (e.g., alternating colors, alternating offsets) — store cycle values and period
-- **Irregular**: No detectable pattern — store raw per-stage values as control points for interpolation
+This applies to position, size, color, rotation, gradient angle, effect intensity, font size, opacity, animation delay — any measurable property.
 
-This applies to position, size, color, rotation, gradient angle, effect intensity, font size, opacity — any measurable property.
+#### Rule 7: Relationships as Relative Offsets
 
-#### Rule 6: Relationships as Relative Offsets
+Anchor positions are stored as offset vectors from their repeat unit's center, normalized by unit size. Link endpoints are stored as unit index references plus connection site. Dependent elements store their tracking relationship to the pattern's bounding box. Independent elements store absolute or slide-relative position. All relationships survive scaling because they are relative.
 
-Companion positions are stored as offset vectors from their anchor stage's center, normalized by stage size. Connector endpoints are stored as stage index references plus connection site. Inter-stage elements store fractional position between their two anchor stages. Global elements store position relative to the stage group's bounding box. All relationships survive scaling because they are relative, not absolute.
+#### Rule 8: Self-Sufficient Learned Model
 
-#### Rule 7: Self-Sufficient Learned Model
-
-The output of learning is a complete, serializable specification that contains everything needed to generate at any stage count. It includes: stage template (cloneable element tree), spatial pattern (fitted functions for position/size per axis), relationship map (companion/connector/fixed with relative offsets), property progressions (per Rule 5), source stage count, and slide dimensions. No re-reading the source slide. No re-running detection.
+The output of learning is a complete, serializable specification containing everything needed to generate at any repeat count. It includes: unit template (cloneable element tree), spatial pattern (fitted functions), relationship map (anchors/links/dependents with relative offsets), property progressions, animation sequence template, media registry, source repeat count, and slide dimensions. No re-reading the source slide. No re-running detection.
 
 ### GENERATE
 
-#### Rule 8: Clone and Transform
+#### Rule 9: Clone and Transform
 
-New stages are created by deepcopy of source stage elements. Position and size are set by evaluating the learned spatial pattern at the target stage index. Custom geometry vertices scale proportionally with the bounding box — no vertices are added, removed, or repositioned beyond proportional scaling. For properties with learned progressions (Rule 5), the value is interpolated/extrapolated for the new stage index. No property is invented — every value traces back to source data.
+New repeat units are created by deepcopy of source unit elements. Position and size are set by evaluating the learned spatial pattern at the target index. Custom geometry vertices scale proportionally. For properties with learned progressions, the value is interpolated/extrapolated. No property is invented — every value traces back to source data.
 
-#### Rule 9: Preserve Everything Except Position and Size
+#### Rule 10: Preserve Everything Except What's Explicitly Changed
 
-Original geometry (preset type, custom paths, adj params), fills, gradients, effects, shadows, 3D properties, text content, text formatting, rotation, z-order, and group hierarchy are preserved exactly as cloned. Group bounds update as a consequence of child repositioning. Text may scale as a consequence of shape resizing. But no visual property is altered, added, or removed independent of the position/size change.
+Original geometry, fills, gradients, effects, shadows, 3D properties, text content, text formatting, rotation, z-order, group hierarchy, media, and animations are preserved exactly as cloned. Only position, size, and user-requested overrides are modified. At the source repeat count (roundtrip), the output is element-for-element identical to the source.
 
-#### Rule 10: Complete Categorical Output
+#### Rule 11: Complete Output
 
-Every element category present in the source appears in the output at the correct count for the target. Stages scale to target count. Each stage's companions appear with it. Connectors exist between each adjacent stage pair. Fixed/global elements appear once, unchanged. At the source stage count (roundtrip), the output is element-for-element identical to the source within floating-point precision.
+Every element present in the source appears in the output:
+- Repeat units scale to target count
+- Anchors appear with their unit (per-unit anchors scale, specific-unit anchors stay)
+- Links exist between each adjacent unit pair
+- Dependents adapt to the new pattern bounds
+- Independents appear once, unchanged (unless user-modified)
+- Animations regenerate with correct timing for the new count
+- Media relationships are duplicated for cloned elements
 
 ### PROCESS
 
-#### Rule 11: No Type Knowledge in Code
+#### Rule 12: No Type Knowledge in Code
 
 No infographic type name — "pyramid", "funnel", "chevron", "radial", "timeline", "cycle", "hierarchy", "matrix", "venn", "gauge", "flowchart" — appears in detection, learning, or generation code. Not in variable names, function names, comments, or string literals. The system discovers patterns, it does not recognize types.
 
-#### Rule 12: All Decisions from the Slide's Own Data
+#### Rule 13: All Decisions from the Slide's Own Data
 
-Every decision boundary is derived from the current slide's measurements — relative ratios, statistical distributions, optimization scores. No numeric constant appears in detection logic unless it is a mathematical identity (pi, sqrt(2), >=2 elements required for a pattern, >=3 points required for curve fitting). If a number was chosen because "it worked for template X," it violates this rule.
+Every decision boundary is derived from the current slide's measurements — relative ratios, statistical distributions, optimization scores. No numeric constant appears in detection logic unless it is a mathematical identity (pi, sqrt(2), >=2 elements required for a pattern, >=3 points required for curve fitting).
 
-#### Rule 13: Honest Confidence Reporting
+#### Rule 14: Honest Confidence Reporting
 
-The system reports a confidence score for every detection. When multiple candidate groupings score within a close margin, the system presents the alternatives rather than silently picking one. Learning never proceeds on uncertain detection without confirmation. The system would rather say "I'm not sure" than silently learn the wrong structure.
+The system reports confidence for every detection. When multiple valid interpretations exist, the system presents alternatives rather than silently picking one. Learning never proceeds on uncertain detection without confirmation. The system says "I'm not sure" rather than silently learning the wrong structure.
 
 ---
 
-## Genome System (Parallel)
+## Enriched Element Model
 
-The genome is an independent enrichment layer that catalogues every OOXML property on every element across 6 layers:
+The core data structure is the **EnrichedElement** — a single object per element carrying everything:
 
-1. **Geometry**: position, size, rotation, flip, coordinate space transforms, nesting depth
-2. **Shape Definition**: preset geometry + adj params, custom geometry paths, custom connection sites
-3. **Visual Properties**: fills (solid, gradient, pattern, blip, tile), outline, effects (shadow, glow, reflection, softEdge, effectDag), 3D camera (preset, fov, rotation), 3D shape (extrusion, bevel, contour, material, lighting)
-4. **Text**: body properties (anchor, vertical, wrap, autofit, insets, warp), per-paragraph (alignment, spacing, indent, bullet), per-run (font, size, bold, italic, color, underline, kerning)
-5. **Relationships**: role, stage membership, connectivity, similarity group, spatial anchoring
-6. **Slide-Level**: slide size, background, spTree root xfrm, animations (per-element timing), transitions, placeholders, rare types (AlternateContent, OLE, ink, SVG as opaque blobs)
+1. **From XML**: Full OOXML blob, bounding box, tag, preset, fills, outline, effects, 3D, text, media, animation, z-order, group chain
+2. **From Similarity Analysis**: Similarity group membership, structural fingerprint
+3. **From Vision**: Role, purpose, pattern membership, unit index, relationships to other elements
+4. **From Geometry Validation**: Verified spatial position, measured offsets, fitted pattern index
 
-The genome runs alongside the core system but never gates detection, learning, or generation. The core system can operate fully without the genome. The genome feeds future capabilities (style transfer, animation remapping, theme extraction) without introducing dependencies into the core pipeline.
+One data structure flows through the entire pipeline. Each phase enriches it. None discards information from previous phases.
+
+---
+
+## Pipeline
+
+```
+Ingest → Genome → Similarity → Vision (selects) → Constraints → Consensus → Enriched Elements → Learn → Generate
+```
 
 ---
 
 ## Development Constraints
 
-- Every fix must be generic. If a new template fails, the fix must improve the algorithm itself, never add a template-specific branch.
-- No hardcoded thresholds derived from specific templates. All decision boundaries come from the slide's own data.
-- Grep the codebase for infographic type names before every commit. Any match is a violation.
-- Roundtrip test (N stages in, generate N stages out) must produce identical output for every template. This is the fundamental correctness test.
+- Every fix must be generic. Never add a template-specific branch.
+- No hardcoded thresholds derived from specific templates.
+- Grep the codebase for infographic type names before every commit.
+- Roundtrip test (source count in, generate source count out) must produce identical output.
 - The system must report what it detected, what it learned, and what confidence it has. Silent failures are bugs.
+- Build detection fully before learn. Build learn fully before generate.
+
+---
+
+## Test Files
+
+Single-slide: f1, f2, f3, t1, t3, t4, circular_test, Pyramid1, Pyramid2 (D:/Infotrain/Upload/)
+Multi-slide: Corporate Strategies Infographic, SWOT Analysis (D:/Infotrain/Upload/Fortest/)
