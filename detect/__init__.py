@@ -1,11 +1,17 @@
 """Detection pipeline — understand slide structure.
 
 Public API:
-    detect_slide(pptx_bytes, slide_index) -> DetectionResult
+    ingest_slide(pptx_bytes, slide_index) -> SlideData
+    flatten_slide(slide_data) -> List[FlatElement]
+    extract_genome(elements, slide_data) -> List[GenomeElement]
 """
 
 from .types import (
-    SlideData, FlatElement, GenomeElement, EnrichedElement,
-    DetectionResult, BBox, VisionResult,
+    SlideData, ThemeData, FlatElement, GenomeElement, EnrichedElement,
+    DetectionResult, BBox, VisionResult, ColorRef, FillInfo, OutlineInfo,
+    TextInfo, TextParagraph, TextRun, EffectsInfo, AnimationEffect,
+    VisualPath, PathSegment, BulletInfo,
 )
 from .ingest import ingest_slide
+from .flatten import flatten_slide
+from .genome import extract_genome
