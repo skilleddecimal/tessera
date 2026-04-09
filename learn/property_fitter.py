@@ -140,11 +140,36 @@ def evaluate_progression(
         if total <= 1 or n_source <= 1:
             return points[0]
         t = index * (n_source - 1) / (total - 1)
-        # Numeric points interpolate; non-numeric use nearest
-        if points and isinstance(points[0], (int, float)):
+
+        # Cycle-based evaluation for periodic/alternating patterns
+        # (Rule 5: repeating patterns). Uses modular indexing to extend
+        # the pattern to any N, preserving the alternation.
+        use_cycle = (
+            getattr(prog, 'interpolation_mode', '') == 'cycle'
+            or getattr(prog, 'variation_type', '') == 'periodic'
+        )
+        if use_cycle:
+            cycle_idx = index % len(points)
+            return points[cycle_idx]
+
+        # R9: Discrete property handling — use nearest-neighbor for
+        # progressions tagged as discrete or categorical (e.g., rotation
+        # flips, boolean flags, color accents). Interpolation between
+        # discrete states produces invalid intermediate values.
+        use_nearest = (
+            getattr(prog, 'interpolation_mode', '') == 'nearest'
+            or getattr(prog, 'variation_type', '') in ('discrete', 'categorical')
+        )
+
+        if use_nearest:
+            # Snap to nearest source value
+            nearest = round(t)
+            nearest = max(0, min(nearest, len(points) - 1))
+            return points[nearest]
+        elif points and isinstance(points[0], (int, float)):
             return _interpolate(points, t)
         else:
-            # Nearest-neighbor for non-numeric (colors, strings)
+            # Non-numeric: always nearest-neighbor
             nearest = round(t)
             nearest = max(0, min(nearest, len(points) - 1))
             return points[nearest]

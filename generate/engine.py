@@ -32,7 +32,23 @@ from .xml_ops import (
     apply_text_content,
     apply_font_size,
     apply_font_color,
+    apply_font_family,
+    apply_font_bold,
+    apply_font_italic,
+    apply_outline_width,
+    apply_outline_color,
+    apply_outline_dash,
+    apply_opacity,
+    apply_gradient_stops,
+    apply_gradient_angle,
+    apply_shadow_blur,
+    apply_effect_shadow,
+    apply_effect_glow,
+    apply_effect_reflection,
+    apply_effect_soft_edge,
+    apply_adjustment_params,
     scale_custom_geometry,
+    scale_3d_properties,
 )
 from .relationships import (
     generate_companions,
@@ -51,6 +67,7 @@ def generate_elements(
     List[etree._Element],         # companion elements
     List[etree._Element],         # connector elements
     List[etree._Element],         # fixed elements
+    List[str],                     # companion group ids
 ]:
     """Generate all slide elements from template + contract.
 
@@ -138,8 +155,30 @@ def generate_elements(
 
         stage_groups.append(elements)
 
+    # --- R17: Generate nested pattern elements ---
+    # When a stage contains a nested infographic (e.g., a matrix inside
+    # a timeline stage), generate the nested elements and append them
+    # to the parent stage's element group.
+    if spec.nested_templates:
+        for parent_idx, nested_spec in spec.nested_templates.items():
+            if parent_idx < len(stage_groups) and nested_spec.source_stage_count >= 2:
+                # Build a minimal contract for the nested pattern
+                nested_contract = GenerationContract(
+                    stage_count=nested_spec.source_stage_count,
+                    stages=[StageContent(index=j)
+                            for j in range(nested_spec.source_stage_count)],
+                )
+                nested_groups, nested_comp, nested_conn, nested_fixed, _ = generate_elements(
+                    nested_spec, nested_contract, theme_map=theme_map)
+                # Flatten nested elements into the parent stage group
+                for ng in nested_groups:
+                    stage_groups[parent_idx].extend(ng)
+                stage_groups[parent_idx].extend(nested_comp)
+                stage_groups[parent_idx].extend(nested_conn)
+                stage_groups[parent_idx].extend(nested_fixed)
+
     # --- 2. Generate companion elements (via relationships module) ---
-    companion_elements = generate_companions(
+    companion_elements, companion_group_ids = generate_companions(
         spec, contract, stage_positions, theme_map=theme_map,
         hex_to_scheme=hex_to_scheme)
 
@@ -152,7 +191,7 @@ def generate_elements(
     fixed_elements = generate_fixed(
         spec, contract, group_bbox)
 
-    return stage_groups, companion_elements, connector_elements, fixed_elements
+    return stage_groups, companion_elements, connector_elements, fixed_elements, companion_group_ids
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +303,8 @@ def _apply_element_progressions(
                 sy = new_cy / orig_cy
                 if abs(sx - 1.0) > 0.001 or abs(sy - 1.0) > 0.001:
                     scale_custom_geometry(el, sx, sy)
+                    # R15: Scale 3D properties proportionally
+                    scale_3d_properties(el, sx, sy)
             apply_xfrm(el, new_x, new_y, new_cx, new_cy, rot_to_apply)
         else:
             rot_to_apply = new_rot if new_rot is not None else None
@@ -286,6 +327,15 @@ def _apply_stage_properties(
     """Apply property progressions and contract overrides to stage elements."""
     # Property overrides from contract take precedence
     overrides = contract.property_overrides
+
+    # R8: Skip element_rotation when per-element rotation progressions exist.
+    # Per-element progressions (in _apply_element_progressions) already handle
+    # rotation individually. Applying element_rotation here too would double-
+    # rotate the elements.
+    has_per_el_rotation = (
+        spec.element_progressions and
+        any(ep.get('rotation') for ep in spec.element_progressions)
+    )
 
     # Fill color — use accent sequence when available to avoid interpolation
     # artifacts (duplicate colors when expanding past source stage count)
@@ -314,6 +364,86 @@ def _apply_stage_properties(
     if font_color is not None:
         for el in elements:
             apply_font_color(el, str(font_color))
+
+    # R8: Element rotation — only apply stage-level rotation when
+    # per-element rotation progressions don't exist
+    if not has_per_el_rotation:
+        elem_rot = _resolve_property(
+            "element_rotation", spec, contract, stage_index, total_stages)
+        if elem_rot is not None:
+            for el in elements:
+                xfrm = el.find('.//' + '{http://schemas.openxmlformats.org/drawingml/2006/main}xfrm')
+                if xfrm is not None:
+                    xfrm.set('rot', str(int(float(elem_rot) * 60000)))
+
+    # --- Orphaned progressions: only apply when scaling (Rule 9 safety) ---
+    if total_stages != spec.source_stage_count:
+        # Font family
+        font_family = _resolve_property("font_family", spec, contract, stage_index, total_stages)
+        if font_family is not None:
+            for el in elements:
+                apply_font_family(el, str(font_family))
+
+        # Font bold
+        font_bold = _resolve_property("font_bold", spec, contract, stage_index, total_stages)
+        if font_bold is not None:
+            for el in elements:
+                apply_font_bold(el, bool(font_bold))
+
+        # Font italic
+        font_italic = _resolve_property("font_italic", spec, contract, stage_index, total_stages)
+        if font_italic is not None:
+            for el in elements:
+                apply_font_italic(el, bool(font_italic))
+
+        # Outline properties
+        for prop, fn in [("outline_width", apply_outline_width),
+                         ("outline_color", apply_outline_color),
+                         ("outline_dash", apply_outline_dash)]:
+            val = _resolve_property(prop, spec, contract, stage_index, total_stages)
+            if val is not None:
+                for el in elements:
+                    fn(el, val)
+
+        # Opacity
+        opacity = _resolve_property("opacity", spec, contract, stage_index, total_stages)
+        if opacity is not None:
+            for el in elements:
+                apply_opacity(el, float(opacity))
+
+        # Gradient stops
+        grad_stops = _resolve_property("gradient_stops", spec, contract, stage_index, total_stages)
+        if grad_stops is not None:
+            for el in elements:
+                apply_gradient_stops(el, grad_stops)
+
+        # Gradient angle
+        grad_angle = _resolve_property("gradient_angle", spec, contract, stage_index, total_stages)
+        if grad_angle is not None:
+            for el in elements:
+                apply_gradient_angle(el, float(grad_angle))
+
+        # Shadow blur (standalone blurRad progression)
+        shadow_blur = _resolve_property("shadow_blur", spec, contract, stage_index, total_stages)
+        if shadow_blur is not None:
+            for el in elements:
+                apply_shadow_blur(el, int(shadow_blur))
+
+        # Effects
+        for prop, fn in [("effect_shadow", apply_effect_shadow),
+                         ("effect_glow", apply_effect_glow),
+                         ("effect_reflection", apply_effect_reflection),
+                         ("effect_softEdge", apply_effect_soft_edge)]:
+            val = _resolve_property(prop, spec, contract, stage_index, total_stages)
+            if val is not None:
+                for el in elements:
+                    fn(el, val)
+
+        # Adjustment params
+        adj = _resolve_property("adjustment_params", spec, contract, stage_index, total_stages)
+        if adj is not None:
+            for el in elements:
+                apply_adjustment_params(el, adj)
 
 
 def _element_has_text(element: etree._Element) -> bool:

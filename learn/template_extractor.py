@@ -88,6 +88,105 @@ def extract_element_xml(el: ElementRecord) -> str:
     return _serialize_element_xml(el)
 
 
+def extract_group_structure(
+    stages: List[List[ElementRecord]],
+) -> List[List[Tuple[str, List[int], Dict[str, Any]]]]:
+    """Extract group membership structure for each stage.
+
+    For each stage, identifies which elements share a parent grpSp
+    container. Elements inside the same group get the same group_key.
+    Elements with no group parent (direct children of spTree) get no
+    group entry.
+
+    The group_key is derived from the group's structural fingerprint
+    so the same group role across different stages shares a key.
+
+    Returns:
+        Per-stage list of (group_key, [blob_indices], xfrm_data) tuples.
+        xfrm_data contains {"rotation": float_deg, "flip_h": bool, "flip_v": bool}.
+        Empty list for stages with no groups.
+    """
+    all_structures: List[List[Tuple[str, List[int], Dict[str, Any]]]] = []
+
+    for stage in stages:
+        # Map: id(immediate_parent_grpSp) → list of (blob_index, element)
+        group_map: Dict[int, List[int]] = {}
+        parent_el_map: Dict[int, Any] = {}  # id(parent) → parent element
+        ungrouped: List[int] = []
+
+        for j, el in enumerate(stage):
+            if el.group_chain:
+                # The immediate parent grpSp is the last element in chain
+                parent = el.group_chain[-1]
+                parent_id = id(parent)
+                parent_el_map[parent_id] = parent
+                group_map.setdefault(parent_id, []).append(j)
+            else:
+                ungrouped.append(j)
+
+        if not group_map:
+            all_structures.append([])
+            continue
+
+        # Build stable group keys from member count + sorted blob indices
+        # This key is stage-independent: same structural group across
+        # different stages will have the same member count and order.
+        groups: List[Tuple[str, List[int], Dict[str, Any]]] = []
+        for parent_id, members in group_map.items():
+            # Key: "g<member_count>_<relative_position>" — identifies the
+            # group role by how many elements it contains and where it sits
+            # within the stage's element list
+            key = f"g{len(members)}_{members[0]}"
+            xfrm_data = _read_group_xfrm(parent_el_map[parent_id])
+            groups.append((key, members, xfrm_data))
+
+        # Sort groups by first member index for consistency
+        groups.sort(key=lambda g: g[1][0])
+        all_structures.append(groups)
+
+    return all_structures
+
+
+def _read_group_xfrm(grp_el) -> Dict[str, Any]:
+    """Read rotation and flip from a grpSp's xfrm.
+
+    Args:
+        grp_el: The grpSp lxml element.
+
+    Returns:
+        {"rotation": float_deg, "flip_h": bool, "flip_v": bool}
+    """
+    result: Dict[str, Any] = {"rotation": 0.0, "flip_h": False, "flip_v": False}
+    try:
+        from lxml import etree
+        ns_a = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+        grp_sp_pr = grp_el.find(f'{{{ns_a}}}grpSpPr')
+        if grp_sp_pr is None:
+            # Try p:grpSpPr namespace
+            ns_p = 'http://schemas.openxmlformats.org/presentationml/2006/main'
+            grp_sp_pr = grp_el.find(f'{{{ns_p}}}grpSpPr')
+        if grp_sp_pr is None:
+            return result
+
+        xfrm = grp_sp_pr.find(f'{{{ns_a}}}xfrm')
+        if xfrm is None:
+            return result
+
+        rot_str = xfrm.get('rot', '0')
+        try:
+            rot_emu = int(rot_str)
+            result["rotation"] = rot_emu / 60000.0
+        except (ValueError, TypeError):
+            pass
+
+        result["flip_h"] = xfrm.get('flipH', '0') in ('1', 'true')
+        result["flip_v"] = xfrm.get('flipV', '0') in ('1', 'true')
+    except Exception:
+        pass
+
+    return result
+
+
 def _serialize_element_xml(el: ElementRecord) -> str:
     """Serialize an element's XML to a UTF-8 string.
 

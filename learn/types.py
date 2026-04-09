@@ -32,6 +32,16 @@ class Progression:
     r_squared: float = 1.0  # fit quality (1.0 = perfect)
     source_values: List[Any] = field(default_factory=list)  # original per-stage values
 
+    # R1: Variation taxonomy — classifies what kind of variation this is
+    # continuous (smoothly varying numeric), discrete (categorical jumps like
+    # 180° flip), categorical (unordered labels/colors)
+    variation_type: str = ""  # continuous, discrete, categorical, ""=auto
+
+    # R9: Interpolation mode — how to evaluate between control points
+    # interpolate (default linear interpolation), nearest (snap to closest
+    # source value — critical for discrete flips like 0°→180°)
+    interpolation_mode: str = ""  # interpolate, nearest, ""=auto
+
 
 @dataclass
 class CompanionSpec:
@@ -53,6 +63,38 @@ class CompanionSpec:
     # stage, in stage order. Used by assembler to interleave each instance
     # at its correct depth rather than computing z_offset from a single rep.
 
+    # R2: Invariant map — flags for properties that should NOT scale
+    aspect_locked: bool = False   # True = maintain width/height ratio
+    size_invariant: bool = False  # True = never scale this companion's size
+
+    # R3: Size policy — how this companion's size relates to its stage
+    size_policy: str = "scale"  # scale, fixed, clamp
+    min_width: int = 0    # minimum width in EMU (0 = no min)
+    min_height: int = 0   # minimum height in EMU (0 = no min)
+    max_width: int = 0    # maximum width in EMU (0 = no max)
+    max_height: int = 0   # maximum height in EMU (0 = no max)
+
+    # R4: Anchor mode — how position is determined
+    anchor_mode: str = "offset"  # offset, absolute, hybrid
+
+    # R5: Companion group — companions that move/scale as a unit
+    group_id: str = ""  # empty = ungrouped
+
+    # R6: Presence rule — when this companion appears
+    presence_rule: str = "always"  # always, first_only, last_only, range
+
+    # R7: Text sequence type — how text content is generated for new stages
+    text_type: str = ""  # numeric, alphabetic, ordinal, descriptive, ""=unknown
+
+    # Rotation in degrees (absolute, composed through groups)
+    rotation: float = 0.0
+
+    # Per-instance XML blobs — one per source instance, in stage order.
+    # When non-empty, generation picks the closest source blob for each
+    # target stage (modular mapping) instead of always cloning xml_blob.
+    # This preserves instance-specific details (icons, accent colors in XML).
+    per_instance_blobs: List[str] = field(default_factory=list)
+
 
 @dataclass
 class ConnectorSpec:
@@ -73,6 +115,12 @@ class ConnectorSpec:
     # get narrower at higher layers). On roundtrip, use blob[i] directly.
     # On scaling, use closest source instance's blob.
 
+    # R18: Connector path properties — learned from source XML
+    path_type: str = "straight"  # straight, bent, curved
+    line_width: Optional[int] = None   # line width in EMU
+    line_dash: Optional[str] = None    # preset dash style
+    line_color: Optional[str] = None   # hex color
+
 
 @dataclass
 class FixedSpec:
@@ -88,6 +136,10 @@ class FixedSpec:
     purpose: str = ""  # title, subtitle, background, decorative, etc.
     text: str = ""    # representative text content
     z_order: int = 0  # source document order for z-ordering
+
+    # R16: Hub element — a central/anchor element that other stages
+    # orbit around or connect through (e.g., center of a radial diagram)
+    is_hub: bool = False
 
 
 @dataclass
@@ -166,6 +218,35 @@ class TemplateSpec:
     slide_height: int = 0
     detection_confidence: float = 0.0
     vision_purposes: Dict[int, str] = field(default_factory=dict)
+
+    # R11: Growth/removal strategy — from VisionHints
+    growth_direction: str = ""    # append_right, append_bottom, append_clockwise, etc.
+    scale_down_strategy: str = ""  # remove_last, remove_first, etc.
+
+    # R13: Gap/spacing progression — inter-stage gaps as a progression
+    primary_axis: str = ""  # horizontal, vertical, diagonal, radial
+    gap_pattern: Optional[Progression] = None
+
+    # R14: Overlap ratios — per-adjacent-pair overlap as fraction of stage size
+    # Positive = overlap, negative = gap. Length = source_stage_count - 1.
+    overlap_ratios: List[float] = field(default_factory=list)
+
+    # --- Stage container group (outer grpSp wrapping all stages) ---
+    # When all stages share a common ancestor group (e.g., a rotated
+    # container), its rotation is stored here so generation can reconstruct
+    # the wrapper for N+/N- output.  0.0 = no container (or no rotation).
+    stage_container_rotation: float = 0.0
+
+    # --- Group structure (for N+/N- grpSp reconstruction) ---
+    # Per-stage list of group membership info. Each entry describes how
+    # elements within a stage are grouped into grpSp containers.
+    # Format: list of (group_key, [blob_indices], xfrm_data) tuples per stage.
+    # group_key is a hashable identifier shared across stages for the same
+    # group role. blob_indices are the element indices within that stage.
+    # xfrm_data holds {"rotation": float_deg, "flip_h": bool, "flip_v": bool}
+    # for the inner group's own transform (independent of the outer container).
+    # When empty, N+/N- outputs flat sp elements (backward compatible).
+    stage_group_structure: List[List[Tuple[str, List[int], Dict[str, Any]]]] = field(default_factory=list)
 
     # --- Nested patterns ---
     nested_patterns: List[Dict[str, Any]] = field(default_factory=list)

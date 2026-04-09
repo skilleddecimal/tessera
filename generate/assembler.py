@@ -41,6 +41,7 @@ def build_sp_tree(
     fixed_elements: List[etree._Element],
     original_sp_tree: Optional[etree._Element] = None,
     spec: Optional[TemplateSpec] = None,
+    companion_group_ids: Optional[List[str]] = None,
 ) -> etree._Element:
     """Assemble all generated elements into a single spTree.
 
@@ -75,7 +76,10 @@ def build_sp_tree(
             stage_element_groups, companion_elements,
             connector_elements, fixed_elements)
 
-    # Standard path for scaling (target_n != source_n)
+    # R10 (Structural Fidelity): For scaling, z-order interleaving
+    # preserves the source's visual layering. When group structure
+    # metadata is available, elements are wrapped in grpSp containers
+    # to preserve selection behavior and group transforms.
     sp_tree = _create_sp_tree_shell(original_sp_tree)
 
     if spec and spec.stage_z_orders:
@@ -86,6 +90,19 @@ def build_sp_tree(
         _append_role_order(
             sp_tree, stage_element_groups, companion_elements,
             connector_elements, fixed_elements)
+
+    # Wrap stage elements in groups. When a container rotation exists,
+    # _wrap_stage_container handles both inner per-stage groups AND the
+    # outer rotated container in one pass (avoids nested identity-mapping
+    # complications). Otherwise, _wrap_stage_groups handles per-stage groups.
+    if spec and spec.stage_container_rotation != 0.0:
+        _wrap_stage_container(sp_tree, stage_element_groups, spec)
+    elif spec and spec.stage_group_structure:
+        _wrap_stage_groups(sp_tree, stage_element_groups, spec)
+
+    # Wrap companion elements that shared a container group in the source
+    if companion_group_ids and any(companion_group_ids):
+        _wrap_companion_groups(sp_tree, companion_elements, companion_group_ids)
 
     return sp_tree
 
@@ -461,6 +478,622 @@ def _append_z_ordered(
     tagged.sort(key=lambda x: x[0])
     for _, el in tagged:
         sp_tree.append(el)
+
+
+# ---------------------------------------------------------------------------
+#  Group wrapping — reconstruct grpSp containers for N+/N-
+# ---------------------------------------------------------------------------
+
+def _inverse_rotate_into_group(
+    members: List[etree._Element],
+    rot_deg: float,
+) -> Tuple[int, int, int, int]:
+    """Inverse-rotate children from parent-local space into group-local space.
+
+    When a group has its own rotation, children are positioned in the
+    parent's coordinate space (which includes the group rotation composed
+    through). To reconstruct the group, we need to inverse-rotate child
+    positions around the group's center to find where they sit in the
+    group's local (pre-rotation) space.
+
+    Modifies member xfrms in-place. Returns (grp_x, grp_y, grp_cx, grp_cy)
+    for the group's local bounding box.
+    """
+    import math
+    from .xml_ops import get_xfrm_values, apply_xfrm
+
+    rot_rad = math.radians(rot_deg)
+    cos_r = math.cos(rot_rad)
+    sin_r = math.sin(rot_rad)
+
+    # Read positions from members
+    slide_data = []
+    for el in members:
+        vals = get_xfrm_values(el)
+        slide_data.append(vals)
+
+    valid = [sd for sd in slide_data if sd is not None]
+    if not valid:
+        return (0, 0, 1, 1)
+
+    # Initial pivot: center of bounding box
+    s_min_x = min(sd[0] for sd in valid)
+    s_min_y = min(sd[1] for sd in valid)
+    s_max_x = max(sd[0] + sd[2] for sd in valid)
+    s_max_y = max(sd[1] + sd[3] for sd in valid)
+    pivot_x = (s_min_x + s_max_x) / 2.0
+    pivot_y = (s_min_y + s_max_y) / 2.0
+
+    # Iterate: inverse-rotate around pivot, compute local bbox, update pivot
+    local_data = [None] * len(slide_data)
+    l_min_x = l_min_y = l_max_x = l_max_y = 0.0
+
+    for _ in range(10):
+        for i, sd in enumerate(slide_data):
+            if sd is None:
+                continue
+            ex, ey, ecx, ecy, el_rot = sd
+            dx = ex - pivot_x
+            dy = ey - pivot_y
+            # Rot(-θ): x' = dx·cosθ + dy·sinθ, y' = -dx·sinθ + dy·cosθ
+            lx = pivot_x + dx * cos_r + dy * sin_r
+            ly = pivot_y - dx * sin_r + dy * cos_r
+            local_data[i] = (lx, ly, ecx, ecy, el_rot)
+
+        local_valid = [ld for ld in local_data if ld is not None]
+        l_min_x = min(ld[0] for ld in local_valid)
+        l_min_y = min(ld[1] for ld in local_valid)
+        l_max_x = max(ld[0] + ld[2] for ld in local_valid)
+        l_max_y = max(ld[1] + ld[3] for ld in local_valid)
+
+        new_px = (l_min_x + l_max_x) / 2.0
+        new_py = (l_min_y + l_max_y) / 2.0
+        if abs(new_px - pivot_x) < 1.0 and abs(new_py - pivot_y) < 1.0:
+            break
+        pivot_x = new_px
+        pivot_y = new_py
+
+    grp_x = int(l_min_x)
+    grp_y = int(l_min_y)
+    grp_cx = max(1, int(l_max_x - l_min_x))
+    grp_cy = max(1, int(l_max_y - l_min_y))
+
+    # Apply local positions and subtract group rotation from child rotations
+    for el, ld in zip(members, local_data):
+        if ld is None:
+            continue
+        lx, ly, ecx, ecy, el_rot = ld
+        child_rot = (el_rot - rot_deg) % 360.0
+        if abs(child_rot) < 0.001 or abs(child_rot - 360.0) < 0.001:
+            child_rot = 0.0
+        apply_xfrm(el, int(lx), int(ly), ecx, ecy, child_rot)
+
+    return (grp_x, grp_y, grp_cx, grp_cy)
+
+
+def _wrap_stage_groups(
+    sp_tree: etree._Element,
+    stage_groups: List[List[etree._Element]],
+    spec: TemplateSpec,
+) -> None:
+    """Wrap flat stage elements into grpSp containers using learned structure.
+
+    For each stage, looks up the group structure (which elements belong
+    together in a grpSp) and replaces the flat elements with a grpSp
+    wrapper. The wrapper's xfrm is computed as the bounding box of its
+    children, with an identity child-space mapping (chOff = off, chExt = ext).
+
+    Elements not in any group remain flat in the spTree.
+    """
+    if not spec.stage_group_structure:
+        return
+
+    ns_a = _NSMAP['a']
+    ns_p = _NSMAP['p']
+    source_n = spec.source_stage_count
+
+    for i, group_els in enumerate(stage_groups):
+        if not group_els:
+            continue
+
+        # Get group structure for the closest source stage
+        if i < len(spec.stage_group_structure):
+            groups = spec.stage_group_structure[i]
+        else:
+            src_idx = _map_to_source_index(i, len(stage_groups), source_n)
+            if src_idx < len(spec.stage_group_structure):
+                groups = spec.stage_group_structure[src_idx]
+            else:
+                continue
+
+        if not groups:
+            continue
+
+        # Collect stage elements currently in the spTree
+        el_set = set(id(el) for el in group_els)
+        sp_tree_children = list(sp_tree)
+        stage_in_tree = [(idx, child) for idx, child in enumerate(sp_tree_children)
+                         if id(child) in el_set]
+
+        if not stage_in_tree:
+            continue
+
+        # For each group in the structure, find matching elements and wrap
+        for group_key, member_indices, group_xfrm in groups:
+            # Collect the elements that belong to this group
+            members = []
+            for mi in member_indices:
+                if mi < len(group_els):
+                    members.append(group_els[mi])
+
+            if len(members) < 2:
+                continue  # Don't wrap single elements
+
+            # Compute bounding box of member elements
+            from .xml_ops import get_xfrm_values
+            min_x, min_y = float('inf'), float('inf')
+            max_x, max_y = float('-inf'), float('-inf')
+
+            for mel in members:
+                vals = get_xfrm_values(mel)
+                if vals:
+                    ex, ey, ecx, ecy, _ = vals
+                    min_x = min(min_x, ex)
+                    min_y = min(min_y, ey)
+                    max_x = max(max_x, ex + ecx)
+                    max_y = max(max_y, ey + ecy)
+
+            if min_x == float('inf'):
+                continue
+
+            # Apply inner group rotation if present
+            ig_rot = group_xfrm.get("rotation", 0.0) if group_xfrm else 0.0
+            if abs(ig_rot) > 0.001:
+                grp_x, grp_y, grp_cx, grp_cy = _inverse_rotate_into_group(
+                    members, ig_rot)
+            else:
+                grp_x = int(min_x)
+                grp_y = int(min_y)
+                grp_cx = int(max_x - min_x)
+                grp_cy = int(max_y - min_y)
+
+            # Create grpSp wrapper
+            grp_sp = etree.Element(_ns('p', 'grpSp'))
+
+            # nvGrpSpPr
+            nv = etree.SubElement(grp_sp, _ns('p', 'nvGrpSpPr'))
+            cNvPr = etree.SubElement(nv, _ns('p', 'cNvPr'))
+            cNvPr.set('id', '0')
+            cNvPr.set('name', '')
+            etree.SubElement(nv, _ns('p', 'cNvGrpSpPr'))
+            etree.SubElement(nv, _ns('p', 'nvPr'))
+
+            # grpSpPr with identity transform (chOff = off, chExt = ext)
+            grp_pr = etree.SubElement(grp_sp, _ns('p', 'grpSpPr'))
+            xfrm = etree.SubElement(grp_pr, _ns('a', 'xfrm'))
+
+            # Set inner group rotation and flips
+            if abs(ig_rot) > 0.001:
+                xfrm.set('rot', str(int(ig_rot * 60000)))
+            if group_xfrm and group_xfrm.get("flip_h"):
+                xfrm.set('flipH', '1')
+            if group_xfrm and group_xfrm.get("flip_v"):
+                xfrm.set('flipV', '1')
+
+            off = etree.SubElement(xfrm, _ns('a', 'off'))
+            off.set('x', str(grp_x))
+            off.set('y', str(grp_y))
+            ext = etree.SubElement(xfrm, _ns('a', 'ext'))
+            ext.set('cx', str(grp_cx))
+            ext.set('cy', str(grp_cy))
+            chOff = etree.SubElement(xfrm, _ns('a', 'chOff'))
+            chOff.set('x', str(grp_x))
+            chOff.set('y', str(grp_y))
+            chExt = etree.SubElement(xfrm, _ns('a', 'chExt'))
+            chExt.set('cx', str(grp_cx))
+            chExt.set('cy', str(grp_cy))
+
+            # Find insertion point: position of the first member in spTree
+            first_member_idx = None
+            for tree_idx, tree_child in enumerate(list(sp_tree)):
+                if id(tree_child) in set(id(m) for m in members):
+                    if first_member_idx is None:
+                        first_member_idx = tree_idx
+
+            # Remove members from spTree and add to group
+            for mel in members:
+                try:
+                    sp_tree.remove(mel)
+                except ValueError:
+                    pass
+                grp_sp.append(mel)
+
+            # Insert group at the first member's position
+            if first_member_idx is not None:
+                sp_tree.insert(first_member_idx, grp_sp)
+            else:
+                sp_tree.append(grp_sp)
+
+
+# ---------------------------------------------------------------------------
+#  Stage container wrapper
+# ---------------------------------------------------------------------------
+
+def _wrap_stage_container(
+    sp_tree: etree._Element,
+    stage_groups: List[List[etree._Element]],
+    spec: TemplateSpec,
+) -> None:
+    """Wrap all stage elements in a rotated container grpSp.
+
+    When the source slide had a rotated container group wrapping all stages
+    (e.g., Group 2078 at 345° in a funnel), this function reconstructs that
+    structure for N+/N- output.  Also handles per-stage inner groups when
+    stage_group_structure is present (replaces _wrap_stage_groups to avoid
+    nested identity-mapping complications).
+
+    The engine places children in absolute slide-space (composed coordinates
+    including the source container's rotation).  We must:
+    1. Inverse-rotate positions from slide-space to the container's local space
+    2. Subtract the container rotation from each element's own rotation
+       (the engine stores the composed absolute rotation)
+    3. Set container off/ext to the LOCAL bbox (not the slide-space bbox)
+
+    The pivot for inverse rotation must equal the container's center
+    (off + ext/2).  Since the bbox depends on local positions which depend
+    on the pivot, we iterate until convergence.
+
+    With identity mapping (chOff=off, chExt=ext), the forward transform is:
+        slide = center + Rot(local - center)
+    Inverse:
+        local = center + Rot_inv(slide - center)
+    """
+    import math
+
+    ns_a = _NSMAP['a']
+    ns_p = _NSMAP['p']
+
+    from .xml_ops import get_xfrm_values, apply_xfrm
+
+    rot_deg = spec.stage_container_rotation
+    rot_rad = math.radians(rot_deg)
+    cos_r = math.cos(rot_rad)
+    sin_r = math.sin(rot_rad)
+
+    # Collect all stage elements currently in spTree (flat, before grouping)
+    stage_el_ids = set(id(el) for group in stage_groups for el in group)
+    stage_in_tree = [child for child in list(sp_tree)
+                     if id(child) in stage_el_ids]
+
+    if len(stage_in_tree) < 2:
+        return
+
+    # Read slide-space positions
+    slide_data = []  # (x, y, cx, cy, rot_deg) per element
+    for el in stage_in_tree:
+        vals = get_xfrm_values(el)
+        slide_data.append(vals)
+
+    valid = [sd for sd in slide_data if sd is not None]
+    if not valid:
+        return
+
+    # Initial pivot: center of slide-space bounding box
+    s_min_x = min(sd[0] for sd in valid)
+    s_min_y = min(sd[1] for sd in valid)
+    s_max_x = max(sd[0] + sd[2] for sd in valid)
+    s_max_y = max(sd[1] + sd[3] for sd in valid)
+    pivot_x = (s_min_x + s_max_x) / 2.0
+    pivot_y = (s_min_y + s_max_y) / 2.0
+
+    # Iterate: inverse-rotate around pivot, compute local bbox, update pivot
+    local_data = [None] * len(slide_data)  # (lx, ly, cx, cy, el_rot)
+    l_min_x = l_min_y = l_max_x = l_max_y = 0.0
+
+    for _ in range(10):
+        for i, sd in enumerate(slide_data):
+            if sd is None:
+                continue
+            ex, ey, ecx, ecy, el_rot = sd
+            dx = ex - pivot_x
+            dy = ey - pivot_y
+            # Rot(-θ): x' = dx·cosθ + dy·sinθ, y' = -dx·sinθ + dy·cosθ
+            lx = pivot_x + dx * cos_r + dy * sin_r
+            ly = pivot_y - dx * sin_r + dy * cos_r
+            local_data[i] = (lx, ly, ecx, ecy, el_rot)
+
+        local_valid = [ld for ld in local_data if ld is not None]
+        l_min_x = min(ld[0] for ld in local_valid)
+        l_min_y = min(ld[1] for ld in local_valid)
+        l_max_x = max(ld[0] + ld[2] for ld in local_valid)
+        l_max_y = max(ld[1] + ld[3] for ld in local_valid)
+
+        new_px = (l_min_x + l_max_x) / 2.0
+        new_py = (l_min_y + l_max_y) / 2.0
+        if abs(new_px - pivot_x) < 1.0 and abs(new_py - pivot_y) < 1.0:
+            break
+        pivot_x = new_px
+        pivot_y = new_py
+
+    # Container off/ext from LOCAL bbox
+    grp_x = int(l_min_x)
+    grp_y = int(l_min_y)
+    grp_cx = max(1, int(l_max_x - l_min_x))
+    grp_cy = max(1, int(l_max_y - l_min_y))
+
+    # Apply local positions and subtract container rotation
+    for el, ld in zip(stage_in_tree, local_data):
+        if ld is None:
+            continue
+        lx, ly, ecx, ecy, el_rot = ld
+        child_rot = (el_rot - rot_deg) % 360.0
+        if abs(child_rot) < 0.001 or abs(child_rot - 360.0) < 0.001:
+            child_rot = 0.0
+        apply_xfrm(el, int(lx), int(ly), ecx, ecy, child_rot)
+
+    # --- Per-stage inner groups (replaces _wrap_stage_groups) ---
+    # Build a map from element id → stage index for group wrapping
+    el_to_stage: Dict[int, int] = {}
+    for i, group in enumerate(stage_groups):
+        for el in group:
+            el_to_stage[id(el)] = i
+
+    if spec.stage_group_structure:
+        source_n = spec.source_stage_count
+        for i, group_els in enumerate(stage_groups):
+            if not group_els:
+                continue
+            if i < len(spec.stage_group_structure):
+                groups = spec.stage_group_structure[i]
+            else:
+                src_idx = _map_to_source_index(i, len(stage_groups), source_n)
+                if src_idx < len(spec.stage_group_structure):
+                    groups = spec.stage_group_structure[src_idx]
+                else:
+                    continue
+            if not groups:
+                continue
+
+            for group_key, member_indices, group_xfrm in groups:
+                members = [group_els[mi] for mi in member_indices
+                           if mi < len(group_els)]
+                if len(members) < 2:
+                    continue
+
+                # Inner group rotation from learned structure
+                ig_rot = group_xfrm.get("rotation", 0.0) if group_xfrm else 0.0
+
+                if abs(ig_rot) > 0.001:
+                    # Inverse-rotate children to compute local bbox
+                    ig_x, ig_y, ig_cx, ig_cy = _inverse_rotate_into_group(
+                        members, ig_rot)
+                else:
+                    # Compute bbox of member elements (already in local space)
+                    ig_min_x, ig_min_y = float('inf'), float('inf')
+                    ig_max_x, ig_max_y = float('-inf'), float('-inf')
+                    for mel in members:
+                        vals = get_xfrm_values(mel)
+                        if vals:
+                            mx, my, mcx, mcy, _ = vals
+                            ig_min_x = min(ig_min_x, mx)
+                            ig_min_y = min(ig_min_y, my)
+                            ig_max_x = max(ig_max_x, mx + mcx)
+                            ig_max_y = max(ig_max_y, my + mcy)
+                    if ig_min_x == float('inf'):
+                        continue
+
+                    ig_x = int(ig_min_x)
+                    ig_y = int(ig_min_y)
+                    ig_cx = max(1, int(ig_max_x - ig_min_x))
+                    ig_cy = max(1, int(ig_max_y - ig_min_y))
+
+                # Create inner grpSp with rotation from learned structure
+                inner = etree.Element(_ns('p', 'grpSp'))
+                nv = etree.SubElement(inner, _ns('p', 'nvGrpSpPr'))
+                cNvPr = etree.SubElement(nv, _ns('p', 'cNvPr'))
+                cNvPr.set('id', '0')
+                cNvPr.set('name', '')
+                etree.SubElement(nv, _ns('p', 'cNvGrpSpPr'))
+                etree.SubElement(nv, _ns('p', 'nvPr'))
+
+                ig_pr = etree.SubElement(inner, _ns('p', 'grpSpPr'))
+                ig_xfrm = etree.SubElement(ig_pr, _ns('a', 'xfrm'))
+
+                # Set inner group rotation and flips
+                if abs(ig_rot) > 0.001:
+                    ig_xfrm.set('rot', str(int(ig_rot * 60000)))
+                if group_xfrm and group_xfrm.get("flip_h"):
+                    ig_xfrm.set('flipH', '1')
+                if group_xfrm and group_xfrm.get("flip_v"):
+                    ig_xfrm.set('flipV', '1')
+
+                ig_off = etree.SubElement(ig_xfrm, _ns('a', 'off'))
+                ig_off.set('x', str(ig_x))
+                ig_off.set('y', str(ig_y))
+                ig_ext = etree.SubElement(ig_xfrm, _ns('a', 'ext'))
+                ig_ext.set('cx', str(ig_cx))
+                ig_ext.set('cy', str(ig_cy))
+                ig_chOff = etree.SubElement(ig_xfrm, _ns('a', 'chOff'))
+                ig_chOff.set('x', str(ig_x))
+                ig_chOff.set('y', str(ig_y))
+                ig_chExt = etree.SubElement(ig_xfrm, _ns('a', 'chExt'))
+                ig_chExt.set('cx', str(ig_cx))
+                ig_chExt.set('cy', str(ig_cy))
+
+                # Replace members in stage_in_tree with the inner group
+                first_member_pos = None
+                for idx, sit_el in enumerate(stage_in_tree):
+                    if sit_el in members:
+                        if first_member_pos is None:
+                            first_member_pos = idx
+                        break
+
+                for mel in members:
+                    if mel in stage_in_tree:
+                        stage_in_tree.remove(mel)
+                    inner.append(mel)
+
+                if first_member_pos is not None:
+                    stage_in_tree.insert(first_member_pos, inner)
+                else:
+                    stage_in_tree.append(inner)
+
+    # --- Create outer container grpSp ---
+    container = etree.Element(_ns('p', 'grpSp'))
+
+    nv = etree.SubElement(container, _ns('p', 'nvGrpSpPr'))
+    cNvPr = etree.SubElement(nv, _ns('p', 'cNvPr'))
+    cNvPr.set('id', '0')
+    cNvPr.set('name', '')
+    etree.SubElement(nv, _ns('p', 'cNvGrpSpPr'))
+    etree.SubElement(nv, _ns('p', 'nvPr'))
+
+    grp_pr = etree.SubElement(container, _ns('p', 'grpSpPr'))
+    xfrm = etree.SubElement(grp_pr, _ns('a', 'xfrm'))
+    rot_emu = int(rot_deg * 60000)
+    if rot_emu != 0:
+        xfrm.set('rot', str(rot_emu))
+
+    off = etree.SubElement(xfrm, _ns('a', 'off'))
+    off.set('x', str(grp_x))
+    off.set('y', str(grp_y))
+    ext = etree.SubElement(xfrm, _ns('a', 'ext'))
+    ext.set('cx', str(grp_cx))
+    ext.set('cy', str(grp_cy))
+    chOff = etree.SubElement(xfrm, _ns('a', 'chOff'))
+    chOff.set('x', str(grp_x))
+    chOff.set('y', str(grp_y))
+    chExt = etree.SubElement(xfrm, _ns('a', 'chExt'))
+    chExt.set('cx', str(grp_cx))
+    chExt.set('cy', str(grp_cy))
+
+    # Find insertion point (earliest stage element position in spTree)
+    sp_tree_children = list(sp_tree)
+    stage_set = set(id(el) for el in stage_in_tree)
+    first_idx = None
+    for idx, child in enumerate(sp_tree_children):
+        if id(child) in stage_set or id(child) in stage_el_ids:
+            first_idx = idx
+            break
+
+    # Remove elements from spTree and add to container
+    for el in stage_in_tree:
+        try:
+            sp_tree.remove(el)
+        except ValueError:
+            pass
+        container.append(el)
+
+    # Also remove any remaining flat stage elements that were wrapped
+    # into inner groups (they're already inside stage_in_tree's grpSps)
+    for child in list(sp_tree):
+        if id(child) in stage_el_ids:
+            try:
+                sp_tree.remove(child)
+            except ValueError:
+                pass
+
+    if first_idx is not None:
+        sp_tree.insert(first_idx, container)
+    else:
+        sp_tree.append(container)
+
+
+# ---------------------------------------------------------------------------
+#  Companion container group wrapping
+# ---------------------------------------------------------------------------
+
+def _wrap_companion_groups(
+    sp_tree: etree._Element,
+    comp_els: List[etree._Element],
+    group_ids: List[str],
+) -> None:
+    """Wrap companion elements sharing a container group_id into grpSp.
+
+    When the source slide had a container grpSp holding companions from
+    multiple stages (e.g., 4 ovals + 4 textboxes in one group), this
+    function re-wraps them after generation to preserve group structure.
+    """
+    from collections import defaultdict
+    from .xml_ops import get_xfrm_values
+
+    groups: Dict[str, List[etree._Element]] = defaultdict(list)
+    for el, gid in zip(comp_els, group_ids):
+        if gid:
+            groups[gid].append(el)
+
+    ns_a = _NSMAP['a']
+    ns_p = _NSMAP['p']
+
+    for gid, members in groups.items():
+        if len(members) < 2:
+            continue
+
+        # Compute bounding box from children
+        min_x, min_y = float('inf'), float('inf')
+        max_x, max_y = float('-inf'), float('-inf')
+        for mel in members:
+            vals = get_xfrm_values(mel)
+            if vals:
+                ex, ey, ecx, ecy, _ = vals
+                min_x = min(min_x, ex)
+                min_y = min(min_y, ey)
+                max_x = max(max_x, ex + ecx)
+                max_y = max(max_y, ey + ecy)
+
+        if min_x == float('inf'):
+            continue
+
+        grp_x = int(min_x)
+        grp_y = int(min_y)
+        grp_cx = max(1, int(max_x - min_x))
+        grp_cy = max(1, int(max_y - min_y))
+
+        # Create grpSp with identity mapping
+        grp_sp = etree.Element(_ns('p', 'grpSp'))
+
+        nv = etree.SubElement(grp_sp, _ns('p', 'nvGrpSpPr'))
+        cNvPr = etree.SubElement(nv, _ns('p', 'cNvPr'))
+        cNvPr.set('id', '0')
+        cNvPr.set('name', '')
+        etree.SubElement(nv, _ns('p', 'cNvGrpSpPr'))
+        etree.SubElement(nv, _ns('p', 'nvPr'))
+
+        grp_pr = etree.SubElement(grp_sp, _ns('p', 'grpSpPr'))
+        xfrm = etree.SubElement(grp_pr, _ns('a', 'xfrm'))
+        off = etree.SubElement(xfrm, _ns('a', 'off'))
+        off.set('x', str(grp_x))
+        off.set('y', str(grp_y))
+        ext = etree.SubElement(xfrm, _ns('a', 'ext'))
+        ext.set('cx', str(grp_cx))
+        ext.set('cy', str(grp_cy))
+        chOff = etree.SubElement(xfrm, _ns('a', 'chOff'))
+        chOff.set('x', str(grp_x))
+        chOff.set('y', str(grp_y))
+        chExt = etree.SubElement(xfrm, _ns('a', 'chExt'))
+        chExt.set('cx', str(grp_cx))
+        chExt.set('cy', str(grp_cy))
+
+        # Find insertion point (first member's position in spTree)
+        first_member_idx = None
+        for tree_idx, tree_child in enumerate(list(sp_tree)):
+            if id(tree_child) in set(id(m) for m in members):
+                if first_member_idx is None:
+                    first_member_idx = tree_idx
+                    break
+
+        # Remove members from spTree and add to group
+        for mel in members:
+            try:
+                sp_tree.remove(mel)
+            except ValueError:
+                pass
+            grp_sp.append(mel)
+
+        if first_member_idx is not None:
+            sp_tree.insert(first_member_idx, grp_sp)
+        else:
+            sp_tree.append(grp_sp)
 
 
 # ---------------------------------------------------------------------------

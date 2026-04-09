@@ -26,6 +26,13 @@ from .xml_ops import (
     apply_text_content,
     apply_font_size,
     apply_font_color,
+    apply_font_family,
+    apply_font_bold,
+    apply_font_italic,
+    apply_outline_width,
+    apply_outline_color,
+    apply_outline_dash,
+    apply_adjustment_params,
     _find_text_body,
     _ns,
 )
@@ -76,6 +83,21 @@ def _resolve_accent_color(
     return None
 
 
+def _apply_scheme_color(el: etree._Element, scheme_name: str) -> None:
+    """Replace all schemeClr val attributes in element with the target scheme name.
+
+    This handles elements whose fill is defined by a scheme color reference
+    (e.g., accent1, accent2) rather than a literal hex color.  When scaling
+    to N+/N-, the scheme name must be updated to the correct accent index.
+    """
+    nsmap = {'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
+    for scheme_el in el.iter('{http://schemas.openxmlformats.org/drawingml/2006/main}schemeClr'):
+        old_val = scheme_el.get('val', '')
+        # Only replace accent colors — don't touch bg1, tx1, dk1, lt1, etc.
+        if old_val.startswith('accent'):
+            scheme_el.set('val', scheme_name)
+
+
 # ---------------------------------------------------------------------------
 #  Companion generation
 # ---------------------------------------------------------------------------
@@ -86,7 +108,7 @@ def generate_companions(
     stage_positions: List[Tuple[float, float, float, float]],
     theme_map: Optional[Dict[str, str]] = None,
     hex_to_scheme: Optional[Dict[str, str]] = None,
-) -> List[etree._Element]:
+) -> Tuple[List[etree._Element], List[str]]:
     """Generate all companion elements for all stages.
 
     Handles two companion types:
@@ -97,18 +119,30 @@ def generate_companions(
     For per_stage companions with abs_position progressions (from
     multi-instance learning), evaluates those progressions directly
     instead of using offset-based positioning.
+
+    Returns:
+        (elements, group_ids) where group_ids is a parallel list of
+        container group identifiers. Non-empty group_id means the
+        companion should be wrapped into a grpSp with others sharing
+        the same id.
     """
     target_n = contract.stage_count
     elements = []
+    group_ids: List[str] = []
 
     for comp_spec in spec.companions:
+        gid = comp_spec.group_id or ""
         if comp_spec.per_stage:
             for i in range(target_n):
+                # R6: Presence rule filtering
+                if not _should_generate_companion(comp_spec, i, target_n):
+                    continue
                 el = _generate_one_companion(
                     comp_spec, spec, contract, i, target_n, stage_positions,
                     theme_map=theme_map, hex_to_scheme=hex_to_scheme)
                 if el is not None:
                     elements.append(el)
+                    group_ids.append(gid)
         else:
             anchor = min(comp_spec.anchor_stage, target_n - 1)
             el = _generate_one_companion(
@@ -116,8 +150,9 @@ def generate_companions(
                 theme_map=theme_map, hex_to_scheme=hex_to_scheme)
             if el is not None:
                 elements.append(el)
+                group_ids.append(gid)
 
-    return elements
+    return elements, group_ids
 
 
 def _generate_one_companion(
@@ -131,7 +166,17 @@ def _generate_one_companion(
     hex_to_scheme: Optional[Dict[str, str]] = None,
 ) -> Optional[etree._Element]:
     """Generate a single companion element."""
-    el = clone_single(comp_spec.xml_blob)
+    # Select per-instance blob when available, falling back to representative.
+    # Maps target stage index to source instance via modular indexing:
+    # stages within source range use the matching blob directly; beyond
+    # source range, wrap around to reuse source instances cyclically.
+    blob = comp_spec.xml_blob
+    if comp_spec.per_instance_blobs:
+        n_src = len(comp_spec.per_instance_blobs)
+        src_idx = stage_index % n_src
+        blob = comp_spec.per_instance_blobs[src_idx]
+
+    el = clone_single(blob)
     if el is None:
         return None
 
@@ -141,43 +186,119 @@ def _generate_one_companion(
     s_cx, s_cy, s_w, s_h = stage_positions[stage_index]
 
     # --- Determine position ---
-    # Prefer absolute position progressions if available (from multi-instance learn)
+    off_x_prog = comp_spec.progressions.get("offset_from_stage_x")
+    off_y_prog = comp_spec.progressions.get("offset_from_stage_y")
     abs_x_prog = comp_spec.progressions.get("abs_position_x")
     abs_y_prog = comp_spec.progressions.get("abs_position_y")
 
-    if abs_x_prog and abs_y_prog:
-        # Use learned absolute position progressions
-        comp_cx = evaluate_progression(abs_x_prog, stage_index, total_stages)
-        comp_cy = evaluate_progression(abs_y_prog, stage_index, total_stages)
+    # Strategy A: Source-relative positioning for per-instance companions.
+    # When we have per_instance_blobs, each target stage maps to a source
+    # instance (cyclic). We take that source instance's offset-from-stage
+    # and apply it to the target stage center. This preserves each
+    # instance's unique spatial relationship (e.g., icon L/R alternation)
+    # without interpolation artifacts.
+    n_src_blobs = len(comp_spec.per_instance_blobs)
+    use_source_relative = (
+        n_src_blobs >= 2
+        and off_x_prog and off_y_prog
+        and off_x_prog.source_values
+        and off_y_prog.source_values
+        and total_stages != n_src_blobs
+    )
 
-        # Evaluate width/height progressions if available
-        w_prog = comp_spec.progressions.get("abs_width")
-        h_prog = comp_spec.progressions.get("abs_height")
-        comp_w = (evaluate_progression(w_prog, stage_index, total_stages)
-                  if w_prog else comp_spec.width)
-        comp_h = (evaluate_progression(h_prog, stage_index, total_stages)
-                  if h_prog else comp_spec.height)
+    if use_source_relative:
+        src_idx = stage_index % n_src_blobs
+        # Pick this source instance's offset directly from source_values
+        off_src_x = off_x_prog.source_values[src_idx % len(off_x_prog.source_values)]
+        off_src_y = off_y_prog.source_values[src_idx % len(off_y_prog.source_values)]
+        comp_cx = s_cx + float(off_src_x)
+        comp_cy = s_cy + float(off_src_y)
 
-        comp_w = int(comp_w) if comp_w else comp_spec.width or 500000
-        comp_h = int(comp_h) if comp_h else comp_spec.height or 500000
+        comp_w = int(comp_spec.width) if comp_spec.width > 0 else 500000
+        comp_h = int(comp_spec.height) if comp_spec.height > 0 else 500000
 
-        x = int(comp_cx - comp_w / 2) if comp_cx else 0
-        y = int(comp_cy - comp_h / 2) if comp_cy else 0
+        x = int(comp_cx - comp_w / 2)
+        y = int(comp_cy - comp_h / 2)
+
+    # Strategy B: Per-axis resolution for individual companions.
+    # - If abs_position is constant (same screen X/Y for all stages),
+    #   the companion sits at a fixed screen position — use it directly.
+    # - Otherwise for scaling, prefer offset-from-stage (Rule 6: relative
+    #   offsets survive scaling) over abs_position (which extrapolates poorly).
     else:
-        # Fall back to offset-based positioning
-        comp_w = comp_spec.width if comp_spec.width > 0 else 500000
-        comp_h = comp_spec.height if comp_spec.height > 0 else 500000
+        # Detect constant absolute position (companion at fixed screen coord)
+        abs_x_const = (abs_x_prog and abs_x_prog.fit_type == "constant")
+        abs_y_const = (abs_y_prog and abs_y_prog.fit_type == "constant")
 
-        x, y = compute_companion_position(
-            s_cx, s_cy, s_w, s_h,
-            comp_spec.offset_x, comp_spec.offset_y,
-            comp_w, comp_h,
-        )
+        is_scaling = (off_x_prog and off_y_prog
+                      and total_stages != len(off_x_prog.source_values))
 
-    apply_xfrm(el, x, y, comp_w, comp_h)
+        if is_scaling and not (abs_x_const and abs_y_const):
+            # Scaling: use offset-from-stage for axes that aren't constant-abs
+            if abs_x_const:
+                comp_cx = evaluate_progression(abs_x_prog, stage_index, total_stages)
+            else:
+                off_x = evaluate_progression(off_x_prog, stage_index, total_stages)
+                comp_cx = s_cx + float(off_x) if off_x is not None else s_cx
+
+            if abs_y_const:
+                comp_cy = evaluate_progression(abs_y_prog, stage_index, total_stages)
+            else:
+                off_y = evaluate_progression(off_y_prog, stage_index, total_stages)
+                comp_cy = s_cy + float(off_y) if off_y is not None else s_cy
+
+            # Evaluate width/height progressions if available
+            w_prog = comp_spec.progressions.get("abs_width")
+            h_prog = comp_spec.progressions.get("abs_height")
+            comp_w = (evaluate_progression(w_prog, stage_index, total_stages)
+                      if w_prog else comp_spec.width)
+            comp_h = (evaluate_progression(h_prog, stage_index, total_stages)
+                      if h_prog else comp_spec.height)
+
+            comp_w = int(comp_w) if comp_w else comp_spec.width or 500000
+            comp_h = int(comp_h) if comp_h else comp_spec.height or 500000
+
+            x = int(comp_cx - comp_w / 2) if comp_cx else 0
+            y = int(comp_cy - comp_h / 2) if comp_cy else 0
+        elif abs_x_prog and abs_y_prog:
+            # Roundtrip or no offsets: use absolute position progressions
+            comp_cx = evaluate_progression(abs_x_prog, stage_index, total_stages)
+            comp_cy = evaluate_progression(abs_y_prog, stage_index, total_stages)
+
+            # Evaluate width/height progressions if available
+            w_prog = comp_spec.progressions.get("abs_width")
+            h_prog = comp_spec.progressions.get("abs_height")
+            comp_w = (evaluate_progression(w_prog, stage_index, total_stages)
+                      if w_prog else comp_spec.width)
+            comp_h = (evaluate_progression(h_prog, stage_index, total_stages)
+                      if h_prog else comp_spec.height)
+
+            comp_w = int(comp_w) if comp_w else comp_spec.width or 500000
+            comp_h = int(comp_h) if comp_h else comp_spec.height or 500000
+
+            x = int(comp_cx - comp_w / 2) if comp_cx else 0
+            y = int(comp_cy - comp_h / 2) if comp_cy else 0
+        else:
+            # Fall back to offset-based positioning
+            comp_w = comp_spec.width if comp_spec.width > 0 else 500000
+            comp_h = comp_spec.height if comp_spec.height > 0 else 500000
+
+            x, y = compute_companion_position(
+                s_cx, s_cy, s_w, s_h,
+                comp_spec.offset_x, comp_spec.offset_y,
+                comp_w, comp_h,
+            )
+
+    # R3: Size policy enforcement — clamp to min/max
+    comp_w, comp_h = _enforce_size_policy(comp_spec, comp_w, comp_h)
+
+    apply_xfrm(el, x, y, comp_w, comp_h, comp_spec.rotation if comp_spec.rotation else None)
 
     # --- Apply property progressions ---
     _apply_companion_progressions(el, comp_spec, stage_index, total_stages, theme_map, hex_to_scheme)
+
+    # R7: Generate text content for new stages based on text_type
+    _apply_text_sequence(el, comp_spec, stage_index, total_stages)
 
     # --- Apply content from contract ---
     _apply_companion_content(el, comp_spec, contract, stage_index, total_stages)
@@ -212,6 +333,11 @@ def _apply_companion_progressions(
                 apply_fill_color_theme_aware(el, color, theme_map, hex_to_scheme)
             else:
                 apply_fill_color(el, color)
+        elif prop_name == "scheme_color":
+            # Replace schemeClr val attributes in the companion XML
+            scheme_name = str(val)
+            if scheme_name:
+                _apply_scheme_color(el, scheme_name)
         elif prop_name == "font_size_pt":
             try:
                 apply_font_size(el, float(val))
@@ -221,6 +347,20 @@ def _apply_companion_progressions(
             apply_font_color(el, str(val))
         elif prop_name == "text_content":
             apply_text_content(el, str(val))
+        elif prop_name == "font_family":
+            apply_font_family(el, str(val))
+        elif prop_name == "font_bold":
+            apply_font_bold(el, bool(val))
+        elif prop_name == "font_italic":
+            apply_font_italic(el, bool(val))
+        elif prop_name == "outline_width":
+            apply_outline_width(el, int(val))
+        elif prop_name == "outline_color":
+            apply_outline_color(el, str(val))
+        elif prop_name == "outline_dash":
+            apply_outline_dash(el, str(val))
+        elif prop_name == "adjustment_params":
+            apply_adjustment_params(el, val)
 
 
 def _apply_companion_content(
@@ -254,6 +394,113 @@ def _apply_companion_content(
         elif ("label" in purpose or "title" in purpose or
               "identifier" in purpose) and stage_content.label is not None:
             apply_text_content(el, stage_content.label)
+
+
+# ---------------------------------------------------------------------------
+#  R3: Size policy enforcement
+# ---------------------------------------------------------------------------
+
+def _enforce_size_policy(
+    comp_spec: CompanionSpec,
+    w: int,
+    h: int,
+) -> tuple:
+    """Enforce size constraints from the companion's size policy.
+
+    R3: Clamps width/height to min/max bounds when set. If aspect_locked
+    (R2), adjusts both dimensions to maintain the ratio.
+    """
+    if comp_spec.min_width > 0:
+        w = max(w, comp_spec.min_width)
+    if comp_spec.max_width > 0:
+        w = min(w, comp_spec.max_width)
+    if comp_spec.min_height > 0:
+        h = max(h, comp_spec.min_height)
+    if comp_spec.max_height > 0:
+        h = min(h, comp_spec.max_height)
+
+    # R2: Maintain aspect ratio if locked
+    if comp_spec.aspect_locked and comp_spec.width > 0 and comp_spec.height > 0:
+        source_ratio = comp_spec.width / comp_spec.height
+        current_ratio = w / max(h, 1)
+        if abs(current_ratio - source_ratio) > source_ratio * 0.02:
+            # Adjust height to match source ratio
+            h = max(1, int(w / source_ratio))
+
+    return (w, h)
+
+
+# ---------------------------------------------------------------------------
+#  R6: Presence rule filtering
+# ---------------------------------------------------------------------------
+
+def _should_generate_companion(
+    comp_spec: CompanionSpec,
+    stage_index: int,
+    total_stages: int,
+) -> bool:
+    """Check if this companion should be generated for the given stage.
+
+    R6: Companions with presence_rule restrict when they appear:
+    - always: every stage (default)
+    - first_only: stage 0 only
+    - last_only: last stage only
+    - range: only at stages that had companions in the source
+    """
+    rule = comp_spec.presence_rule
+    if rule == "always":
+        return True
+    if rule == "first_only":
+        return stage_index == 0
+    if rule == "last_only":
+        return stage_index == total_stages - 1
+    if rule == "range":
+        # For range, generate at all stages — the learn phase already
+        # determined this was a per-stage companion, so extend to all
+        return True
+    return True
+
+
+# ---------------------------------------------------------------------------
+#  R7: Text sequence generation
+# ---------------------------------------------------------------------------
+
+def _apply_text_sequence(
+    el: 'etree._Element',
+    comp_spec: CompanionSpec,
+    stage_index: int,
+    total_stages: int,
+) -> None:
+    """Generate sequential text for new stages beyond source count.
+
+    R7: When text_type is known, generates appropriate content for
+    stages that don't have explicit text from a progression or contract.
+    Only applies when the companion has no text_content progression
+    (which already handles the source stages).
+    """
+    text_type = comp_spec.text_type
+    if not text_type or text_type == "descriptive":
+        return  # Can't generate descriptive text automatically
+
+    # For known sequence types (alphabetic, numeric, ordinal), always
+    # regenerate from the pattern. The text_content progression uses
+    # nearest-neighbor interpolation which produces duplicates (A,B,C,C,D)
+    # or skips (A,C,D) at different N. The sequence pattern is exact.
+
+    # Generate text for the stage index
+    if text_type == "numeric":
+        text = str(stage_index + 1)
+    elif text_type == "alphabetic":
+        text = chr(ord('A') + stage_index) if stage_index < 26 else str(stage_index + 1)
+    elif text_type == "ordinal":
+        suffixes = {1: "st", 2: "nd", 3: "rd"}
+        n = stage_index + 1
+        suffix = suffixes.get(n if n < 20 else n % 10, "th")
+        text = f"{n}{suffix}"
+    else:
+        return
+
+    apply_text_content(el, text)
 
 
 # ---------------------------------------------------------------------------

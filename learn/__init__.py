@@ -16,14 +16,17 @@ Public API:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Dict, List, Optional
 
-from detect.types import DetectionResult, ElementRecord, EnrichedDetectionResult
+from detect.types import (
+    CompanionRecord, DetectionResult, ElementRecord, EnrichedDetectionResult,
+)
 
 from .types import TemplateSpec, Progression
 from .property_fitter import fit_property, fit_spatial
-from .template_extractor import extract_stage_template, extract_all_stage_blobs
-from .relationship_mapper import map_companions, map_connectors, map_fixed
+from .template_extractor import extract_stage_template, extract_all_stage_blobs, extract_group_structure
+from .relationship_mapper import map_companions, map_connectors, map_fixed, extract_fixed_group_companions
 from .variable_collector import collect_variables
 
 
@@ -53,8 +56,20 @@ def learn_template(
         TemplateSpec — self-sufficient template for generation.
     """
     spec = TemplateSpec()
-    stages = detection.stages
-    n = len(stages)
+    n = len(detection.stages)
+
+    # --- Spatial reordering (RC-A) ---
+    # Detection returns stages in similarity-grouping order (Rule 2).
+    # For generation, stages must be in spatial order so progressions
+    # are fitted along the actual visual flow (top→bottom, left→right).
+    stage_order = _get_spatial_order(detection, enriched, n)
+    if stage_order and stage_order != list(range(n)):
+        stages = [detection.stages[stage_order[i]] for i in range(n)]
+        # Reverse map: detection_index → spatial_position
+        det_to_spatial = {stage_order[i]: i for i in range(n)}
+    else:
+        stages = detection.stages
+        det_to_spatial = None
 
     if n < 2:
         spec.source_stage_count = n
@@ -72,6 +87,13 @@ def learn_template(
 
     # Per-source-stage blobs: preserve each stage's actual geometry (Rule 9)
     spec.source_stage_blobs = extract_all_stage_blobs(stages)
+
+    # Group structure: capture grpSp membership for N+/N- reconstruction
+    spec.stage_group_structure = extract_group_structure(stages)
+
+    # Stage container group: detect if all stages share a common ancestor
+    # group (e.g., a rotated container wrapping all funnel tiers).
+    spec.stage_container_rotation = _detect_stage_container_rotation(stages)
 
     # --- 2. Spatial progressions ---
     spec.pattern_type = detection.pattern_type
@@ -101,10 +123,27 @@ def learn_template(
 
     spec.progressions = _fit_all_progressions(stages, color_hint)
 
+    # R1/R9: Tag progressions with variation_type and interpolation_mode
+    _tag_progression_metadata(spec)
+
     # --- 4. Relationships ---
-    spec.companions = map_companions(detection.companions, stages)
+    # Remap companion anchor_stage indices from detection order to spatial
+    # order so companions attach to the correct (reordered) stages.
+    companions = detection.companions
+    if det_to_spatial and companions:
+        companions = [
+            replace(c, anchor_stage=det_to_spatial.get(c.anchor_stage, c.anchor_stage))
+            for c in companions
+        ]
+    # Extract companions that form fixed visual units (e.g., legend groups)
+    # before the main companion pipeline. These become FixedSpecs.
+    fixed_from_companions, companions = extract_fixed_group_companions(
+        companions, stages, slide_w, slide_h)
+
+    spec.companions = map_companions(companions, stages)
     spec.connectors = map_connectors(detection.connectors)
     spec.fixed = map_fixed(detection.fixed, stages, slide_w, slide_h)
+    spec.fixed.extend(fixed_from_companions)
 
     # --- 5. Variable properties ---
     spec.variables = collect_variables(detection)
@@ -113,6 +152,19 @@ def learn_template(
     spec.source_stage_count = n
     spec.slide_width = slide_w
     spec.slide_height = slide_h
+
+    # R11: Growth/removal strategy from VisionHints
+    if enriched and hasattr(enriched, 'vision_hints') and enriched.vision_hints:
+        hints = enriched.vision_hints
+        spec.growth_direction = getattr(hints, 'growth_direction', '') or ''
+        spec.scale_down_strategy = getattr(hints, 'scale_down_strategy', '') or ''
+
+    # R13: Primary axis and gap pattern
+    spec.primary_axis = _detect_primary_axis(stages)
+    spec.gap_pattern = _compute_gap_pattern(stages, spec.primary_axis, n)
+
+    # R14: Overlap ratios
+    spec.overlap_ratios = _compute_overlap_ratios(stages, spec.primary_axis)
 
     # Per-stage z-order baseline (min element index per stage)
     spec.stage_z_orders = [
@@ -142,6 +194,41 @@ def learn_template(
             spec.vision_purposes[el.index] = purpose
 
     return spec
+
+
+# ---------------------------------------------------------------------------
+#  Spatial ordering (RC-A)
+# ---------------------------------------------------------------------------
+
+def _get_spatial_order(
+    detection: DetectionResult,
+    enriched: Optional[EnrichedDetectionResult],
+    n: int,
+) -> Optional[List[int]]:
+    """Get the spatial stage ordering from available sources.
+
+    Prefers enriched.stage_order (vision-corrected), falls back to
+    detection.progression['stage_order'] (data-derived). Returns None
+    if no reordering is available or needed.
+
+    The returned list maps position → detection_index:
+    stage_order[0] = detection index of the first spatial stage.
+    """
+    identity = list(range(n))
+
+    # Source 1: enriched.stage_order (from vision reconciliation)
+    if enriched and enriched.stage_order and enriched.stage_order != identity:
+        if len(enriched.stage_order) == n:
+            return enriched.stage_order
+
+    # Source 2: detection.progression['stage_order'] (from data signals)
+    prog = getattr(detection, 'progression', None)
+    if isinstance(prog, dict):
+        order = prog.get('stage_order')
+        if order and order != identity and len(order) == n:
+            return order
+
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +271,53 @@ def _bbox_h(stage: List[ElementRecord]) -> float:
     top = min(el.bbox.y for el in stage)
     bot = max(el.bbox.y + el.bbox.cy for el in stage)
     return bot - top
+
+
+def _detect_stage_container_rotation(
+    stages: List[List[ElementRecord]],
+) -> float:
+    """Detect if all stages share a common ancestor group with rotation.
+
+    Checks whether every stage element's outermost group_chain entry is the
+    same lxml element.  If so, reads its xfrm rotation.  Returns 0.0 when
+    no shared container exists or it has no rotation.
+    """
+    if not stages or not stages[0]:
+        return 0.0
+
+    # Collect outermost ancestor of each stage element
+    container_id = None
+    container_el = None
+    for stage in stages:
+        for el in stage:
+            if not el.group_chain:
+                return 0.0  # at least one element not in any group
+            outermost = el.group_chain[0]
+            oid = id(outermost)
+            if container_id is None:
+                container_id = oid
+                container_el = outermost
+            elif oid != container_id:
+                return 0.0  # different containers → no shared container
+
+    if container_el is None:
+        return 0.0
+
+    # Read rotation from the container's xfrm
+    ns_a = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+    ns_p = 'http://schemas.openxmlformats.org/presentationml/2006/main'
+    grpSpPr = container_el.find(f'{{{ns_p}}}grpSpPr')
+    if grpSpPr is None:
+        return 0.0
+    xfrm = grpSpPr.find(f'{{{ns_a}}}xfrm')
+    if xfrm is None:
+        return 0.0
+    rot_str = xfrm.get('rot', '0')
+    try:
+        rot_emu = int(rot_str)
+    except (ValueError, TypeError):
+        return 0.0
+    return rot_emu / 60000.0  # convert to degrees
 
 
 def _avg_rotation(stage: List[ElementRecord]) -> float:
@@ -548,3 +682,184 @@ def _all_same(values: List) -> bool:
     if len(non_none) <= 1:
         return True
     return all(v == non_none[0] for v in non_none[1:])
+
+
+# ---------------------------------------------------------------------------
+#  R1/R9: Progression metadata tagging
+# ---------------------------------------------------------------------------
+
+def _tag_progression_metadata(spec: 'TemplateSpec') -> None:
+    """Tag all progressions with variation_type and interpolation_mode.
+
+    R1 (Variation Taxonomy): classify each progression as continuous,
+    discrete, or categorical based on the property and its values.
+
+    R9 (Discrete Property Handling): set interpolation_mode to 'nearest'
+    for discrete properties (rotation flips, boolean flags, categorical
+    values) so they snap to the closest source value rather than
+    interpolating nonsensical intermediate values.
+    """
+    # Discrete properties: values jump between a small set of states.
+    # Interpolation between them is meaningless (e.g., 0° and 180° should
+    # NOT interpolate to 90°).
+    _DISCRETE_PROPS = {
+        'fill_type', 'preset_geom', 'font_family', 'font_bold',
+        'font_italic', 'outline_dash', 'text_content',
+    }
+    # Categorical color properties — nearest-neighbor for colors when
+    # they represent discrete theme accents rather than a gradient
+    _CATEGORICAL_PROPS = {
+        'fill_color', 'font_color', 'outline_color',
+    }
+    # Properties where large jumps indicate discrete states, not continuous
+    # variation (e.g., rotation [18.8, 18.8, 18.8, 198.8] has a 180° flip)
+    _FLIP_DETECT_PROPS = {
+        'element_rotation',
+    }
+
+    all_progs = list(spec.progressions.values())
+    # Also tag element progressions
+    for ep in spec.element_progressions:
+        all_progs.extend(ep.values())
+
+    for prog in all_progs:
+        name = prog.property_name
+        # Strip element prefix (e.g., el0_rotation → rotation)
+        base_name = name.split('_', 1)[-1] if name.startswith('el') and '_' in name else name
+
+        if base_name in _DISCRETE_PROPS:
+            prog.variation_type = "discrete"
+            prog.interpolation_mode = "nearest"
+        elif base_name in _CATEGORICAL_PROPS:
+            prog.variation_type = "categorical"
+            prog.interpolation_mode = "nearest"
+        elif base_name in _FLIP_DETECT_PROPS or base_name == 'rotation':
+            # Check for discrete flips: if values have large jumps (>90°)
+            # between consecutive values, treat as discrete
+            if _has_discrete_jumps(prog.source_values, threshold=90.0):
+                prog.variation_type = "discrete"
+                prog.interpolation_mode = "nearest"
+            else:
+                prog.variation_type = "continuous"
+                prog.interpolation_mode = "interpolate"
+        else:
+            prog.variation_type = "continuous"
+            prog.interpolation_mode = "interpolate"
+
+
+def _has_discrete_jumps(values: list, threshold: float) -> bool:
+    """Detect if a numeric sequence has discrete jumps above threshold.
+
+    Used for rotation detection: [18.8, 18.8, 18.8, 198.8] has a
+    180° jump which indicates a discrete flip, not continuous rotation.
+    """
+    numeric = [v for v in values if isinstance(v, (int, float))]
+    if len(numeric) < 2:
+        return False
+    for i in range(1, len(numeric)):
+        if abs(numeric[i] - numeric[i - 1]) > threshold:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+#  R13: Primary axis detection and gap pattern
+# ---------------------------------------------------------------------------
+
+def _detect_primary_axis(stages: list) -> str:
+    """Determine the primary layout axis from stage center spread.
+
+    Compares the range of center_x values vs center_y values.
+    The axis with greater spread is the primary axis. Purely derived
+    from the slide's own data (Rule 12).
+    """
+    if len(stages) < 2:
+        return "horizontal"
+
+    cxs = [_bbox_cx(s) for s in stages]
+    cys = [_bbox_cy(s) for s in stages]
+
+    range_x = max(cxs) - min(cxs)
+    range_y = max(cys) - min(cys)
+
+    if range_x < 1 and range_y < 1:
+        return "horizontal"
+
+    ratio = range_x / max(range_y, 1)
+    if ratio > 2.0:
+        return "horizontal"
+    elif ratio < 0.5:
+        return "vertical"
+    else:
+        return "diagonal"
+
+
+def _compute_gap_pattern(stages: list, primary_axis: str, n_stages: int):
+    """Compute inter-stage gaps as a Progression.
+
+    Measures the gap between each adjacent pair of stages along
+    the primary axis. Fits as a Progression so it can be evaluated
+    at any target stage count.
+    """
+    if len(stages) < 2:
+        return None
+
+    gaps = []
+    for i in range(len(stages) - 1):
+        if primary_axis == "vertical":
+            # Gap = top of next stage - bottom of current stage
+            cur_bot = max(el.bbox.y + el.bbox.cy for el in stages[i])
+            next_top = min(el.bbox.y for el in stages[i + 1])
+            gaps.append(float(next_top - cur_bot))
+        else:
+            # Gap = left of next stage - right of current stage
+            cur_right = max(el.bbox.x + el.bbox.cx for el in stages[i])
+            next_left = min(el.bbox.x for el in stages[i + 1])
+            gaps.append(float(next_left - cur_right))
+
+    if not gaps:
+        return None
+
+    from .property_fitter import fit_property
+    prog = fit_property("gap_pattern", gaps)
+    prog.variation_type = "continuous"
+    prog.interpolation_mode = "interpolate"
+    return prog
+
+
+# ---------------------------------------------------------------------------
+#  R14: Overlap ratio computation
+# ---------------------------------------------------------------------------
+
+def _compute_overlap_ratios(stages: list, primary_axis: str) -> list:
+    """Compute overlap ratios between adjacent stage pairs.
+
+    Returns a list of floats (one per adjacent pair):
+    - Positive = stages overlap by this fraction of the smaller stage's
+      extent along the primary axis
+    - Negative = stages have a gap (no overlap)
+    - Zero = stages are exactly edge-to-edge
+    """
+    if len(stages) < 2:
+        return []
+
+    ratios = []
+    for i in range(len(stages) - 1):
+        if primary_axis == "vertical":
+            cur_bot = max(el.bbox.y + el.bbox.cy for el in stages[i])
+            next_top = min(el.bbox.y for el in stages[i + 1])
+            cur_h = _bbox_h(stages[i])
+            next_h = _bbox_h(stages[i + 1])
+            extent = min(cur_h, next_h) if min(cur_h, next_h) > 0 else 1
+            overlap = cur_bot - next_top  # positive = overlap
+            ratios.append(overlap / extent)
+        else:
+            cur_right = max(el.bbox.x + el.bbox.cx for el in stages[i])
+            next_left = min(el.bbox.x for el in stages[i + 1])
+            cur_w = _bbox_w(stages[i])
+            next_w = _bbox_w(stages[i + 1])
+            extent = min(cur_w, next_w) if min(cur_w, next_w) > 0 else 1
+            overlap = cur_right - next_left  # positive = overlap
+            ratios.append(overlap / extent)
+
+    return ratios

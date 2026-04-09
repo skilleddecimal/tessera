@@ -70,7 +70,7 @@ def generate_slide(
     theme_map = extract_theme_color_map(source_pptx_bytes)
 
     # Generate elements
-    stage_groups, companions, connectors, fixed = generate_elements(
+    stage_groups, companions, connectors, fixed, companion_group_ids = generate_elements(
         spec, contract, theme_map=theme_map)
 
     # Get original spTree for structure reference
@@ -82,6 +82,7 @@ def generate_slide(
         stage_groups, companions, connectors, fixed,
         original_sp_tree=original_sp_tree,
         spec=spec,
+        companion_group_ids=companion_group_ids,
     )
 
     # Inject into PPTX copy

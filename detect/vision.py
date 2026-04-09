@@ -1214,15 +1214,29 @@ def _build_genome_nesting_prompt(genome_text: str) -> str:
 
 {genome_text}
 
-QUESTION 1 — PATTERN NESTING:
-How many distinct infographic patterns exist on this slide? How are they nested?
-A pattern is a set of visually similar elements arranged in a recognizable spatial layout.
-One pattern can be NESTED INSIDE a stage of another pattern.
-List each pattern with its type, stage count, and which elements form its stages.
+QUESTION 1 — PRIMARY PATTERN:
+Identify the ONE primary infographic pattern on this slide. This is the main visual
+structure the creator built — the repeated set of visually similar structural shapes
+(chevrons, funnel segments, circles, rectangles, pyramids, etc.) arranged in a
+recognizable spatial layout.
 
-IMPORTANT: In the stages array, ONLY include the structural shape elements that define
-the stage's visual body — NOT the text labels, icons, descriptions, or decorative elements
-that accompany it. Those go in element_roles as companions.
+Report it as a SINGLE pattern with its type, stage count, and which elements form
+each stage's structural body.
+
+CRITICAL RULE — DO NOT split companion elements into separate patterns:
+  - Text labels next to each stage are COMPANIONS, not a second pattern
+  - Number badges, icons, or description boxes that repeat per stage are COMPANIONS
+  - Navigation buttons, callout boxes, or legend items are COMPANIONS or FIXED
+  - If you see N structural shapes AND N text labels, that is ONE pattern with N stages
+    plus N companion text elements — NOT two patterns of N stages each
+
+Only report MULTIPLE patterns when there are genuinely INDEPENDENT infographics on the
+same slide (e.g., a chart nested inside one stage of a larger diagram), or when the
+slide truly contains two separate visual structures that serve different purposes.
+
+In the stages array, ONLY include the structural shape elements that define the stage's
+visual body — NOT the text labels, icons, descriptions, or decorative elements that
+accompany it. Those go in element_roles as companions.
 
 QUESTION 2 — ELEMENT MAPPING:
 For each numbered element, assign its role. Be precise about the distinction:
@@ -1234,14 +1248,15 @@ For each numbered element, assign its role. Be precise about the distinction:
 
   - "companion" — An element ANCHORED TO a specific stage but not part of its structure.
     This includes: text labels (fill_type=none with text), description text boxes, icons
-    (pic elements or tiny custGeom shapes), bullet points, number badges, callout boxes.
+    (pic elements or tiny custGeom shapes), bullet points, number badges, callout boxes,
+    navigation buttons, numbered indicators.
     Set stage_n to the stage number this companion belongs to.
 
   - "connector" — An element positioned BETWEEN two stages that visually links them:
     arrows, lines, bridges. Often cxnSp elements.
 
   - "fixed" — Global elements not anchored to any specific stage: slide title, subtitle,
-    background shapes, logos, decorative borders, buttons, category labels.
+    background shapes, logos, decorative borders.
 
 HINTS for distinguishing stage vs companion:
   - fill_type=none + text → almost always a companion (text label/callout)
@@ -1249,6 +1264,7 @@ HINTS for distinguishing stage vs companion:
   - pic elements → companions (icons/images anchored to a stage)
   - Large solid-filled shapes with no text → likely stage structural shapes
   - Repeated small shapes at consistent offsets from stages → companions
+  - Text boxes listing "Choice 01", "Step 1", etc. → companions, NOT separate stages
 
 QUESTION 3 — READING ORDER:
 For each pattern, list its stages in the creator's intended reading order.
