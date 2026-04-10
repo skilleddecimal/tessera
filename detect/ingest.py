@@ -57,11 +57,10 @@ def ingest_slide(pptx_bytes: bytes, slide_index: int = 0) -> SlideData:
         # 3. Slide dimensions from presentation.xml
         slide_w, slide_h = _extract_slide_dimensions(zf)
 
-        # 4. Theme color map
-        theme_map = _extract_theme_map(zf)
+        # 4. Slide rels path (used for media, placeholders, theme chain)
+        slide_rels_path = _rels_path_for(slide_path)
 
         # 5. Media map from slide relationships
-        slide_rels_path = _rels_path_for(slide_path)
         media_map = _extract_media_map(zf, slide_rels_path)
 
         # 6. SmartArt diagram drawings
@@ -70,10 +69,16 @@ def ingest_slide(pptx_bytes: bytes, slide_index: int = 0) -> SlideData:
         # 7. Placeholder xfrms from layout/master chain
         placeholder_xfrms = _extract_placeholder_xfrms(zf, slide_rels_path)
 
-        # 8. Theme layer — master/layout shapes, fonts, background, colors
-        theme_data = _extract_theme_data(zf, slide_xml, slide_rels_path)
+        # 8. Theme layer — master/layout shapes, fonts, background, colors.
+        #    Returns resolved theme.xml path for this slide's master chain.
+        theme_data, theme_path = _extract_theme_data(
+            zf, slide_xml, slide_rels_path)
 
-        # 9. Slide-level background override (Gap 22)
+        # 9. Theme color map — prefer themeOverride on slide rels, then the
+        #    resolved master→theme, then the legacy first-theme fallback.
+        theme_map = _resolve_theme_map(zf, slide_rels_path, theme_path)
+
+        # 10. Slide-level background override (Gap 22)
         slide_background = _extract_slide_background(slide_xml)
 
     return SlideData(
@@ -173,34 +178,43 @@ def _extract_slide_dimensions(zf: zipfile.ZipFile) -> Tuple[int, int]:
     return cx, cy
 
 
-def _extract_theme_map(zf: zipfile.ZipFile) -> Dict[str, str]:
-    """Extract scheme color mappings from the first theme file.
+def _extract_theme_map(
+    zf: zipfile.ZipFile,
+    theme_path: Optional[str] = None,
+) -> Dict[str, str]:
+    """Extract scheme color mappings from a specific theme file.
 
     Returns dict like {"dk1": "#000000", "lt1": "#FFFFFF", "accent1": "#4472C4", ...}
-    """
-    theme_map = {}
 
-    # Find theme file
-    theme_path = None
-    for name in zf.namelist():
-        if re.match(r'ppt/theme/theme\d+\.xml', name):
-            theme_path = name
-            break
+    If ``theme_path`` is None, falls back to the first theme file in the zip.
+    """
+    theme_map: Dict[str, str] = {}
 
     if theme_path is None:
+        for name in zf.namelist():
+            if re.match(r'ppt/theme/theme\d+\.xml', name):
+                theme_path = name
+                break
+
+    if theme_path is None or theme_path not in zf.namelist():
         return theme_map
 
     theme_xml = etree.parse(zf.open(theme_path))
+    return _parse_clr_scheme_from_tree(theme_xml)
 
-    # Parse a:clrScheme
+
+def _parse_clr_scheme_from_tree(theme_xml: etree._ElementTree) -> Dict[str, str]:
+    """Parse a:clrScheme from a theme or themeOverride tree into a flat map."""
+    theme_map: Dict[str, str] = {}
     clr_scheme = theme_xml.find('.//a:themeElements/a:clrScheme', NS)
+    if clr_scheme is None:
+        # themeOverride places clrScheme directly under the root
+        clr_scheme = theme_xml.find('.//a:clrScheme', NS)
     if clr_scheme is None:
         return theme_map
 
     for child in clr_scheme:
         color_name = etree.QName(child).localname
-        # Each child has a sub-element like <a:srgbClr val="RRGGBB"/>
-        # or <a:sysClr val="windowText" lastClr="RRGGBB"/>
         srgb = child.find('a:srgbClr', NS)
         if srgb is not None:
             theme_map[color_name] = f"#{srgb.get('val', '000000')}"
@@ -554,22 +568,48 @@ def _collect_placeholder_xfrms(
 #  Theme / master / layout extraction
 # ---------------------------------------------------------------------------
 
+def resolve_media_bytes(
+    slide_data: SlideData,
+    source: str,
+    r_id: Optional[str],
+) -> Optional[bytes]:
+    """Resolve a relationship ID to binary media bytes, choosing the right
+    media map based on the element's source layer.
+
+    Master shapes reference master rels; layout shapes reference layout rels;
+    slide/smartart shapes reference the slide rels (slide_data.media_map).
+    """
+    if not r_id:
+        return None
+    td = slide_data.theme_data
+    if source == 'master' and td is not None:
+        return td.master_media_map.get(r_id)
+    if source == 'layout' and td is not None:
+        return td.layout_media_map.get(r_id)
+    # slide / smartart / fallback
+    return slide_data.media_map.get(r_id)
+
+
 def _extract_theme_data(
     zf: zipfile.ZipFile,
     slide_xml: etree._ElementTree,
     slide_rels_path: str,
-) -> ThemeData:
+) -> Tuple[ThemeData, Optional[str]]:
     """Extract the full theme layer: master/layout shapes, fonts, background.
 
     The theme layer is the organizational design system — everything that
     comes from the master template rather than the slide's own content.
+
+    Returns (ThemeData, theme_path) where theme_path is the resolved master
+    theme XML path (or None if the chain could not be walked).
     """
     theme = ThemeData()
     NS_A = NS['a']
     NS_P = NS['p']
+    theme_path: Optional[str] = None
 
     if slide_rels_path not in zf.namelist():
-        return theme
+        return theme, theme_path
 
     # Resolve slide -> layout -> master chain
     rels_xml = etree.parse(zf.open(slide_rels_path))
@@ -582,13 +622,16 @@ def _extract_theme_data(
             break
 
     if not layout_path or layout_path not in zf.namelist():
-        return theme
+        return theme, theme_path
 
     layout_xml = etree.parse(zf.open(layout_path))
     layout_root = layout_xml.getroot()
 
     # Layout spTree
     theme.layout_sp_tree = layout_xml.find(f'.//{{{NS_P}}}spTree')
+
+    # Layout-level background (override of master bg, if present)
+    theme.layout_background = layout_root.find(f'.//{{{NS_P}}}cSld/{{{NS_P}}}bg')
 
     # Layout showMasterSp flag
     layout_show_master = layout_root.get('showMasterSp', '1') != '0'
@@ -612,7 +655,7 @@ def _extract_theme_data(
                 break
 
     if not master_path or master_path not in zf.namelist():
-        return theme
+        return theme, theme_path
 
     master_xml = etree.parse(zf.open(master_path))
     master_root = master_xml.getroot()
@@ -623,23 +666,210 @@ def _extract_theme_data(
     # Master background
     theme.master_background = master_root.find(f'.//{{{NS_P}}}bg')
 
-    # Master color map
+    # Master color map (defaults)
     clr_map = master_root.find(f'.//{{{NS_P}}}clrMap')
-    if clr_map is not None:
-        theme.color_map = dict(clr_map.attrib)
+    master_map: Dict[str, str] = dict(clr_map.attrib) if clr_map is not None else {}
+    theme.master_color_map = dict(master_map)
+
+    # Layout-level clrMapOvr: <p:clrMapOvr><a:overrideClrMapping .../></p:clrMapOvr>
+    # masterClrMapping is a no-op marker (use master's map); overrideClrMapping replaces it.
+    layout_map = dict(master_map)
+    layout_ovr = layout_root.find(
+        f'./{{{NS_P}}}clrMapOvr/{{{NS_A}}}overrideClrMapping'
+    )
+    if layout_ovr is not None and layout_ovr.attrib:
+        layout_map = dict(layout_ovr.attrib)
+    theme.layout_color_map = dict(layout_map)
+
+    # Slide-level clrMapOvr — highest priority
+    slide_map = dict(layout_map)
+    slide_ovr = slide_root.find(
+        f'./{{{NS_P}}}clrMapOvr/{{{NS_A}}}overrideClrMapping'
+    )
+    if slide_ovr is not None and slide_ovr.attrib:
+        slide_map = dict(slide_ovr.attrib)
+    theme.slide_color_map = dict(slide_map)
+
+    # Backward-compatible merged map (highest-priority = slide)
+    theme.color_map = dict(slide_map)
 
     # Master text styles
     theme.text_styles = master_root.find(f'.//{{{NS_P}}}txStyles')
+    if theme.text_styles is not None:
+        theme.master_title_style = _parse_master_style(
+            theme.text_styles, 'titleStyle')
+        theme.master_body_style = _parse_master_style(
+            theme.text_styles, 'bodyStyle')
+        theme.master_other_style = _parse_master_style(
+            theme.text_styles, 'otherStyle')
 
     # Master media (logo images, etc.)
     master_rels_path = _rels_path_for(master_path)
     if master_rels_path in zf.namelist():
         theme.master_media_map = _extract_media_map(zf, master_rels_path)
 
-    # Theme fonts (major/minor)
-    _extract_theme_fonts(zf, theme)
+    # Layout media (per-layout images referenced by layout shapes)
+    if layout_rels_path in zf.namelist():
+        theme.layout_media_map = _extract_media_map(zf, layout_rels_path)
 
-    return theme
+    # Resolve theme via master rels → theme.xml
+    if master_rels_path in zf.namelist():
+        master_rels = etree.parse(zf.open(master_rels_path))
+        master_rels_dir = master_rels_path.rsplit('/', 1)[0].replace('/_rels', '')
+        for rel in master_rels.findall('.//rel:Relationship', NS):
+            if rel.get('Type', '').endswith('/theme'):
+                theme_path = _resolve_rel_target(
+                    master_rels_dir, rel.get('Target', ''))
+                break
+
+    # Theme fonts + fmtScheme (style lists referenced by fillRef/lnRef/effectRef)
+    if theme_path and theme_path in zf.namelist():
+        _extract_theme_from_file(zf, theme, theme_path)
+    else:
+        # Fallback: scan for any theme file (legacy behavior for malformed packages)
+        _extract_theme_fonts(zf, theme)
+
+    return theme, theme_path
+
+
+def _resolve_theme_map(
+    zf: zipfile.ZipFile,
+    slide_rels_path: str,
+    master_theme_path: Optional[str],
+) -> Dict[str, str]:
+    """Resolve the slide's effective theme color scheme.
+
+    Priority order:
+      1. themeOverride.xml referenced from the slide's rels (if present)
+      2. The master-chain theme.xml (resolved via master rels)
+      3. Legacy fallback: first theme file in the package
+    """
+    # 1. themeOverride on the slide's rels
+    if slide_rels_path in zf.namelist():
+        slide_rels_xml = etree.parse(zf.open(slide_rels_path))
+        slide_rels_dir = (
+            slide_rels_path.rsplit('/', 1)[0].replace('/_rels', ''))
+        for rel in slide_rels_xml.findall('.//rel:Relationship', NS):
+            if rel.get('Type', '').endswith('/themeOverride'):
+                over_path = _resolve_rel_target(
+                    slide_rels_dir, rel.get('Target', ''))
+                if over_path in zf.namelist():
+                    over_xml = etree.parse(zf.open(over_path))
+                    override_map = _parse_clr_scheme_from_tree(over_xml)
+                    if override_map:
+                        return override_map
+
+    # 2. Master-chain resolved theme
+    if master_theme_path:
+        return _extract_theme_map(zf, master_theme_path)
+
+    # 3. Legacy fallback
+    return _extract_theme_map(zf)
+
+
+def _parse_master_style(
+    tx_styles: etree._Element,
+    style_tag: str,
+) -> List[Dict[str, object]]:
+    """Parse a master txStyles child (titleStyle/bodyStyle/otherStyle) into
+    a list of per-level default run/paragraph dicts (index 0 = level 1).
+
+    Captures only the fields needed downstream for inheritance fallback:
+    size, bold, italic, latin_font, color_hex (theme slot only — unresolved).
+    """
+    NS_P = NS['p']
+    NS_A = NS['a']
+    style = tx_styles.find(f'{{{NS_P}}}{style_tag}')
+    if style is None:
+        return []
+
+    levels: List[Dict[str, object]] = []
+    for lvl in range(1, 10):
+        pPr = style.find(f'{{{NS_A}}}lvl{lvl}pPr')
+        if pPr is None:
+            if lvl == 1:
+                # Some templates use defPPr instead of lvl1pPr
+                pPr = style.find(f'{{{NS_A}}}defPPr')
+        if pPr is None:
+            levels.append({})
+            continue
+
+        entry: Dict[str, object] = {}
+        def_rpr = pPr.find(f'{{{NS_A}}}defRPr')
+        if def_rpr is not None:
+            sz = def_rpr.get('sz')
+            if sz and sz.isdigit():
+                entry['size'] = int(sz)
+            b = def_rpr.get('b')
+            if b is not None:
+                entry['bold'] = b == '1'
+            i = def_rpr.get('i')
+            if i is not None:
+                entry['italic'] = i == '1'
+            latin = def_rpr.find(f'{{{NS_A}}}latin')
+            if latin is not None:
+                tf = latin.get('typeface')
+                if tf:
+                    entry['latin_font'] = tf
+            # Color (solidFill → schemeClr val or srgbClr val)
+            sf = def_rpr.find(f'{{{NS_A}}}solidFill')
+            if sf is not None:
+                srgb = sf.find(f'{{{NS_A}}}srgbClr')
+                if srgb is not None:
+                    val = srgb.get('val')
+                    if val:
+                        entry['color_hex'] = f'#{val}'
+                else:
+                    scheme = sf.find(f'{{{NS_A}}}schemeClr')
+                    if scheme is not None:
+                        entry['scheme_color'] = scheme.get('val')
+        levels.append(entry)
+
+    return levels
+
+
+def _extract_theme_from_file(
+    zf: zipfile.ZipFile,
+    theme: ThemeData,
+    theme_path: str,
+) -> None:
+    """Parse a specific theme XML: fonts + fmtScheme style lists."""
+    NS_A = NS['a']
+    theme_xml = etree.parse(zf.open(theme_path))
+    root = theme_xml.getroot()
+
+    # Fonts (major/minor latin typeface)
+    for el in root.iter():
+        tag = _local_tag(el)
+        if tag == 'majorFont':
+            latin = el.find(f'{{{NS_A}}}latin')
+            if latin is not None:
+                theme.major_font = latin.get('typeface')
+        elif tag == 'minorFont':
+            latin = el.find(f'{{{NS_A}}}latin')
+            if latin is not None:
+                theme.minor_font = latin.get('typeface')
+
+    # fmtScheme: fillStyleLst, lnStyleLst, effectStyleLst, bgFillStyleLst
+    fmt_scheme = root.find(f'.//{{{NS_A}}}themeElements/{{{NS_A}}}fmtScheme')
+    if fmt_scheme is None:
+        return
+
+    fill_lst = fmt_scheme.find(f'{{{NS_A}}}fillStyleLst')
+    if fill_lst is not None:
+        theme.fill_style_lst = list(fill_lst)
+
+    ln_lst = fmt_scheme.find(f'{{{NS_A}}}lnStyleLst')
+    if ln_lst is not None:
+        theme.line_style_lst = list(ln_lst)
+
+    effect_lst = fmt_scheme.find(f'{{{NS_A}}}effectStyleLst')
+    if effect_lst is not None:
+        theme.effect_style_lst = list(effect_lst)
+
+    bg_lst = fmt_scheme.find(f'{{{NS_A}}}bgFillStyleLst')
+    if bg_lst is not None:
+        theme.bg_fill_style_lst = list(bg_lst)
 
 
 def _extract_theme_fonts(zf: zipfile.ZipFile, theme: ThemeData) -> None:

@@ -59,11 +59,18 @@ def extract_text_info(
     el: etree._Element,
     theme_map: Dict[str, str],
     color_map: Optional[Dict[str, str]] = None,
+    master_style_levels: Optional[List[Dict[str, Any]]] = None,
 ) -> TextInfo:
     """Extract complete text body from an element's txBody.
 
     Returns TextInfo with all body/paragraph/run properties populated.
     If no txBody is found, returns an empty TextInfo.
+
+    Args:
+        master_style_levels: Per-level defaults from master txStyles matching
+            this element's placeholder type (title/body/other). Used to fill
+            in run effective_size when the run has no explicit sz and no
+            shape-level lstStyle override.
     """
     tx_body = _find_by_local(el, 'txBody')
     if tx_body is None:
@@ -86,6 +93,63 @@ def extract_text_info(
         if _local_name(child) == 'p':
             para = _extract_paragraph(child, theme_map, color_map)
             info.paragraphs.append(para)
+
+    # Apply normAutofit fontScale to effective run sizes, with inheritance
+    # fallback for runs that have no explicit sz attribute.
+    # fontScale is in 1000ths of a percent (per OOXML spec); 100000 = 100%.
+    scale = None
+    if info.autofit == 'normAutofit':
+        fs = info.autofit_font_scale
+        if fs is not None and fs > 0 and fs != 100000:
+            scale = fs / 100000.0
+
+    # Build a per-level size lookup from the shape's own lstStyle (if present).
+    shape_lst_size: Dict[int, int] = {}
+    if info.list_style:
+        for entry in info.list_style:
+            level_tag = entry.get('level_tag', '')
+            def_rpr = entry.get('defRPr') or {}
+            sz = def_rpr.get('sz') if isinstance(def_rpr, dict) else None
+            if not sz:
+                continue
+            try:
+                sz_int = int(sz)
+            except (TypeError, ValueError):
+                continue
+            if level_tag == 'defPPr':
+                shape_lst_size[-1] = sz_int  # sentinel: applies to all
+            elif level_tag.startswith('lvl') and level_tag.endswith('pPr'):
+                try:
+                    lvl_n = int(level_tag[3:-3]) - 1
+                    shape_lst_size[lvl_n] = sz_int
+                except ValueError:
+                    pass
+
+    def _inherited_size(level: int) -> Optional[int]:
+        # 1. Shape lstStyle for this level
+        if level in shape_lst_size:
+            return shape_lst_size[level]
+        if -1 in shape_lst_size:
+            return shape_lst_size[-1]
+        # 2. Master style for the placeholder type at this level
+        if master_style_levels and 0 <= level < len(master_style_levels):
+            entry = master_style_levels[level]
+            if isinstance(entry, dict):
+                v = entry.get('size')
+                if isinstance(v, int):
+                    return v
+        return None
+
+    for para in info.paragraphs:
+        level = para.level or 0
+        for run in para.runs:
+            base = run.size if run.size is not None else _inherited_size(level)
+            if base is None:
+                continue
+            if scale is None:
+                run.effective_size = base
+            else:
+                run.effective_size = int(round(base * scale))
 
     return info
 

@@ -99,9 +99,22 @@ def extract_genome(
         List of GenomeElement in the same order as input.
     """
     theme_map = slide_data.theme_map
-    color_map = None
-    if slide_data.theme_data and slide_data.theme_data.color_map:
-        color_map = slide_data.theme_data.color_map
+    theme_data = slide_data.theme_data
+
+    # Per-source color maps: master/layout/slide each resolve colors through
+    # their own clrMap inheritance chain. The merged color_map retained as
+    # fallback for sources outside those three (e.g., smartart child drawings).
+    def _color_map_for(source: str) -> Optional[Dict[str, str]]:
+        if theme_data is None:
+            return None
+        if source == 'master':
+            return theme_data.master_color_map or None
+        if source == 'layout':
+            return theme_data.layout_color_map or None
+        # slide / smartart / fallback
+        return (theme_data.slide_color_map
+                or theme_data.color_map
+                or None)
 
     slide_area = float(slide_data.slide_w) * float(slide_data.slide_h)
 
@@ -113,6 +126,7 @@ def extract_genome(
     for flat in elements:
         el = flat.xml_element
         tag = flat.tag
+        color_map = _color_map_for(flat.source)
 
         ge = GenomeElement(
             # Copy all FlatElement fields
@@ -154,8 +168,11 @@ def extract_genome(
         # Obj 3: Shape Geometry
         _extract_geometry(el, tag, ge)
 
-        # Obj 4: Fill Properties
-        ge.fill = _extract_fill(el, tag, theme_map, color_map)
+        # Obj 4: Fill Properties (with grpFill resolution up the chain)
+        ge.fill = _extract_fill(
+            el, tag, theme_map, color_map,
+            group_chain=flat.group_chain,
+        )
 
         # Obj 5: Outline Properties
         ge.outline = _extract_outline(el, tag, theme_map, color_map)
@@ -166,8 +183,16 @@ def extract_genome(
         # Obj 7: Style References
         ge.style_refs = _extract_style_refs(el, tag, theme_map, color_map)
 
-        # Obj 8: Text Body
-        ge.text = extract_text_info(el, theme_map, color_map)
+        # Resolve unset fill/outline/effects from theme fmtScheme via style refs.
+        # Must happen after Obj 4/5/6 so explicit values take precedence.
+        _resolve_unset_from_style_refs(
+            ge, el, theme_data, theme_map, color_map)
+
+        # Obj 8: Text Body — with master txStyles inheritance fallback
+        master_levels = _pick_master_style(theme_data, ge.placeholder)
+        ge.text = extract_text_info(
+            el, theme_map, color_map,
+            master_style_levels=master_levels)
 
         # Obj 9: Connector Endpoints
         if tag == 'cxnSp':
@@ -176,6 +201,10 @@ def extract_genome(
         # Obj 10: Picture Properties
         if tag == 'pic':
             ge.picture = _extract_picture(el)
+
+        # B-5: graphicFrame content (chart / table / OLE / SmartArt)
+        if tag == 'graphicFrame':
+            ge.graphic_frame = _extract_graphic_frame(el)
 
         # Obj 11: Animation Binding
         shape_id = ge.shape_id
@@ -207,7 +236,89 @@ def extract_genome(
     # Obj 12: Size classification (requires full population for distribution)
     _classify_sizes(genome_elements)
 
+    # Obj 9 post-pass: resolve connector endpoints to slide-space coordinates.
+    # Done after the main loop so every target shape is available.
+    _resolve_connector_endpoints(genome_elements)
+
+    # B-4: Resolve the slide's effective background fill (slide → layout →
+    # master precedence) and stash it on SlideData so downstream phases can
+    # use it for role detection (background-vs-foreground) and generation.
+    slide_data.effective_background = _resolve_effective_background(
+        slide_data, theme_map)
+
     return genome_elements
+
+
+def _resolve_effective_background(
+    slide_data: SlideData,
+    theme_map: Dict[str, str],
+) -> Optional[Dict[str, Any]]:
+    """Walk slide → layout → master background overrides and return the
+    first non-empty bg element's parsed FillInfo.
+
+    In OOXML, the slide's own p:bg (if present) fully overrides the layout
+    background; the layout's p:bg fully overrides the master background.
+    """
+    td = slide_data.theme_data
+    # Priority order: slide > layout > master
+    candidates = [
+        ('slide', slide_data.slide_background, theme_map,
+         td.slide_color_map if td else None),
+        ('layout', td.layout_background if td else None, theme_map,
+         td.layout_color_map if td else None),
+        ('master', td.master_background if td else None, theme_map,
+         td.master_color_map if td else None),
+    ]
+    for source, bg_el, tmap, cmap in candidates:
+        if bg_el is None:
+            continue
+        # Background can contain bgPr (with a fill child) or bgRef (theme style ref)
+        bg_pr = _find_by_local(bg_el, 'bgPr')
+        if bg_pr is not None:
+            for child in bg_pr:
+                ctag = _local_name(child)
+                if ctag in _FILL_TAGS:
+                    fi = _parse_fill_element(child, tmap, cmap)
+                    if fi is not None:
+                        return {
+                            'source': source,
+                            'fill_type': fi.fill_type,
+                            'color': fi.color.__dict__ if fi.color else None,
+                            'gradient_stops': list(fi.gradient_stops) if fi.gradient_stops else None,
+                            'explicit_no_fill': fi.explicit_no_fill,
+                        }
+        bg_ref = _find_by_local(bg_el, 'bgRef')
+        if bg_ref is not None and td is not None:
+            # bgRef idx resolves into bgFillStyleLst
+            try:
+                idx = int(bg_ref.get('idx', '0'))
+            except (TypeError, ValueError):
+                idx = 0
+            if idx >= 1001 and td.bg_fill_style_lst:
+                i = idx - 1001
+                if 0 <= i < len(td.bg_fill_style_lst):
+                    tpl = td.bg_fill_style_lst[i]
+                    ref_color = find_color_child(bg_ref, tmap, cmap, 'bgRef')
+                    if ref_color is not None and ref_color.resolved_hex:
+                        # Substitute phClr with the bgRef's color
+                        hex_val = ref_color.resolved_hex.lstrip('#')
+                        ref_color_el = etree.fromstring(
+                            f'<a:srgbClr xmlns:a="{_NS_A}" val="{hex_val}"/>'
+                        )
+                        resolved_tpl = _substitute_phclr(tpl, ref_color_el)
+                    else:
+                        resolved_tpl = tpl
+                    fi = _parse_fill_element(resolved_tpl, tmap, cmap)
+                    if fi is not None:
+                        return {
+                            'source': source,
+                            'fill_type': fi.fill_type,
+                            'color': fi.color.__dict__ if fi.color else None,
+                            'gradient_stops': list(fi.gradient_stops) if fi.gradient_stops else None,
+                            'explicit_no_fill': fi.explicit_no_fill,
+                            'from_bg_ref': True,
+                        }
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -412,9 +523,11 @@ def _extract_geometry(el: etree._Element, tag: str, ge: GenomeElement):
     cust_geom = _find_by_local(sp_pr, 'custGeom')
     if cust_geom is not None:
         ge.custom_geometry = _parse_custom_geometry(cust_geom)
-        # Path signature: hash of the path structure
-        sig_data = etree.tostring(cust_geom, method='c14n')
-        ge.path_signature = hashlib.md5(sig_data).hexdigest()[:12]
+        # Canonical path signature: scale-invariant hash of path topology.
+        # Normalizes coordinates into each path's local w/h box so two
+        # visually identical shapes at different sizes (or with different
+        # absolute integer coordinates) produce the same signature.
+        ge.path_signature = _canonical_path_signature(ge.custom_geometry)
 
     # txXfrm (text frame transform different from shape)
     tx_xfrm = _find_by_local(sp_pr, 'txXfrm')
@@ -544,44 +657,133 @@ def _parse_custom_geometry(cust_geom: etree._Element) -> Dict[str, Any]:
     return result
 
 
+def _canonical_path_signature(custom_geometry: Dict[str, Any]) -> str:
+    """Build a scale-invariant hash of a custom-geometry path structure.
+
+    The signature ignores absolute coordinates and instead encodes the path
+    topology (command sequence) plus normalized positions within each path's
+    own w/h coordinate box. Two visually identical shapes at different sizes,
+    or stored with different integer coordinate ranges, produce the same
+    signature.
+
+    Rotations, flips, and slide-space position are handled upstream — the
+    caller compares signatures within a fingerprint bucket.
+    """
+    paths = custom_geometry.get('paths') or []
+    if not paths:
+        return hashlib.md5(b'empty').hexdigest()[:12]
+
+    def _f(v: str, denom: int) -> str:
+        if denom <= 0:
+            return '0.0000'
+        try:
+            return f"{int(v) / denom:.4f}"
+        except (TypeError, ValueError):
+            return '0.0000'
+
+    parts: List[str] = []
+    for path in paths:
+        w = path.get('w') or 0
+        h = path.get('h') or 0
+        parts.append(f"P{path.get('fill', 'norm')}{int(bool(path.get('stroke')))}")
+        for cmd in path.get('commands', []):
+            ctype = cmd.get('type', '')
+            if ctype in ('moveTo', 'lnTo'):
+                parts.append(f"{ctype[:1].upper()}{_f(cmd.get('x', '0'), w)},{_f(cmd.get('y', '0'), h)}")
+            elif ctype in ('cubicBezTo', 'quadBezTo'):
+                tag = 'C' if ctype == 'cubicBezTo' else 'Q'
+                coords = ','.join(
+                    f"{_f(p.get('x', '0'), w)},{_f(p.get('y', '0'), h)}"
+                    for p in cmd.get('points', [])
+                )
+                parts.append(f"{tag}{coords}")
+            elif ctype == 'arcTo':
+                parts.append(
+                    f"A{_f(cmd.get('wR', '0'), w)},{_f(cmd.get('hR', '0'), h)},"
+                    f"{cmd.get('stAng', '0')},{cmd.get('swAng', '0')}"
+                )
+            elif ctype == 'close':
+                parts.append('Z')
+            else:
+                parts.append(ctype)
+
+    canonical = '|'.join(parts).encode('utf-8')
+    return hashlib.md5(canonical).hexdigest()[:12]
+
+
 # ---------------------------------------------------------------------------
 #  Objective 4: Fill Properties
 # ---------------------------------------------------------------------------
+
+def _parse_fill_element(
+    fill_el: etree._Element,
+    theme_map: Dict[str, str],
+    color_map: Optional[Dict[str, str]],
+) -> Optional[FillInfo]:
+    """Parse a top-level fill element (a:solidFill, a:gradFill, ...).
+
+    Returns None for a:grpFill (caller must resolve via parent).
+    """
+    ftag = _local_name(fill_el)
+    if ftag == 'noFill':
+        return FillInfo(fill_type='none', explicit_no_fill=True)
+    if ftag == 'solidFill':
+        color = find_color_child(fill_el, theme_map, color_map, 'fill')
+        return FillInfo(fill_type='solid', color=color)
+    if ftag == 'gradFill':
+        return _parse_gradient_fill(fill_el, theme_map, color_map)
+    if ftag == 'pattFill':
+        return _parse_pattern_fill(fill_el, theme_map, color_map)
+    if ftag == 'blipFill':
+        return _parse_blip_fill(fill_el)
+    if ftag == 'grpFill':
+        return None  # signal: resolve from parent
+    return None
+
+
+_FILL_TAGS = ('noFill', 'solidFill', 'gradFill', 'pattFill', 'blipFill', 'grpFill')
+
 
 def _extract_fill(
     el: etree._Element,
     tag: str,
     theme_map: Dict[str, str],
     color_map: Optional[Dict[str, str]],
+    group_chain: Optional[List[etree._Element]] = None,
 ) -> FillInfo:
-    """Extract fill from spPr or grpSpPr."""
+    """Extract fill from spPr or grpSpPr.
+
+    If the element declares a:grpFill, walk outward through group_chain
+    (innermost → outermost) until a concrete fill is found. This matches
+    OOXML semantics — grpFill means "inherit the enclosing group's fill".
+    """
     sp_pr = _find_by_local(el, 'spPr')
     if sp_pr is None:
         sp_pr = _find_by_local(el, 'grpSpPr')
     if sp_pr is None:
         return FillInfo(fill_type='none')
 
-    for child in sp_pr:
-        ftag = _local_name(child)
+    def _parse(container: etree._Element) -> Optional[FillInfo]:
+        for child in container:
+            if _local_name(child) in _FILL_TAGS:
+                return _parse_fill_element(child, theme_map, color_map)
+        return None
 
-        if ftag == 'noFill':
-            return FillInfo(fill_type='none')
+    fill = _parse(sp_pr)
+    if fill is not None:
+        return fill
 
-        if ftag == 'solidFill':
-            color = find_color_child(child, theme_map, color_map, 'fill')
-            return FillInfo(fill_type='solid', color=color)
-
-        if ftag == 'gradFill':
-            return _parse_gradient_fill(child, theme_map, color_map)
-
-        if ftag == 'pattFill':
-            return _parse_pattern_fill(child, theme_map, color_map)
-
-        if ftag == 'blipFill':
-            return _parse_blip_fill(child)
-
-        if ftag == 'grpFill':
-            return FillInfo(fill_type='group')
+    # grpFill (or no fill element at all) — walk outward through groups
+    if group_chain:
+        for grp in reversed(group_chain):
+            g_sp_pr = _find_by_local(grp, 'grpSpPr')
+            if g_sp_pr is None:
+                continue
+            resolved = _parse(g_sp_pr)
+            if resolved is not None:
+                resolved.inherited_from_group = True
+                return resolved
+        return FillInfo(fill_type='group')
 
     return FillInfo(fill_type='none')
 
@@ -733,6 +935,15 @@ def _extract_outline(
     if ln is None:
         return OutlineInfo()
 
+    return _parse_outline_ln(ln, theme_map, color_map)
+
+
+def _parse_outline_ln(
+    ln: etree._Element,
+    theme_map: Dict[str, str],
+    color_map: Optional[Dict[str, str]],
+) -> OutlineInfo:
+    """Parse an a:ln element into an OutlineInfo."""
     info = OutlineInfo(has_outline=True)
     info.width = _int_attr(ln, 'w')
     info.compound = ln.get('cmpd')
@@ -804,26 +1015,7 @@ def _extract_effects(
 
     effect_lst = _find_by_local(sp_pr, 'effectLst')
     if effect_lst is not None:
-        for child in effect_lst:
-            ctag = _local_name(child)
-            if ctag == 'outerShdw':
-                info.outer_shadow = _parse_shadow(child, theme_map, color_map)
-            elif ctag == 'innerShdw':
-                info.inner_shadow = _parse_shadow(child, theme_map, color_map)
-            elif ctag == 'glow':
-                d = dict(child.attrib)
-                clr = find_color_child(child, theme_map, color_map, 'effect.glow')
-                if clr:
-                    d['color'] = {
-                        'resolved_hex': clr.resolved_hex,
-                        'raw_type': clr.raw_type,
-                        'raw_value': clr.raw_value,
-                    }
-                info.glow = d
-            elif ctag == 'softEdge':
-                info.soft_edge = dict(child.attrib)
-            elif ctag == 'reflection':
-                info.reflection = dict(child.attrib)
+        _populate_effect_lst(info, effect_lst, theme_map, color_map)
 
     effect_dag = _find_by_local(sp_pr, 'effectDag')
     if effect_dag is not None:
@@ -840,6 +1032,35 @@ def _extract_effects(
         info.shape_3d = _parse_shape_3d(sp3d)
 
     return info
+
+
+def _populate_effect_lst(
+    info: EffectsInfo,
+    effect_lst: etree._Element,
+    theme_map: Dict[str, str],
+    color_map: Optional[Dict[str, str]],
+) -> None:
+    """Populate an EffectsInfo from an a:effectLst element."""
+    for child in effect_lst:
+        ctag = _local_name(child)
+        if ctag == 'outerShdw':
+            info.outer_shadow = _parse_shadow(child, theme_map, color_map)
+        elif ctag == 'innerShdw':
+            info.inner_shadow = _parse_shadow(child, theme_map, color_map)
+        elif ctag == 'glow':
+            d = dict(child.attrib)
+            clr = find_color_child(child, theme_map, color_map, 'effect.glow')
+            if clr:
+                d['color'] = {
+                    'resolved_hex': clr.resolved_hex,
+                    'raw_type': clr.raw_type,
+                    'raw_value': clr.raw_value,
+                }
+            info.glow = d
+        elif ctag == 'softEdge':
+            info.soft_edge = dict(child.attrib)
+        elif ctag == 'reflection':
+            info.reflection = dict(child.attrib)
 
 
 def _parse_shadow(
@@ -926,6 +1147,261 @@ def _extract_style_refs(
 
 
 # ---------------------------------------------------------------------------
+#  Theme fmtScheme resolution — apply fillRef/lnRef/effectRef from theme
+# ---------------------------------------------------------------------------
+
+_NS_A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+_COLOR_TAGS_SET = {
+    'srgbClr', 'schemeClr', 'hslClr', 'sysClr', 'prstClr', 'scrgbClr',
+}
+
+
+def _find_raw_color_child(parent: etree._Element) -> Optional[etree._Element]:
+    """Return the first color-element child (srgbClr/schemeClr/...) unparsed."""
+    for child in parent:
+        if _local_name(child) in _COLOR_TAGS_SET:
+            return child
+    return None
+
+
+def _deep_copy_el(src: etree._Element) -> etree._Element:
+    """Create a detached deep copy of an element preserving namespaces."""
+    return etree.fromstring(etree.tostring(src))
+
+
+def _substitute_phclr(
+    template_el: etree._Element,
+    ref_color_el: etree._Element,
+) -> etree._Element:
+    """Deep-copy template_el, replace every schemeClr[val='phClr'] with ref_color_el.
+
+    Modifiers inside the phClr schemeClr are appended to the replacement color
+    so theme tint/shade/lumMod are preserved (this is how PowerPoint applies
+    theme style references).
+    """
+    new_root = _deep_copy_el(template_el)
+    # iter finds phClr anywhere inside the subtree
+    ph_clr_tag = f'{{{_NS_A}}}schemeClr'
+    to_replace: List[etree._Element] = []
+    for sch in new_root.iter(ph_clr_tag):
+        if sch.get('val') == 'phClr':
+            to_replace.append(sch)
+
+    for sch in to_replace:
+        replacement = _deep_copy_el(ref_color_el)
+        # Append any modifier children that were inside the phClr placeholder
+        for mod in list(sch):
+            replacement.append(_deep_copy_el(mod))
+        parent = sch.getparent()
+        if parent is None:
+            # phClr was the root — return replacement directly
+            return replacement
+        idx = list(parent).index(sch)
+        parent.remove(sch)
+        parent.insert(idx, replacement)
+
+    return new_root
+
+
+def _lookup_style_template(
+    idx: Optional[int],
+    normal_list: List[etree._Element],
+    bg_list: Optional[List[etree._Element]] = None,
+) -> Optional[etree._Element]:
+    """Look up a style template by 1-based idx.
+
+    idx 1-999 → normal_list[idx-1]
+    idx 1000+ → bg_list[idx-1001] (fillRef only; other refs have no bg variant)
+    """
+    if idx is None or idx < 1:
+        return None
+    if idx >= 1000:
+        if bg_list is None:
+            return None
+        bg_idx = idx - 1001
+        if 0 <= bg_idx < len(bg_list):
+            return bg_list[bg_idx]
+        return None
+    n_idx = idx - 1
+    if 0 <= n_idx < len(normal_list):
+        return normal_list[n_idx]
+    return None
+
+
+def _resolve_fill_style_ref(
+    fill_ref: etree._Element,
+    theme_data: Any,
+    theme_map: Dict[str, str],
+    color_map: Optional[Dict[str, str]],
+) -> Optional[FillInfo]:
+    """Resolve an a:fillRef against theme fmtScheme into a FillInfo."""
+    if theme_data is None:
+        return None
+    idx = _int_attr(fill_ref, 'idx')
+    template = _lookup_style_template(
+        idx, theme_data.fill_style_lst, theme_data.bg_fill_style_lst)
+    if template is None:
+        return None
+    ref_color = _find_raw_color_child(fill_ref)
+    if ref_color is None:
+        resolved_el = _deep_copy_el(template)
+    else:
+        resolved_el = _substitute_phclr(template, ref_color)
+    fill = _parse_fill_element(resolved_el, theme_map, color_map)
+    if fill is not None:
+        fill.inherited_from_style_ref = True
+    return fill
+
+
+def _resolve_line_style_ref(
+    ln_ref: etree._Element,
+    theme_data: Any,
+    theme_map: Dict[str, str],
+    color_map: Optional[Dict[str, str]],
+) -> Optional[OutlineInfo]:
+    """Resolve an a:lnRef against theme fmtScheme into an OutlineInfo."""
+    if theme_data is None:
+        return None
+    idx = _int_attr(ln_ref, 'idx')
+    template = _lookup_style_template(idx, theme_data.line_style_lst, None)
+    if template is None:
+        return None
+    ref_color = _find_raw_color_child(ln_ref)
+    if ref_color is None:
+        resolved_el = _deep_copy_el(template)
+    else:
+        resolved_el = _substitute_phclr(template, ref_color)
+    outline = _parse_outline_ln(resolved_el, theme_map, color_map)
+    outline.inherited_from_style_ref = True
+    return outline
+
+
+def _resolve_effect_style_ref(
+    effect_ref: etree._Element,
+    theme_data: Any,
+    theme_map: Dict[str, str],
+    color_map: Optional[Dict[str, str]],
+) -> Optional[EffectsInfo]:
+    """Resolve an a:effectRef against theme fmtScheme into an EffectsInfo.
+
+    Each entry in effect_style_lst is an a:effectStyle wrapper containing
+    an a:effectLst (and optionally a:scene3d, a:sp3d).
+    """
+    if theme_data is None:
+        return None
+    idx = _int_attr(effect_ref, 'idx')
+    template = _lookup_style_template(idx, theme_data.effect_style_lst, None)
+    if template is None:
+        return None
+    ref_color = _find_raw_color_child(effect_ref)
+    if ref_color is None:
+        resolved_el = _deep_copy_el(template)
+    else:
+        resolved_el = _substitute_phclr(template, ref_color)
+
+    info = EffectsInfo()
+    info.inherited_from_style_ref = True
+
+    # Walk the resolved effectStyle wrapper for effectLst / scene3d / sp3d
+    for child in resolved_el.iter():
+        ctag = _local_name(child)
+        if ctag == 'effectLst' and child is not resolved_el:
+            _populate_effect_lst(info, child, theme_map, color_map)
+        elif ctag == 'scene3d' and child is not resolved_el:
+            info.camera = _extract_3d_camera(child)
+            info.light_rig = _extract_3d_light(child)
+        elif ctag == 'sp3d' and child is not resolved_el:
+            info.shape_3d = _parse_shape_3d(child)
+    return info
+
+
+def _pick_master_style(
+    theme_data: Any,
+    placeholder: Optional[Dict[str, Any]],
+) -> Optional[List[Dict[str, Any]]]:
+    """Select the appropriate master txStyles levels for an element.
+
+    title placeholders (title, ctrTitle) → master_title_style
+    body-like placeholders (body, subTitle)  → master_body_style
+    everything else (including non-placeholder shapes) → master_other_style
+    """
+    if theme_data is None:
+        return None
+    ph_type: Optional[str] = None
+    if placeholder and isinstance(placeholder, dict):
+        ph_type = placeholder.get('type')
+
+    if ph_type in ('title', 'ctrTitle'):
+        levels = theme_data.master_title_style
+    elif ph_type in ('body', 'subTitle'):
+        levels = theme_data.master_body_style
+    else:
+        levels = theme_data.master_other_style
+    return levels or None
+
+
+def _resolve_unset_from_style_refs(
+    ge: GenomeElement,
+    el: etree._Element,
+    theme_data: Any,
+    theme_map: Dict[str, str],
+    color_map: Optional[Dict[str, str]],
+) -> None:
+    """Post-pass: if fill/outline/effects were unset on the shape,
+    resolve them from theme fmtScheme via the shape's p:style refs.
+
+    Explicit `a:noFill` beats fillRef. Explicit spPr/ln beats lnRef.
+    Existing effectLst/effectDag beats effectRef.
+    """
+    if theme_data is None:
+        return
+    style = _find_by_local(el, 'style')
+    if style is None:
+        return
+
+    # Fill
+    needs_fill = (
+        ge.fill is not None
+        and ge.fill.fill_type == 'none'
+        and not ge.fill.explicit_no_fill
+        and not ge.fill.inherited_from_group
+    )
+    if needs_fill:
+        fill_ref = _find_by_local(style, 'fillRef')
+        if fill_ref is not None:
+            resolved = _resolve_fill_style_ref(
+                fill_ref, theme_data, theme_map, color_map)
+            if resolved is not None:
+                ge.fill = resolved
+
+    # Outline
+    if ge.outline is None or not ge.outline.has_outline:
+        ln_ref = _find_by_local(style, 'lnRef')
+        if ln_ref is not None:
+            resolved_ol = _resolve_line_style_ref(
+                ln_ref, theme_data, theme_map, color_map)
+            if resolved_ol is not None:
+                ge.outline = resolved_ol
+
+    # Effects — only fill from style ref if nothing was set
+    eff = ge.effects
+    needs_effects = eff is None or (
+        eff.outer_shadow is None and eff.inner_shadow is None
+        and eff.glow is None and eff.soft_edge is None
+        and eff.reflection is None and eff.effect_dag is None
+        and eff.camera is None and eff.light_rig is None
+        and eff.shape_3d is None
+    )
+    if needs_effects:
+        eff_ref = _find_by_local(style, 'effectRef')
+        if eff_ref is not None:
+            resolved_ef = _resolve_effect_style_ref(
+                eff_ref, theme_data, theme_map, color_map)
+            if resolved_ef is not None:
+                ge.effects = resolved_ef
+
+
+# ---------------------------------------------------------------------------
 #  Objective 9: Connector Endpoints
 # ---------------------------------------------------------------------------
 
@@ -959,6 +1435,225 @@ def _extract_connector(el: etree._Element) -> Optional[Dict[str, Any]]:
             result['connector_type'] = prst_geom.get('prst')
 
     return result if result else None
+
+
+def _resolve_connector_endpoints(elements: List[GenomeElement]) -> None:
+    """Map each connector's stCxn/endCxn references to slide-space points.
+
+    Populates connector['start_pt'], ['end_pt'], ['start_target_index'],
+    ['end_target_index']. When stCxn/endCxn are absent, falls back to the
+    connector shape's own bbox endpoints (first/last visual_path point).
+    """
+    from .preset_cxn import resolve_preset_cxn_site, resolve_custom_cxn_site
+
+    # Build shape_id -> GenomeElement index lookup
+    by_shape_id: Dict[str, int] = {}
+    for i, ge in enumerate(elements):
+        if ge.shape_id:
+            by_shape_id[ge.shape_id] = i
+
+    def _endpoint_for(target_idx: int, site_idx: Optional[int]) -> Optional[Tuple[float, float]]:
+        tgt = elements[target_idx]
+        # Prefer custom cxn sites when available
+        if tgt.custom_geometry:
+            sites = tgt.custom_geometry.get('cxn_sites')
+            if sites:
+                paths = tgt.custom_geometry.get('paths') or []
+                if paths:
+                    pw = paths[0].get('w') or 0
+                    ph = paths[0].get('h') or 0
+                    pt = resolve_custom_cxn_site(
+                        sites, site_idx, pw, ph,
+                        tgt.bbox, tgt.rotation, tgt.flip_h, tgt.flip_v,
+                    )
+                    if pt is not None:
+                        return pt
+        # Fall back to preset sites
+        return resolve_preset_cxn_site(
+            tgt.preset, site_idx,
+            tgt.bbox, tgt.rotation, tgt.flip_h, tgt.flip_v,
+        )
+
+    def _bbox_endpoint(ge: GenomeElement, which: str) -> Tuple[float, float]:
+        """Fallback when no cxn reference exists: use the connector shape's
+        own bbox corner based on its flip state. 'start' = top-left,
+        'end' = bottom-right by convention unless flipped.
+        """
+        b = ge.bbox
+        if which == 'start':
+            x = b.x + (b.cx if ge.flip_h else 0)
+            y = b.y + (b.cy if ge.flip_v else 0)
+        else:
+            x = b.x + (0 if ge.flip_h else b.cx)
+            y = b.y + (0 if ge.flip_v else b.cy)
+        return float(x), float(y)
+
+    for ge in elements:
+        if ge.tag != 'cxnSp' or not ge.connector:
+            continue
+        conn = ge.connector
+
+        start_id = conn.get('start_id')
+        start_idx = conn.get('start_idx')
+        if start_id and start_id in by_shape_id:
+            ti = by_shape_id[start_id]
+            conn['start_target_index'] = ti
+            pt = _endpoint_for(ti, start_idx)
+            conn['start_pt'] = pt if pt is not None else _bbox_endpoint(ge, 'start')
+        else:
+            conn['start_pt'] = _bbox_endpoint(ge, 'start')
+
+        end_id = conn.get('end_id')
+        end_idx = conn.get('end_idx')
+        if end_id and end_id in by_shape_id:
+            ti = by_shape_id[end_id]
+            conn['end_target_index'] = ti
+            pt = _endpoint_for(ti, end_idx)
+            conn['end_pt'] = pt if pt is not None else _bbox_endpoint(ge, 'end')
+        else:
+            conn['end_pt'] = _bbox_endpoint(ge, 'end')
+
+
+# ---------------------------------------------------------------------------
+#  B-5: graphicFrame content extraction (chart, table, OLE, diagram)
+# ---------------------------------------------------------------------------
+
+_GFRAME_URI_CHART = 'http://schemas.openxmlformats.org/drawingml/2006/chart'
+_GFRAME_URI_TABLE = 'http://schemas.openxmlformats.org/drawingml/2006/table'
+_GFRAME_URI_DIAGRAM = 'http://schemas.openxmlformats.org/drawingml/2006/diagram'
+_GFRAME_URI_OLE = 'http://schemas.openxmlformats.org/presentationml/2006/ole'
+
+
+def _extract_graphic_frame(el: etree._Element) -> Optional[Dict[str, Any]]:
+    """Extract content from a p:graphicFrame.
+
+    Classifies the frame by its a:graphicData/@uri and extracts kind-specific
+    information (table rows/cells, chart rId, diagram rId, OLE prog_id).
+    """
+    graphic = _find_by_local(el, 'graphic')
+    if graphic is None:
+        return None
+    graphic_data = _find_by_local(graphic, 'graphicData')
+    if graphic_data is None:
+        return None
+
+    uri = graphic_data.get('uri', '')
+    result: Dict[str, Any] = {
+        'uri': uri,
+        'kind': 'other',
+        'rId': None,
+        'table': None,
+        'chart_type': None,
+        'ole_prog_id': None,
+    }
+
+    if uri == _GFRAME_URI_CHART:
+        result['kind'] = 'chart'
+        # Chart is referenced via <c:chart r:id="rIdX"/>
+        for desc in graphic_data.iter():
+            lname = _local_name(desc)
+            if lname == 'chart':
+                for attr in desc.attrib:
+                    if attr.endswith('}id') or attr == 'id':
+                        result['rId'] = desc.attrib[attr]
+                        break
+                break
+    elif uri == _GFRAME_URI_TABLE:
+        result['kind'] = 'table'
+        tbl = _find_by_local(graphic_data, 'tbl')
+        if tbl is not None:
+            result['table'] = _parse_table(tbl)
+    elif uri == _GFRAME_URI_DIAGRAM:
+        result['kind'] = 'diagram'
+        # Diagram has multiple rIds (data, layout, style, colors)
+        rids: Dict[str, str] = {}
+        for desc in graphic_data.iter():
+            lname = _local_name(desc)
+            if lname in ('relIds',):
+                for attr, val in desc.attrib.items():
+                    name = attr.split('}')[-1]
+                    rids[name] = val
+        result['diagram_rIds'] = rids if rids else None
+    elif 'ole' in uri.lower() or 'oleObject' in uri:
+        result['kind'] = 'ole'
+        for desc in graphic_data.iter():
+            lname = _local_name(desc)
+            if lname in ('oleObj', 'OLEObject'):
+                result['ole_prog_id'] = desc.get('progId')
+                for attr in desc.attrib:
+                    if attr.endswith('}id'):
+                        result['rId'] = desc.attrib[attr]
+                        break
+                break
+
+    return result
+
+
+def _parse_table(tbl: etree._Element) -> Dict[str, Any]:
+    """Parse an a:tbl element into a structured representation.
+
+    Captures grid column widths, row heights, and per-cell text content plus
+    merge/span information so learn/generate can reconstruct the table.
+    """
+    result: Dict[str, Any] = {
+        'grid_cols': [],
+        'rows': [],
+        'table_props': {},
+    }
+
+    tbl_grid = _find_by_local(tbl, 'tblGrid')
+    if tbl_grid is not None:
+        for gc in tbl_grid:
+            if _local_name(gc) == 'gridCol':
+                try:
+                    result['grid_cols'].append(int(gc.get('w', '0')))
+                except (TypeError, ValueError):
+                    result['grid_cols'].append(0)
+
+    tbl_pr = _find_by_local(tbl, 'tblPr')
+    if tbl_pr is not None:
+        result['table_props'] = dict(tbl_pr.attrib)
+
+    for tr in tbl:
+        if _local_name(tr) != 'tr':
+            continue
+        row: Dict[str, Any] = {
+            'height': 0,
+            'cells': [],
+        }
+        try:
+            row['height'] = int(tr.get('h', '0'))
+        except (TypeError, ValueError):
+            pass
+        for tc in tr:
+            if _local_name(tc) != 'tc':
+                continue
+            cell: Dict[str, Any] = {
+                'row_span': int(tc.get('rowSpan', '1') or '1'),
+                'grid_span': int(tc.get('gridSpan', '1') or '1'),
+                'h_merge': tc.get('hMerge') == '1',
+                'v_merge': tc.get('vMerge') == '1',
+                'text': '',
+            }
+            # Extract cell text
+            tx_body = _find_by_local(tc, 'txBody')
+            if tx_body is not None:
+                parts: List[str] = []
+                for p in tx_body:
+                    if _local_name(p) != 'p':
+                        continue
+                    para_text: List[str] = []
+                    for run in p:
+                        if _local_name(run) == 'r':
+                            t = _find_by_local(run, 't')
+                            if t is not None and t.text:
+                                para_text.append(t.text)
+                    parts.append(''.join(para_text))
+                cell['text'] = '\n'.join(parts)
+            row['cells'].append(cell)
+        result['rows'].append(row)
+
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1071,23 +1766,47 @@ def _build_animation_map(
                          'animScale', 'animClr', 'set'):
                 effect = _parse_anim_effect(child, trigger, seq_idx[0])
                 if effect:
-                    # Find target shape ID
-                    tgt_id = _find_anim_target(child)
-                    if tgt_id:
-                        result.setdefault(tgt_id, []).append(effect)
+                    # Find target shape ID (+ target type metadata)
+                    tgt_info = _find_anim_target_info(child)
+                    if tgt_info and tgt_info.get('shape_id'):
+                        effect.target_type = tgt_info.get('target_type')
+                        effect.target_paragraph_indices = tgt_info.get('paragraphs')
+                        effect.target_bg = tgt_info.get('bg', False)
+                        effect.target_oleChartEl_type = tgt_info.get('oleChartEl_type')
+                        result.setdefault(tgt_info['shape_id'], []).append(effect)
                         seq_idx[0] += 1
 
             elif tag == 'cTn':
-                # Common time node — may contain stCondLst with trigger info
+                # Common time node — stCondLst holds the trigger for its
+                # direct children. nodeType attribute also disambiguates
+                # withEffect / afterEffect / mainSeq, etc. A cond with
+                # evt=onClick forces onClick, delay=0 means withPrev,
+                # anything else is afterPrev. nodeType takes precedence
+                # over heuristic delay interpretation when present.
                 new_trigger = trigger
-                st_cond = _find_by_local(child, 'stCondLst')
-                if st_cond is not None:
-                    for cond in st_cond:
-                        if _local_name(cond) == 'cond':
+                node_type = child.get('nodeType')
+                if node_type == 'clickEffect':
+                    new_trigger = 'onClick'
+                elif node_type in ('withEffect',):
+                    new_trigger = 'withPrev'
+                elif node_type in ('afterEffect',):
+                    new_trigger = 'afterPrev'
+                else:
+                    st_cond = _find_by_local(child, 'stCondLst')
+                    if st_cond is not None:
+                        for cond in st_cond:
+                            if _local_name(cond) != 'cond':
+                                continue
                             evt = cond.get('evt')
+                            delay = cond.get('delay')
                             if evt == 'onClick':
                                 new_trigger = 'onClick'
-                            elif cond.get('delay') == '0':
+                                break
+                            # Only a bare cond with no evt and delay=0
+                            # means withPrev. Any cond with a non-zero
+                            # delay or no delay attribute implies
+                            # afterPrev semantics.
+                            if delay == '0':
                                 new_trigger = 'withPrev'
                             else:
                                 new_trigger = 'afterPrev'
@@ -1224,11 +1943,65 @@ def _parse_anim_effect(
 
 
 def _find_anim_target(el: etree._Element) -> Optional[str]:
-    """Find the target shape ID from an animation element."""
-    # Walk to find spTgt
+    """Find the target shape ID from an animation element (legacy)."""
+    info = _find_anim_target_info(el)
+    return info['shape_id'] if info else None
+
+
+def _find_anim_target_info(el: etree._Element) -> Optional[Dict[str, Any]]:
+    """Resolve an animation target to its shape_id plus target-type metadata.
+
+    OOXML animation targets can be:
+      - spTgt            → whole shape
+      - spTgt/txEl       → specific paragraphs in the shape's text body
+      - spTgt/subSp      → a subshape in a grouped shape (spid)
+      - spTgt/oleChartEl → a data point in an embedded chart
+      - spTgt/graphicEl  → a graphic element (SmartArt node, etc.)
+      - spTgt/bg         → the shape's background
+      - inkTgt           → ink trace target
+
+    The shape_id is always the p:spTgt/@spid. Additional data is stored so
+    downstream learn/generate can target the correct subelement.
+    """
     for desc in el.iter():
-        if _local_name(desc) == 'spTgt':
-            return desc.get('spid')
+        if _local_name(desc) != 'spTgt':
+            continue
+        info: Dict[str, Any] = {
+            'shape_id': desc.get('spid'),
+            'target_type': 'sp',
+        }
+        # Inspect children for specialized target descriptors.
+        for child in desc:
+            ctag = _local_name(child)
+            if ctag == 'txEl':
+                info['target_type'] = 'txEl'
+                # pRg gives paragraph range: st..end (inclusive)
+                p_rg = _find_by_local(child, 'pRg')
+                if p_rg is not None:
+                    try:
+                        st = int(p_rg.get('st', '0'))
+                        en = int(p_rg.get('end', str(st)))
+                        info['paragraphs'] = list(range(st, en + 1))
+                    except (TypeError, ValueError):
+                        pass
+                # charRg (character range) also possible — preserve as-is
+                c_rg = _find_by_local(child, 'charRg')
+                if c_rg is not None:
+                    info['char_range'] = {
+                        'st': c_rg.get('st'), 'end': c_rg.get('end'),
+                    }
+            elif ctag == 'subSp':
+                info['target_type'] = 'subSp'
+                info['shape_id'] = child.get('spid') or info['shape_id']
+            elif ctag == 'oleChartEl':
+                info['target_type'] = 'oleChartEl'
+                info['oleChartEl_type'] = child.get('type')
+                info['oleChartEl_lvl'] = child.get('lvl')
+            elif ctag == 'graphicEl':
+                info['target_type'] = 'graphicEl'
+            elif ctag == 'bg':
+                info['bg'] = True
+        return info
     return None
 
 
@@ -1237,36 +2010,69 @@ def _find_anim_target(el: etree._Element) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 def _classify_sizes(elements: List[GenomeElement]):
-    """Classify element sizes based on the distribution of areas.
+    """Classify element sizes using natural breaks in the slide's distribution.
 
-    Uses percentile-based classification derived from the slide's own
-    element population (Rule 13: no hardcoded thresholds).
+    Rule 13: no hardcoded thresholds. The boundaries between size classes
+    come from the slide's own log-area distribution — we find the largest
+    gaps between consecutive elements and use those as the class breaks.
+
+    Produces up to four classes (tiny/small/medium/large). Slides with fewer
+    than four distinct sizes collapse into correspondingly fewer classes.
     """
     if not elements:
         return
+
+    # Zero-area (degenerate, connectors collapsed to a point, empty groups
+    # whose children resolved to empty bboxes, etc.) get an explicit 'zero'
+    # class and are excluded from the distribution-based classification.
+    for idx, e in enumerate(elements):
+        if e.bbox.area <= 0:
+            e.size_class = 'zero'
 
     areas = [(i, e.bbox.area) for i, e in enumerate(elements) if e.bbox.area > 0]
     if not areas:
         return
 
-    # Sort by area for rank assignment
+    # Sort by area and assign ranks
     areas.sort(key=lambda x: x[1])
     total = len(areas)
-
-    for rank, (idx, area) in enumerate(areas):
+    for rank, (idx, _) in enumerate(areas):
         elements[idx].area_rank = rank + 1
 
-    # Percentile-based classification
-    for rank, (idx, area) in enumerate(areas):
-        pct = rank / total
-        if pct < 0.15:
-            elements[idx].size_class = 'tiny'
-        elif pct < 0.40:
-            elements[idx].size_class = 'small'
-        elif pct < 0.75:
-            elements[idx].size_class = 'medium'
-        else:
-            elements[idx].size_class = 'large'
+    # Trivial cases: fewer than 4 elements → assign classes by relative rank
+    class_names = ['tiny', 'small', 'medium', 'large']
+    if total == 1:
+        elements[areas[0][0]].size_class = 'medium'
+        return
+    if total <= 4:
+        for rank, (idx, _) in enumerate(areas):
+            elements[idx].size_class = class_names[
+                min(rank * len(class_names) // total, len(class_names) - 1)
+            ]
+        return
+
+    # Natural-breaks classification on log(area):
+    # 1. Compute consecutive log-area gaps
+    # 2. Take the three largest gaps as class boundaries
+    # 3. Each element is classified by which side of the boundaries it falls on
+    log_areas = [math.log(a) for _, a in areas]
+    gaps = [
+        (i, log_areas[i + 1] - log_areas[i])
+        for i in range(len(log_areas) - 1)
+    ]
+    # Sort gaps descending; take up to 3 as break points
+    gaps.sort(key=lambda g: g[1], reverse=True)
+    break_ranks = sorted(g[0] + 1 for g in gaps[:3])  # rank-space boundaries
+
+    def _class_for_rank(r: int) -> str:
+        cls = 0
+        for b in break_ranks:
+            if r >= b:
+                cls += 1
+        return class_names[min(cls, len(class_names) - 1)]
+
+    for rank, (idx, _) in enumerate(areas):
+        elements[idx].size_class = _class_for_rank(rank)
 
 
 # ---------------------------------------------------------------------------

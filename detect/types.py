@@ -1,7 +1,7 @@
 """Core data types for the detection pipeline.
 
 Each phase enriches elements with more data. The inheritance chain:
-  FlatElement -> GenomeElement -> EnrichedElement
+  FlatElement -> GenomeElement
 
 All types are dataclasses. No methods with business logic — types are pure data.
 """
@@ -31,23 +31,70 @@ class ThemeData:
     minor_font: Optional[str] = None      # body typeface (e.g., "Calibri")
     # Background
     master_background: Optional[etree._Element] = None  # p:bg element
-    # Color map overrides (master's clrMap: semantic -> theme slot)
+    layout_background: Optional[etree._Element] = None  # p:bg element (layout override)
+    # Color map overrides (master's clrMap: semantic -> theme slot).
+    # Retained as the slide-level resolved map for backward compatibility.
     color_map: Dict[str, str] = None
+    # Per-source color maps, each carrying the inheritance chain up to that layer:
+    #   master  = master clrMap only
+    #   layout  = master clrMap + layout clrMapOvr
+    #   slide   = master clrMap + layout clrMapOvr + slide clrMapOvr
+    master_color_map: Dict[str, str] = None
+    layout_color_map: Dict[str, str] = None
+    slide_color_map: Dict[str, str] = None
     # Text styles (title/body/other default sizes and fonts)
     text_styles: Optional[etree._Element] = None  # p:txStyles element
+    # Per-type, per-level (0-based index 0..8) resolved defaults from the
+    # master txStyles. Each entry is a dict with keys like:
+    #   {'size': int (hundredths of point), 'bold': bool, 'italic': bool,
+    #    'latin_font': str, 'color_hex': '#RRGGBB'}
+    master_title_style: List[Dict[str, Any]] = None
+    master_body_style: List[Dict[str, Any]] = None
+    master_other_style: List[Dict[str, Any]] = None
     # Shape trees for inherited visual elements
     master_sp_tree: Optional[etree._Element] = None
     layout_sp_tree: Optional[etree._Element] = None
     # Visibility flags
     show_master_shapes: bool = True       # combined from layout + slide
-    # Master/layout media
+    # Master/layout media maps. rIds in master shapes resolve through
+    # master_media_map; rIds in layout shapes resolve through layout_media_map.
     master_media_map: Dict[str, bytes] = None
+    layout_media_map: Dict[str, bytes] = None
+    # Theme format scheme (fmtScheme) — style lists referenced by fillRef/lnRef/effectRef
+    # Each entry is a raw lxml element (a:fillStyleLst/a:lnStyleLst/a:effectStyleLst/a:bgFillStyleLst)
+    # Lookup by 1-based idx: idx 1-999 → normal list[idx-1]; idx 1000+ → bg list[idx-1001].
+    fill_style_lst: List[etree._Element] = None       # a:fillStyleLst children
+    line_style_lst: List[etree._Element] = None       # a:lnStyleLst children
+    effect_style_lst: List[etree._Element] = None     # a:effectStyleLst children (a:effectStyle wrappers)
+    bg_fill_style_lst: List[etree._Element] = None    # a:bgFillStyleLst children
 
     def __post_init__(self):
         if self.color_map is None:
             self.color_map = {}
+        if self.master_color_map is None:
+            self.master_color_map = {}
+        if self.layout_color_map is None:
+            self.layout_color_map = {}
+        if self.slide_color_map is None:
+            self.slide_color_map = {}
         if self.master_media_map is None:
             self.master_media_map = {}
+        if self.layout_media_map is None:
+            self.layout_media_map = {}
+        if self.master_title_style is None:
+            self.master_title_style = []
+        if self.master_body_style is None:
+            self.master_body_style = []
+        if self.master_other_style is None:
+            self.master_other_style = []
+        if self.fill_style_lst is None:
+            self.fill_style_lst = []
+        if self.line_style_lst is None:
+            self.line_style_lst = []
+        if self.effect_style_lst is None:
+            self.effect_style_lst = []
+        if self.bg_fill_style_lst is None:
+            self.bg_fill_style_lst = []
 
 
 @dataclass
@@ -70,6 +117,11 @@ class SlideData:
     theme_data: Optional[ThemeData] = None
     # Gap 22: Slide-level background override
     slide_background: Optional[etree._Element] = None  # p:bg from p:cSld
+    # B-4: Resolved effective background fill (slide → layout → master
+    # precedence). Populated by genome.extract_genome. Stored as a generic
+    # dict rather than FillInfo to avoid a forward-ref cycle with later
+    # class definitions in this file.
+    effective_background: Optional[Dict[str, Any]] = None
 
     def __post_init__(self):
         if self.smartart_trees is None:
@@ -146,6 +198,10 @@ class FlatElement:
     rotation_raw: int = 0                 # original OOXML value (60000ths of degree)
     # Gap 19: Source namespace
     source_namespace: Optional[str] = None  # namespace URI of the original element
+    # C-6: Immutable snapshot of per-level group metadata (cNvPr id, name,
+    # local rotation, flip, off/ext) taken at flatten time. Survives XML
+    # mutation downstream because it's a plain list of dicts, not etree refs.
+    group_chain_snapshot: List[Dict[str, Any]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -207,6 +263,14 @@ class FillInfo:
     stretch_fill_rect: Optional[Dict[str, int]] = None  # l, t, r, b
     tile_mode: Optional[Dict[str, Any]] = None   # tx, ty, sx, sy, flip, algn
 
+    # grpFill inheritance: true if this fill was resolved from an ancestor
+    # group's grpSpPr (the element itself declared a:grpFill).
+    inherited_from_group: bool = False
+    # Explicit <a:noFill/> present (distinguished from "no fill element at all")
+    explicit_no_fill: bool = False
+    # Resolved from theme fmtScheme via fillRef (style reference, not explicit spPr fill)
+    inherited_from_style_ref: bool = False
+
 
 # -- Objective 5: Outline properties --
 
@@ -228,6 +292,8 @@ class OutlineInfo:
     # Gap 18: Gradient/pattern fill on outlines
     gradient_fill: Optional[Dict[str, Any]] = None  # gradFill as dict
     pattern_fill: Optional[Dict[str, Any]] = None   # pattFill as dict
+    # Resolved from theme fmtScheme via lnRef (style reference, not explicit spPr outline)
+    inherited_from_style_ref: bool = False
 
 
 # -- Objective 8: Text body (body / paragraph / run level) --
@@ -244,6 +310,9 @@ class TextRun:
     cs_font: Optional[str] = None         # complex script font
     sym_font: Optional[str] = None        # symbol font
     size: Optional[int] = None            # hundredths of a point (a:rPr sz)
+    # Effective rendered size after applying the body's normAutofit fontScale.
+    # Equals `size` when no autofit scaling applies. None if `size` is None.
+    effective_size: Optional[int] = None
     bold: Optional[bool] = None
     italic: Optional[bool] = None
     underline: Optional[str] = None       # "sng", "dbl", "heavy", "none", etc.
@@ -359,6 +428,8 @@ class EffectsInfo:
     shape_3d: Optional[Dict[str, Any]] = None       # extrusionH, bevel, material
     # Effect DAG (for complex effect chains)
     effect_dag: Optional[Dict[str, Any]] = None
+    # Resolved from theme fmtScheme via effectRef (style reference, not explicit spPr effects)
+    inherited_from_style_ref: bool = False
 
 
 # -- Objective 11: Animation binding --
@@ -393,6 +464,12 @@ class AnimationEffect:
     interactive_trigger_id: Optional[str] = None
     # Gap 20: Animated property name
     animated_property: Optional[str] = None  # attrNameLst value (e.g., "ppt_x", "style.color")
+
+    # B-11: Non-shape animation targets (text paragraphs, chart elements, etc.)
+    target_type: Optional[str] = None         # "sp", "txEl", "subSp", "oleChartEl", "graphicEl"
+    target_paragraph_indices: Optional[List[int]] = None  # for txEl pRg targets
+    target_bg: bool = False                   # bgSub (background) target
+    target_oleChartEl_type: Optional[str] = None
 
 
 # -- Objective 14: Visual boundary path --
@@ -516,137 +593,15 @@ class GenomeElement(FlatElement):
     extensions: Optional[List[Dict[str, Any]]] = None
     # [{uri: str, content_xml: str}, ...]
 
-    # Phase 4: Similarity (added by similarity analysis)
-    similarity_group: Optional[str] = None
+    # B-5: graphicFrame content (chart, table, OLE, SmartArt)
+    graphic_frame: Optional[Dict[str, Any]] = None
+    # {
+    #   'kind': 'chart' | 'table' | 'diagram' | 'ole' | 'other',
+    #   'uri': str,                           # a:graphicData/@uri
+    #   'rId': Optional[str],                 # embedded chart/diagram rel
+    #   'table': Optional[Dict],              # parsed table structure
+    #   'chart_type': Optional[str],
+    #   'ole_prog_id': Optional[str],
+    # }
 
 
-# ---------------------------------------------------------------------------
-#  Phase 5-7: Vision + Validation + Enrichment
-# ---------------------------------------------------------------------------
-
-@dataclass
-class Relationship:
-    """A spatial relationship between two elements."""
-    rel_type: str                         # "similar_to", "anchored_to", "links",
-                                          # "contains", "contained_by", "scales_with"
-    target: int                           # element index
-    parameters: Dict[str, Any] = field(default_factory=dict)
-    # For anchored_to: {"offset": (dx, dy), "normalized": True}
-    # For links: {"from": idx, "to": idx, "fraction": 0.5}
-    # For contains: {"tracking": "bbox"}
-    # For scales_with: {"tracks": "height"}
-
-
-@dataclass
-class EnrichedElement(GenomeElement):
-    """Fully enriched element — the final output of detection."""
-    role: Optional[str] = None            # "repeat_unit", "anchor", "link",
-                                          # "dependent", "independent"
-    purpose: Optional[str] = None         # semantic description
-    pattern_id: Optional[int] = None      # which pattern this belongs to
-    unit_index: Optional[int] = None      # position within pattern
-    relationships: List[Relationship] = field(default_factory=list)
-
-
-# ---------------------------------------------------------------------------
-#  Vision result (before merging into elements)
-# ---------------------------------------------------------------------------
-
-@dataclass
-class VisionResult:
-    """Raw vision output before validation."""
-    selected_candidate: Optional[int]     # which candidate was chosen
-    element_roles: Dict[int, Dict[str, Any]]  # idx -> {role, purpose, unit_n, ...}
-    creator_intent: str
-    confidence: int                       # 1-100
-    reasoning: str
-    provider: str                         # which AI model responded
-    raw_response: Optional[Dict[str, Any]] = None
-
-
-# ---------------------------------------------------------------------------
-#  Phase 4: Similarity Analysis
-# ---------------------------------------------------------------------------
-
-@dataclass
-class SpatialPattern:
-    """A detected spatial arrangement among a set of elements."""
-    pattern_id: str
-    member_indices: List[int]
-    model: str                            # "linear", "radial", "grid", "freeform"
-    axis: Optional[str] = None            # "horizontal", "vertical", "diagonal", None
-    fit_score: float = 0.0                # 0-1
-    parameters: Dict[str, Any] = field(default_factory=dict)
-    # model-specific: spacing, angle, center, radius, rows, cols, etc.
-    residuals: List[float] = field(default_factory=list)
-    # per-member deviation from model
-
-
-@dataclass
-class CompoundUnit:
-    """A multi-element unit that repeats as a whole."""
-    unit_id: str
-    constituent_indices: List[int]        # elements in one instance
-    instances: List[List[int]] = field(default_factory=list)
-    # each instance's element indices
-    discovery_method: str = ""            # "xml_group", "offset_satellite", "z_cluster"
-    confidence: float = 0.0
-
-
-@dataclass
-class RoleAssignment:
-    """An element's role relative to a specific candidate group."""
-    element_index: int
-    role: str                             # "repeat_unit", "anchor", "link",
-                                          # "dependent", "independent"
-    target_group: str                     # which candidate group this is relative to
-    evidence: Dict[str, Any] = field(default_factory=dict)
-    # offset vectors, containment %, projection fraction, etc.
-    score: float = 0.0
-
-
-# ---------------------------------------------------------------------------
-#  Candidate groupings
-# ---------------------------------------------------------------------------
-
-@dataclass
-class CandidateGrouping:
-    """A candidate grouping of elements into repeat units."""
-    group_id: str                         # e.g., "structural_A"
-    units: List[List[int]]                # element indices per unit
-    similarity_score: float
-    similarity_type: str                  # which similarity measure produced this
-    pattern_score: Optional[float] = None
-    pattern_type: Optional[str] = None    # "linear", "radial", "grid", "freeform"
-    spatial_fit: Optional[Dict[str, Any]] = None
-    # Phase 4 additions
-    compound_units: List[CompoundUnit] = field(default_factory=list)
-    role_assignments: List[RoleAssignment] = field(default_factory=list)
-    completeness_score: float = 0.0       # fraction of elements with clear roles
-
-
-@dataclass
-class SimilarityGroup:
-    """A group of elements with high structural similarity."""
-    group_label: str                      # "A", "B", "C", ...
-    member_indices: List[int]
-    similarity_score: float
-    similarity_type: str                  # what measure found them similar
-
-
-# ---------------------------------------------------------------------------
-#  Detection output
-# ---------------------------------------------------------------------------
-
-@dataclass
-class DetectionResult:
-    """Complete output of the detection pipeline."""
-    elements: List[EnrichedElement]
-    has_pattern: bool
-    repeat_count: int                     # 0 if no pattern
-    pattern_type: Optional[str]           # "linear", "radial", "grid", etc.
-    confidence: int                       # 1-100
-    creator_intent: str
-    ambiguous: bool                       # True if multiple valid interpretations
-    alternatives: List[CandidateGrouping] = field(default_factory=list)
-    slide_data: Optional[SlideData] = None

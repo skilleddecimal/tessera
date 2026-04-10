@@ -11,7 +11,7 @@ assigned roles (dependent, container) by downstream phases.
 from __future__ import annotations
 
 import math
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from lxml import etree
 
@@ -94,6 +94,15 @@ def flatten_slide(slide_data: SlideData) -> List[FlatElement]:
         slide_data=slide_data,
     )
 
+    # C-6: Build immutable group-chain snapshots. Capture per-level group
+    # metadata (cNvPr id, name, local rotation/flip, off/ext) as plain dicts
+    # so downstream code can reason about group hierarchy even if the XML
+    # tree is later mutated or re-serialized.
+    for fe in elements:
+        fe.group_chain_snapshot = [
+            _snapshot_group_level(g) for g in fe.group_chain
+        ]
+
     return elements
 
 
@@ -102,69 +111,177 @@ def flatten_slide(slide_data: SlideData) -> List[FlatElement]:
 # ---------------------------------------------------------------------------
 
 class _Transform:
-    """Affine-like transform for composing group nesting.
+    """Affine transform carrying a 3x3 matrix plus semantic rotation/flip state.
 
-    Stores the mapping from child-local coordinates to parent coordinates.
-    For a grpSp, this is derived from:
-      - grpSpPr/a:xfrm/a:off (group position in parent)
-      - grpSpPr/a:xfrm/a:ext (group extent in parent)
-      - grpSpPr/a:xfrm/a:chOff (child coordinate origin)
-      - grpSpPr/a:xfrm/a:chExt (child coordinate extent)
-      - grpSpPr/a:xfrm/@rot (rotation)
-      - grpSpPr/a:xfrm/@flipH, @flipV (flips)
+    The matrix ``M`` maps child-local coordinates directly into slide-space.
+    Rotation, flips and nested scaling are all encoded in ``M``, so positional
+    composition through nested groups is a single matrix product.
+
+    ``total_rotation``, ``total_flip_h`` and ``total_flip_v`` are carried
+    separately because the FlatElement model stores an axis-aligned
+    unrotated bbox plus a rotation field — downstream code needs to know
+    the accumulated angle/flip state to render the element correctly.
     """
 
     def __init__(
         self,
-        off_x: int = 0, off_y: int = 0,
-        ext_cx: int = 1, ext_cy: int = 1,
-        ch_off_x: int = 0, ch_off_y: int = 0,
-        ch_ext_cx: int = 1, ch_ext_cy: int = 1,
-        rotation: float = 0.0,
-        flip_h: bool = False,
-        flip_v: bool = False,
+        M: Optional[List[List[float]]] = None,
+        total_rotation: float = 0.0,
+        total_flip_h: bool = False,
+        total_flip_v: bool = False,
     ):
-        self.off_x = off_x
-        self.off_y = off_y
-        self.ext_cx = ext_cx
-        self.ext_cy = ext_cy
-        self.ch_off_x = ch_off_x
-        self.ch_off_y = ch_off_y
-        self.ch_ext_cx = ch_ext_cx
-        self.ch_ext_cy = ch_ext_cy
-        self.rotation = rotation
-        self.flip_h = flip_h
-        self.flip_v = flip_v
+        self.M = M or [[1.0, 0.0, 0.0],
+                       [0.0, 1.0, 0.0],
+                       [0.0, 0.0, 1.0]]
+        self.total_rotation = total_rotation % 360.0
+        self.total_flip_h = total_flip_h
+        self.total_flip_v = total_flip_v
 
-        # Scale factors from child space to parent space
-        self.scale_x = ext_cx / ch_ext_cx if ch_ext_cx != 0 else 1.0
-        self.scale_y = ext_cy / ch_ext_cy if ch_ext_cy != 0 else 1.0
+    # --- back-compat properties for any legacy callers ---
+    @property
+    def rotation(self) -> float:
+        return self.total_rotation
 
-    def child_to_parent(
+    @property
+    def flip_h(self) -> bool:
+        return self.total_flip_h
+
+    @property
+    def flip_v(self) -> bool:
+        return self.total_flip_v
+
+    @staticmethod
+    def identity() -> "_Transform":
+        return _Transform()
+
+    @staticmethod
+    def _matmul(A, B):
+        return [
+            [
+                A[0][0]*B[0][0] + A[0][1]*B[1][0] + A[0][2]*B[2][0],
+                A[0][0]*B[0][1] + A[0][1]*B[1][1] + A[0][2]*B[2][1],
+                A[0][0]*B[0][2] + A[0][1]*B[1][2] + A[0][2]*B[2][2],
+            ],
+            [
+                A[1][0]*B[0][0] + A[1][1]*B[1][0] + A[1][2]*B[2][0],
+                A[1][0]*B[0][1] + A[1][1]*B[1][1] + A[1][2]*B[2][1],
+                A[1][0]*B[0][2] + A[1][1]*B[1][2] + A[1][2]*B[2][2],
+            ],
+            [0.0, 0.0, 1.0],
+        ]
+
+    @staticmethod
+    def _translate(tx: float, ty: float):
+        return [[1.0, 0.0, tx], [0.0, 1.0, ty], [0.0, 0.0, 1.0]]
+
+    @staticmethod
+    def _scale(sx: float, sy: float):
+        return [[sx, 0.0, 0.0], [0.0, sy, 0.0], [0.0, 0.0, 1.0]]
+
+    @staticmethod
+    def _rotate(deg: float):
+        t = math.radians(deg)
+        c, s = math.cos(t), math.sin(t)
+        return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+
+    def apply_point(self, x: float, y: float) -> Tuple[float, float]:
+        """Map a point through the matrix."""
+        M = self.M
+        return (M[0][0]*x + M[0][1]*y + M[0][2],
+                M[1][0]*x + M[1][1]*y + M[1][2])
+
+    def scales(self) -> Tuple[float, float]:
+        """Return absolute scale factors along each local axis."""
+        M = self.M
+        sx = math.hypot(M[0][0], M[1][0])
+        sy = math.hypot(M[0][1], M[1][1])
+        return sx, sy
+
+    def map_rect(
         self, x: int, y: int, cx: int, cy: int,
     ) -> Tuple[int, int, int, int]:
-        """Map a child-space rect (x, y, cx, cy) to parent-space.
+        """Map a child-space unrotated rect to its slide-space unrotated rect.
 
-        Handles offset translation, scaling, and flip.
-        Rotation is handled separately via the rotation accumulation.
+        The returned rect is the axis-aligned rectangle of the element
+        WITHOUT its accumulated rotation (rotation lives in ``total_rotation``
+        and is applied at render time around the returned rect's center).
         """
-        # Translate: subtract child origin
-        lx = x - self.ch_off_x
-        ly = y - self.ch_off_y
+        # Transform the center through the full affine
+        cx_c = x + cx / 2.0
+        cy_c = y + cy / 2.0
+        sx_c, sy_c = self.apply_point(cx_c, cy_c)
 
-        # Flip within child extent
-        if self.flip_h:
-            lx = self.ch_ext_cx - lx - cx
-        if self.flip_v:
-            ly = self.ch_ext_cy - ly - cy
+        # Size scales uniformly along each local axis (no shear in OOXML)
+        scale_x, scale_y = self.scales()
+        new_cx = cx * scale_x
+        new_cy = cy * scale_y
 
-        # Scale to parent extent
-        px = self.off_x + lx * self.scale_x
-        py = self.off_y + ly * self.scale_y
-        pcx = cx * self.scale_x
-        pcy = cy * self.scale_y
+        new_x = sx_c - new_cx / 2.0
+        new_y = sy_c - new_cy / 2.0
+        return int(round(new_x)), int(round(new_y)), int(round(new_cx)), int(round(new_cy))
 
-        return int(px), int(py), int(pcx), int(pcy)
+
+def _build_group_local_matrix(
+    off_x: int, off_y: int, ext_cx: int, ext_cy: int,
+    ch_off_x: int, ch_off_y: int, ch_ext_cx: int, ch_ext_cy: int,
+    rotation: float, flip_h: bool, flip_v: bool,
+) -> List[List[float]]:
+    """Build the affine that maps this group's child-space into its parent-space.
+
+    Composition (applied right-to-left to an incoming child point):
+      1. Translate by -ch_off          — move child origin to zero
+      2. Apply flip inside ch_ext      — mirror within child extent
+      3. Scale by ext/ch_ext           — resize to group extent
+      4. Translate by off              — position inside parent
+      5. Rotate around group center    — apply group rotation around
+                                         (off + ext/2) in parent space
+    """
+    sx = ext_cx / ch_ext_cx if ch_ext_cx else 1.0
+    sy = ext_cy / ch_ext_cy if ch_ext_cy else 1.0
+
+    # Step 1: translate by -ch_off
+    M = _Transform._translate(-ch_off_x, -ch_off_y)
+
+    # Step 2: flip inside child extent
+    # flipH: x' = ch_ext_cx - x   ==>  scale(-1,1) then translate(ch_ext_cx, 0)
+    # Applied to an already-translated point (x - ch_off_x)
+    if flip_h:
+        M = _Transform._matmul(
+            _Transform._matmul(
+                _Transform._translate(ch_ext_cx, 0.0),
+                _Transform._scale(-1.0, 1.0),
+            ),
+            M,
+        )
+    if flip_v:
+        M = _Transform._matmul(
+            _Transform._matmul(
+                _Transform._translate(0.0, ch_ext_cy),
+                _Transform._scale(1.0, -1.0),
+            ),
+            M,
+        )
+
+    # Step 3: scale to parent extent
+    M = _Transform._matmul(_Transform._scale(sx, sy), M)
+
+    # Step 4: translate by off
+    M = _Transform._matmul(_Transform._translate(off_x, off_y), M)
+
+    # Step 5: rotate around group center in parent space
+    if rotation:
+        gcx = off_x + ext_cx / 2.0
+        gcy = off_y + ext_cy / 2.0
+        R = _Transform._matmul(
+            _Transform._translate(gcx, gcy),
+            _Transform._matmul(
+                _Transform._rotate(rotation),
+                _Transform._translate(-gcx, -gcy),
+            ),
+        )
+        M = _Transform._matmul(R, M)
+
+    return M
 
 
 def _compose_transforms(
@@ -174,17 +291,25 @@ def _compose_transforms(
     """Apply the transform chain to get slide-space coordinates."""
     if parent_transform is None:
         return child_x, child_y, child_cx, child_cy
-    return parent_transform.child_to_parent(child_x, child_y, child_cx, child_cy)
+    return parent_transform.map_rect(child_x, child_y, child_cx, child_cy)
 
 
 def _compose_rotation(
     parent_transform: Optional[_Transform],
     local_rotation: float,
 ) -> float:
-    """Compose rotation through the group chain."""
-    parent_rot = parent_transform.rotation if parent_transform else 0.0
-    total = parent_rot + local_rotation
-    return total % 360.0
+    """Compose rotation through the group chain.
+
+    When the parent chain has odd flip parity (exactly one of flip_h/flip_v
+    is true), a flip reverses angular direction, so the child's local
+    rotation must be negated before being added to the parent rotation.
+    """
+    if parent_transform is None:
+        return local_rotation % 360.0
+    parent_rot = parent_transform.total_rotation
+    parent_odd_flip = parent_transform.total_flip_h ^ parent_transform.total_flip_v
+    effective_local = -local_rotation if parent_odd_flip else local_rotation
+    return (parent_rot + effective_local) % 360.0
 
 
 def _compose_flips(
@@ -196,43 +321,44 @@ def _compose_flips(
     if parent_transform is None:
         return local_flip_h, local_flip_v
     return (
-        parent_transform.flip_h ^ local_flip_h,
-        parent_transform.flip_v ^ local_flip_v,
+        parent_transform.total_flip_h ^ local_flip_h,
+        parent_transform.total_flip_v ^ local_flip_v,
     )
 
 
 def _chain_transforms(
     parent_transform: Optional[_Transform],
-    group_transform: _Transform,
+    off_x: int, off_y: int, ext_cx: int, ext_cy: int,
+    ch_off_x: int, ch_off_y: int, ch_ext_cx: int, ch_ext_cy: int,
+    rotation: float, flip_h: bool, flip_v: bool,
 ) -> _Transform:
-    """Chain a group's transform onto the parent transform.
+    """Chain a group's local transform onto the parent transform.
 
-    Returns a new _Transform that maps from the group's child space
-    directly to slide space.
+    Returns a new _Transform whose matrix maps the group's child-space
+    directly into slide-space.
     """
-    if parent_transform is None:
-        return group_transform
-
-    # The group's off/ext in its parent's child space need to be
-    # mapped through the parent transform to get slide-space values.
-    sx, sy, scx, scy = parent_transform.child_to_parent(
-        group_transform.off_x, group_transform.off_y,
-        group_transform.ext_cx, group_transform.ext_cy,
+    local_M = _build_group_local_matrix(
+        off_x, off_y, ext_cx, ext_cy,
+        ch_off_x, ch_off_y, ch_ext_cx, ch_ext_cy,
+        rotation, flip_h, flip_v,
     )
 
+    if parent_transform is None:
+        return _Transform(
+            M=local_M,
+            total_rotation=rotation,
+            total_flip_h=flip_h,
+            total_flip_v=flip_v,
+        )
+
+    # Flip parity reverses angular direction for descendants.
+    parent_odd_flip = parent_transform.total_flip_h ^ parent_transform.total_flip_v
+    effective_local_rot = -rotation if parent_odd_flip else rotation
     return _Transform(
-        off_x=sx, off_y=sy,
-        ext_cx=scx, ext_cy=scy,
-        ch_off_x=group_transform.ch_off_x,
-        ch_off_y=group_transform.ch_off_y,
-        ch_ext_cx=group_transform.ch_ext_cx,
-        ch_ext_cy=group_transform.ch_ext_cy,
-        rotation=(
-            (parent_transform.rotation if parent_transform else 0.0)
-            + group_transform.rotation
-        ) % 360.0,
-        flip_h=parent_transform.flip_h ^ group_transform.flip_h,
-        flip_v=parent_transform.flip_v ^ group_transform.flip_v,
+        M=_Transform._matmul(parent_transform.M, local_M),
+        total_rotation=(parent_transform.total_rotation + effective_local_rot) % 360.0,
+        total_flip_h=parent_transform.total_flip_h ^ flip_h,
+        total_flip_v=parent_transform.total_flip_v ^ flip_v,
     )
 
 
@@ -369,7 +495,41 @@ def _process_leaf(
                 ))
                 z_counter[0] += 1
                 return
-        # No transform and no placeholder resolution — skip
+        # No transform and no placeholder resolution — still emit the element
+        # with a zero-extent bbox so downstream phases see it. Dropping
+        # elements silently loses content (e.g. decorative shapes that
+        # inherit only from a parent group's implicit layout).
+        total_rot = _compose_rotation(parent_transform, 0.0)
+        total_flip_h, total_flip_v = _compose_flips(
+            parent_transform, False, False)
+        sx, sy, scx, scy = _compose_transforms(parent_transform, 0, 0, 0, 0)
+        sem = classify_element(el, tag, source)
+        fl = classify_flags(el, total_rot, total_flip_h, total_flip_v)
+        elements.append(FlatElement(
+            index=len(elements),
+            xml_element=el,
+            tag=tag,
+            bbox=BBox(x=sx, y=sy, cx=scx, cy=scy),
+            rotation=total_rot,
+            flip_h=total_flip_h,
+            flip_v=total_flip_v,
+            group_chain=list(group_chain),
+            nesting_depth=len(group_chain),
+            z_order=z_counter[0],
+            source=source,
+            semantic_type=sem,
+            flags=fl,
+            local_bbox=BBox(x=0, y=0, cx=0, cy=0),
+            local_rotation=0.0,
+            local_flip_h=False,
+            local_flip_v=False,
+            parent_group_id=parent_gid,
+            was_alternate_content=is_alternate_content,
+            ac_requires=ac_requires,
+            rotation_raw=0,
+            source_namespace=src_ns,
+        ))
+        z_counter[0] += 1
         return
 
     local_x, local_y, local_cx, local_cy = _read_off_ext(xfrm)
@@ -435,10 +595,70 @@ def _process_group(
 
     grp_xfrm = _get_group_xfrm(grp_el)
     if grp_xfrm is None:
-        # Group with no transform — just recurse with parent transform
+        # Group without an explicit xfrm is an identity transform — children
+        # render at their own xfrm coordinates directly (parent_transform
+        # passes through unchanged). We emit the group itself as a
+        # placeholder element so role detection can see it; its bbox is
+        # computed as the union of its descendants' bboxes after recursion.
+        if parent_transform is not None:
+            total_rot_p = parent_transform.total_rotation
+            total_fh_p = parent_transform.total_flip_h
+            total_fv_p = parent_transform.total_flip_v
+        else:
+            total_rot_p = 0.0
+            total_fh_p = total_fv_p = False
+
+        sem = classify_element(grp_el, 'grpSp', source)
+        fl = classify_flags(grp_el, total_rot_p, total_fh_p, total_fv_p)
+        placeholder_index = len(elements)
+        elements.append(FlatElement(
+            index=placeholder_index,
+            xml_element=grp_el,
+            tag='grpSp',
+            bbox=BBox(x=0, y=0, cx=0, cy=0),  # filled in after recursion
+            rotation=total_rot_p,
+            flip_h=total_fh_p,
+            flip_v=total_fv_p,
+            group_chain=list(group_chain),
+            nesting_depth=len(group_chain),
+            z_order=z_counter[0],
+            source=source,
+            semantic_type=sem,
+            flags=fl,
+            local_bbox=BBox(x=0, y=0, cx=0, cy=0),
+            local_rotation=0.0,
+            local_flip_h=False,
+            local_flip_v=False,
+            parent_group_id=parent_gid,
+            was_alternate_content=is_alternate_content,
+            ac_requires=ac_requires,
+            rotation_raw=0,
+            source_namespace=src_ns,
+        ))
+        z_counter[0] += 1
         new_chain = group_chain + [grp_el]
+        children_start = len(elements)
         _walk(grp_el, elements, z_counter, new_chain, parent_transform,
               slide_data, source, skip_placeholders)
+        # Union of descendant bboxes → group placeholder bbox.
+        if len(elements) > children_start:
+            min_x = min_y = None
+            max_x = max_y = None
+            for child in elements[children_start:]:
+                b = child.bbox
+                if b.cx <= 0 or b.cy <= 0:
+                    continue
+                cx1, cy1 = b.x, b.y
+                cx2, cy2 = b.x + b.cx, b.y + b.cy
+                if min_x is None or cx1 < min_x: min_x = cx1
+                if min_y is None or cy1 < min_y: min_y = cy1
+                if max_x is None or cx2 > max_x: max_x = cx2
+                if max_y is None or cy2 > max_y: max_y = cy2
+            if min_x is not None:
+                elements[placeholder_index].bbox = BBox(
+                    x=min_x, y=min_y,
+                    cx=max_x - min_x, cy=max_y - min_y,
+                )
         return
 
     # Build this group's transform
@@ -449,18 +669,13 @@ def _process_group(
     flip_h = grp_xfrm.get('flipH', '0') == '1'
     flip_v = grp_xfrm.get('flipV', '0') == '1'
 
-    grp_transform = _Transform(
-        off_x=off_x, off_y=off_y,
-        ext_cx=ext_cx, ext_cy=ext_cy,
-        ch_off_x=ch_off_x, ch_off_y=ch_off_y,
-        ch_ext_cx=ch_ext_cx, ch_ext_cy=ch_ext_cy,
-        rotation=rot,
-        flip_h=flip_h,
-        flip_v=flip_v,
-    )
-
     # Chain with parent transform to get slide-space mapping
-    chained = _chain_transforms(parent_transform, grp_transform)
+    chained = _chain_transforms(
+        parent_transform,
+        off_x, off_y, ext_cx, ext_cy,
+        ch_off_x, ch_off_y, ch_ext_cx, ch_ext_cy,
+        rot, flip_h, flip_v,
+    )
 
     # Also add the group itself as an element (for dependent/container detection)
     sx, sy, scx, scy = _compose_transforms(
@@ -618,22 +833,15 @@ def _process_smartart_frame(
     else:
         gf_x, gf_y, gf_cx, gf_cy = 0, 0, 0, 0
 
-    # Build a transform that maps diagram coordinates to slide space.
-    # Diagram shapes are in the graphicFrame's coordinate space (1:1 EMU).
-    # So the transform is a pure offset by the graphicFrame's slide-space position.
-    if parent_transform is not None:
-        # graphicFrame is inside a group — compose through parent
-        gf_slide_x, gf_slide_y, _, _ = parent_transform.child_to_parent(
-            gf_x, gf_y, gf_cx, gf_cy)
-    else:
-        gf_slide_x, gf_slide_y = gf_x, gf_y
-
-    # Create an offset-only transform for diagram shapes
-    diagram_transform = _Transform(
-        off_x=gf_slide_x, off_y=gf_slide_y,
-        ext_cx=1, ext_cy=1,
-        ch_off_x=0, ch_off_y=0,
-        ch_ext_cx=1, ch_ext_cy=1,
+    # Build a transform that maps diagram coordinates (1:1 EMU in the
+    # graphicFrame's local space) to slide space. When the graphicFrame
+    # itself is inside a (possibly rotated) group, we chain through the
+    # parent transform so diagram shapes inherit group-level positioning.
+    diagram_transform = _chain_transforms(
+        parent_transform,
+        gf_x, gf_y, gf_cx or 1, gf_cy or 1,
+        0, 0, gf_cx or 1, gf_cy or 1,
+        0.0, False, False,
     )
 
     # Walk the diagram's spTree.
@@ -726,15 +934,51 @@ def _resolve_placeholder_xfrm(
     ph_type = ph.get('type', 'body')
     ph_idx = ph.get('idx')
 
-    # Look up in the placeholder xfrm map
+    # Tier 1: exact (type, idx) match.
     key = (ph_type, ph_idx)
     if key in slide_data.placeholder_xfrms:
         return slide_data.placeholder_xfrms[key]
 
-    # Try without idx for type-only match (e.g., "title" with no idx)
+    # Tier 2: same type with no idx in the map (e.g., a layout that
+    # declares "title" without an idx attribute).
     key_no_idx = (ph_type, None)
     if ph_idx is not None and key_no_idx in slide_data.placeholder_xfrms:
         return slide_data.placeholder_xfrms[key_no_idx]
+
+    # Tier 3: type-only wildcard — any entry in the map matching this
+    # placeholder type, regardless of idx. Picks the first one in sorted
+    # idx order for determinism. This covers layouts that define
+    # placeholders with different idx values than the slide uses.
+    candidates = [
+        v for (t, _i), v in slide_data.placeholder_xfrms.items()
+        if t == ph_type
+    ]
+    if candidates:
+        return candidates[0]
+
+    # Tier 4: family match — title/ctrTitle and body/subTitle are
+    # semantically interchangeable in OOXML. Treat them as fallbacks for
+    # each other so a slide that uses "ctrTitle" can still resolve to a
+    # layout "title" and vice versa.
+    _family = {
+        'title': ('title', 'ctrTitle'),
+        'ctrTitle': ('ctrTitle', 'title'),
+        'body': ('body', 'subTitle'),
+        'subTitle': ('subTitle', 'body'),
+    }
+    if ph_type in _family:
+        for alt in _family[ph_type]:
+            if alt == ph_type:
+                continue
+            alt_key = (alt, ph_idx)
+            if alt_key in slide_data.placeholder_xfrms:
+                return slide_data.placeholder_xfrms[alt_key]
+            alt_any = [
+                v for (t, _i), v in slide_data.placeholder_xfrms.items()
+                if t == alt
+            ]
+            if alt_any:
+                return alt_any[0]
 
     return None
 
@@ -870,6 +1114,47 @@ def _read_rotation_raw(xfrm: etree._Element) -> int:
         return int(rot_str)
     except (ValueError, TypeError):
         return 0
+
+
+def _snapshot_group_level(grp_el: etree._Element) -> Dict[str, Any]:
+    """Capture immutable metadata for one group level.
+
+    Reads cNvPr id/name and the group's own xfrm (off/ext/chOff/chExt/rot/
+    flip) into a plain dict that survives later XML mutation.
+    """
+    snap: Dict[str, Any] = {
+        'tag': _local_name(grp_el),
+        'id': None,
+        'name': None,
+        'off_x': None, 'off_y': None,
+        'ext_cx': None, 'ext_cy': None,
+        'ch_off_x': None, 'ch_off_y': None,
+        'ch_ext_cx': None, 'ch_ext_cy': None,
+        'rotation': 0.0,
+        'flip_h': False,
+        'flip_v': False,
+    }
+    for child in grp_el:
+        tag = _local_name(child)
+        if tag in ('nvGrpSpPr', 'nvGraphicFramePr', 'nvSpPr', 'nvCxnSpPr'):
+            for sub in child:
+                if _local_name(sub) == 'cNvPr':
+                    sid = sub.get('id')
+                    if sid:
+                        try:
+                            snap['id'] = int(sid)
+                        except ValueError:
+                            pass
+                    snap['name'] = sub.get('name')
+    xfrm = _get_group_xfrm(grp_el)
+    if xfrm is not None:
+        snap['off_x'], snap['off_y'], snap['ext_cx'], snap['ext_cy'] = _read_off_ext(xfrm)
+        (snap['ch_off_x'], snap['ch_off_y'],
+         snap['ch_ext_cx'], snap['ch_ext_cy']) = _read_child_off_ext(xfrm)
+        snap['rotation'] = _read_rotation(xfrm)
+        snap['flip_h'] = xfrm.get('flipH', '0') == '1'
+        snap['flip_v'] = xfrm.get('flipV', '0') == '1'
+    return snap
 
 
 def _get_group_id(grp_el: etree._Element) -> Optional[int]:
